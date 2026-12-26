@@ -20,7 +20,7 @@ const props = defineProps({
 })
 const emit = defineEmits([
   'select', 'toggle-fold', 'open-duration', 'open-timing', 'open-edit', 'open-position',
-  'open-regen', 'open-versions', 'open-ref', 'locate-tag', 'saved',
+  'open-regen', 'open-versions', 'open-ref', 'saved',
 ])
 const store = useProjectStore()
 
@@ -282,7 +282,7 @@ function mentionCls(kind) {
             :data-aud-name="who"
           >
             <template v-if="audioForSpeaker(who)">
-              <span class="a-tag" title="在提示词中定位该音色定义行" @click.stop="emit('locate-tag', { type: 'audio', num: audioForSpeaker(who).slot })">&lt;Audio {{ audioForSpeaker(who).slot }}&gt;</span>
+              <span class="a-tag">&lt;Audio {{ audioForSpeaker(who).slot }}&gt;</span>
               <span class="a-name" :title="who">{{ who }}</span>
               <span class="a-bind">{{ audioForSpeaker(who).subjectNum ? '→ Subject ' + audioForSpeaker(who).subjectNum : '画外音色' }}</span>
               <slot name="audio-play" :audio="audioForSpeaker(who)">

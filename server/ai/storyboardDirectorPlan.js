@@ -1,13 +1,179 @@
 import { extractScriptDialogue } from './scriptBlocks.js'
 import { normalizeBeatText } from './scriptBeats.js'
 import { parseDialogue } from './dialogue.js'
+import { measureDialogueLine } from './dialogueTiming.js'
 import { applyShotTimingPlan, timingSource } from './shotTimingPlan.js'
-import { TIMING_PLAN_VERSION } from '../../shared/storyboardTiming.js'
+import { TIMING_PLAN_VERSION, evaluateTimingPlan } from '../../shared/storyboardTiming.js'
 import { isMainAnchorShot } from './anchorSignatures.js'
 import { planSectionOf } from './blockingDirection.js'
+import { reactionReceiverOf } from './storyboardContractValidator.js'
+import { perfGoalSegs } from './shared.js'
+import { config } from '../config.js'
 
 const clean = (value) => typeof value === 'string' ? value.trim() : ''
 const sourceText = (value) => clean(value).replace(/\s+/g, '')
+const finiteNumber = (v) => typeof v === 'number' && Number.isFinite(v)
+const textOf = (line) => clean(line?.text ?? line?.line ?? line?.content)
+
+// ── 时间计划：确定性归一 + 程序生成（2026-12-26 治根）──────────────────────
+// 实测背景：让模型手写每镜事件表（等几秒 / 谁先谁后 / 依赖谁 / 主体是谁）是把「精密计算」
+// 塞进创意输出——一个数值失手就整份计划作废，重试还照抄错误（ep55 场2：3 次重试，负数秒
+// 2→3→4 个，前两次输出还变残缺）。治根做法：
+//   ① 模型没给 timingPlan → 由 buildDirectorTimingPlan 按「动作 → 台词 → 接收者反应」确定性生成；
+//   ② 模型给了 → normalizeDirectorTimingPlan 只修「无意义数值」（负数秒/缺依据/挂错类型/无效依赖），
+//      不改内容意图、不整单否决。真正无法确定性补的内容问题（漏台词、缺主体、缺时长）仍由校验拦下。
+
+export function normalizeDirectorTimingPlan(plan) {
+  if (!plan || typeof plan !== 'object' || !Array.isArray(plan.events)) return { plan, notes: [] }
+  const notes = []
+  const events = plan.events.map((event) => {
+    if (!event || typeof event !== 'object') return event
+    const next = { ...event }
+    const label = `事件 ${next.id || '?'}`
+    // 等待秒数：不是有限数字或为负 → 0（= 紧接依赖事件完成；「反应不得早于诱因」由平台口径保证）
+    if (!finiteNumber(next.offsetSeconds) || next.offsetSeconds < 0) {
+      if (next.offsetSeconds !== 0) notes.push(`${label} 的等待秒数 ${JSON.stringify(next.offsetSeconds)} 按 0 处理`)
+      next.offsetSeconds = 0
+    }
+    if (Array.isArray(next.after)) {
+      const dedup = [...new Set(next.after.filter((id) => typeof id === 'string' && id))]
+      if (dedup.length !== next.after.length) notes.push(`${label} 的先后依赖去重`)
+      next.after = dedup
+    }
+    if (!clean(next.reason)) {
+      next.reason = next.kind === 'dialogue' ? '按原文顺序发声' : '按剧本顺序推进'
+      notes.push(`${label} 补时间安排依据`)
+    }
+    const duration = finiteNumber(next.durationSeconds) ? next.durationSeconds : null
+    if (next.minimumSeconds != null && !(finiteNumber(next.minimumSeconds) && next.minimumSeconds > 0 && (duration == null || next.minimumSeconds <= duration))) {
+      delete next.minimumSeconds
+      notes.push(`${label} 剥离矛盾的最低建议秒数`)
+    }
+    if (next.maximumSeconds != null && !(finiteNumber(next.maximumSeconds) && (duration == null || next.maximumSeconds >= duration))) {
+      delete next.maximumSeconds
+      notes.push(`${label} 剥离矛盾的伸缩上限秒数`)
+    }
+    if (next.scope !== undefined && next.kind !== 'hold') {
+      delete next.scope
+      notes.push(`${label} 剥离挂错类型的保持作用域`)
+    }
+    if (next.stateChanges !== undefined && next.kind !== 'action') {
+      delete next.stateChanges
+      notes.push(`${label} 剥离挂错类型的状态变化`)
+    }
+    return next
+  })
+  const ids = new Set(events.filter((e) => e && typeof e === 'object' && typeof e.id === 'string' && e.id).map((e) => e.id))
+  for (const event of events) {
+    if (!event || typeof event !== 'object' || !Array.isArray(event.after)) continue
+    const kept = event.after.filter((id) => ids.has(id))
+    if (kept.length !== event.after.length) {
+      notes.push(`事件 ${event.id} 剔除指向不存在事件的依赖`)
+      event.after = kept
+    }
+  }
+  let tailHoldSeconds = plan.tailHoldSeconds
+  if (!finiteNumber(tailHoldSeconds) || tailHoldSeconds < 0) {
+    if (tailHoldSeconds !== 0) notes.push('末尾保持秒数非法按 0 处理')
+    tailHoldSeconds = 0
+  }
+  let tailReason = clean(plan.tailReason)
+  if (tailHoldSeconds > 0 && !tailReason) {
+    tailReason = '延续末尾姿态和已声明的微动作'
+    notes.push('末尾保持补依据')
+  }
+  return { plan: { ...plan, events, tailHoldSeconds, tailReason }, notes }
+}
+
+// 程序生成时间计划：只依赖内容级字段（动作意图 / 台词原文与顺序 / 表演行反应段 / 入画角色 / 拍点），
+// 零业务词表、零文本反推语义；生成后自检必须过 evaluateTimingPlan。
+export function buildDirectorTimingPlan(shot = {}, { beatOrdinals } = {}) {
+  const notes = []
+  const lines = parseDialogue(shot.dialogue).filter((line) => textOf(line))
+  const sourceRefs = (Array.isArray(shot.scriptBeatIds) ? shot.scriptBeatIds : [])
+    .map(Number).filter((n) => Number.isFinite(n))
+    .filter((n) => !beatOrdinals || beatOrdinals.has(n))
+    .map((beatOrdinal) => ({ beatOrdinal }))
+  const actionSeconds = Math.max(0.1, Number(config.storyboard?.autoActionSeconds) || 1.2)
+  const intent = shot.actionIntent && typeof shot.actionIntent === 'object' ? shot.actionIntent : {}
+  const subject = clean(intent.subject)
+  const action = clean(intent.action)
+  const target = clean(intent.target)
+  const hasAction = Boolean(subject && action)
+  const reactionText = clean(perfGoalSegs(shot.goal || '')[3])
+  const receiver = reactionReceiverOf(shot.goal || '', Array.isArray(shot.characters) ? shot.characters : [])
+  const characters = [...new Set((Array.isArray(shot.characters) ? shot.characters : []).map((c) => clean(c)).filter(Boolean))]
+
+  const events = []
+  let lastId = null
+  const push = (event) => { events.push(event); lastId = event.id; return event }
+  const dialogueEvent = (index, after) => ({
+    id: `dlg_${index + 1}`, kind: 'dialogue', dialogueIndex: index,
+    after: after ? [after] : [], offsetSeconds: 0, reason: '按原文顺序发声', sourceRefs,
+  })
+
+  // 动作是否由某句台词触发（causeSpan 逐字落在该句台词里）→ 该句台词排在动作之前
+  const causeSpan = sourceText(intent.causeSpan)
+  const triggerIndex = hasAction && causeSpan
+    ? lines.findIndex((line) => sourceText(textOf(line)).includes(causeSpan))
+    : -1
+
+  let actionId = null
+  if (hasAction && triggerIndex < 0) {
+    actionId = push({
+      id: 'act_main', kind: 'action', phase: 'execution', after: [], offsetSeconds: 0,
+      durationSeconds: actionSeconds, reason: '按动作意图执行本镜主动作', sourceRefs, subjects: [subject],
+      visibleEvidence: `${subject}${action}${target ? `→${target}` : ''}`,
+    }).id
+  }
+  lines.forEach((line, index) => {
+    const id = push(dialogueEvent(index, lastId)).id
+    if (index === triggerIndex) {
+      actionId = push({
+        id: 'act_main', kind: 'action', phase: 'execution', after: [id], offsetSeconds: 0,
+        durationSeconds: actionSeconds, reason: '由触发台词引出的本镜主动作', sourceRefs, subjects: [subject],
+        visibleEvidence: `${subject}${action}${target ? `→${target}` : ''}`,
+      }).id
+    }
+  })
+  if (receiver && reactionText) {
+    // 没有主动作时，接收者反应就是本镜唯一的可见变化，按合同「每镜恰好一个主要动作」排为 execution
+    //（与 prepareDirectorShot 对单事件 reaction/result 的确定性提升同口径）。
+    push({
+      id: 'react_receiver', kind: 'action', phase: actionId ? 'reaction' : 'execution', after: lastId ? [lastId] : [], offsetSeconds: 0,
+      durationSeconds: actionSeconds, reason: actionId ? '接收者在本镜内的可见反应' : '本镜唯一的可见变化是接收者反应，按主要动作排布',
+      sourceRefs, subjects: [receiver], visibleEvidence: reactionText,
+    })
+  }
+  if (!events.length) {
+    if (!characters.length) {
+      // 纯空镜/物证静帧/字幕卡（无角色、无台词、无主动作）：没有主体可「保持」，排成停顿事件。
+      // 停顿不需要 subjects，也不带 visibleEvidence（时间校验只允许动作/保持事件登记可见证据）。
+      // 实测（ep55 场1 干跑）：这类镜是合法内容，不能因为「没东西可排」把整份计划打回重试。
+      const pauseSeconds = Math.max(0.1, Number(config.storyboard?.autoPauseSeconds) || 2)
+      push({
+        id: 'pause_frame', kind: 'pause', after: [], offsetSeconds: 0, durationSeconds: pauseSeconds,
+        reason: '本镜无角色、无台词、无主动作：空镜/物证静帧/字幕卡按画面停留排布', sourceRefs,
+      })
+    } else {
+      push({
+        id: 'hold_state', kind: 'hold', after: [], offsetSeconds: 0, durationSeconds: actionSeconds,
+        reason: '保持当前姿态与已声明的微动作', sourceRefs, subjects: [characters[0]],
+        visibleEvidence: clean(shot.visualIntent) || clean(shot.purpose) || '维持当前姿态，仅呼吸微动',
+      })
+    }
+  }
+
+  const plan = { version: TIMING_PLAN_VERSION, events, tailHoldSeconds: 0, tailReason: '' }
+  // 自检必须按生产口径绑定当前动作正文与台词（prepareDirectorShot 落库前同样走 bindDirectorTiming），
+  // 否则 evaluateTimingPlan 会判「绑定的动作或台词已改变」——计划里没有 source 快照就是未绑定。
+  const draft = { actionNote: [clean(shot.visualIntent) || clean(shot.purpose), ...events.map((e) => e.visibleEvidence)].filter(Boolean).join('\n') }
+  const source = timingSource(draft, lines)
+  const bound = { ...plan, source }
+  const check = evaluateTimingPlan(bound, { source, lines: lines.map((line) => measureDialogueLine(line)) })
+  if (check.errors.length) return { plan: null, error: `自动排布的时间计划未通过校验：${check.errors.join('；')}`, notes }
+  return { plan: bound, notes, duration: check.duration }
+}
 
 export function bindDirectorTiming(shot, timingPlan) {
   return { ...timingPlan, source: timingSource(shot, parseDialogue(shot.dialogue)) }
@@ -22,8 +188,22 @@ export function prepareDirectorShot(shot, { sceneText, beatOrdinals, previousOrd
     || revealAfterBeatOrdinals.some((id) => !beatOrdinals.has(id) || !previousOrdinals.has(id))) {
     throw new Error('揭示依赖必须引用前镜已呈现的本场拍点；同镜的先后关系请用事件依赖')
   }
-  const timing = shot.timingPlan
+  const notes = []
+  let timing = shot.timingPlan
+  const autoTiming = config.storyboard?.autoTimingPlan !== false
+  const usable = timing && timing.version === TIMING_PLAN_VERSION && Array.isArray(timing.events) && timing.events.length
+  if (!usable && autoTiming) {
+    const built = buildDirectorTimingPlan(shot, { beatOrdinals })
+    if (!built.plan) throw new Error(built.error || '缺少版本 1 的导演时间计划')
+    timing = built.plan
+    notes.push('模型未给时间计划，平台按动作/台词/反应自动排布', ...built.notes)
+  } else if (usable) {
+    const normalized = normalizeDirectorTimingPlan(timing)
+    timing = normalized.plan
+    notes.push(...normalized.notes)
+  }
   if (timing?.version !== TIMING_PLAN_VERSION || !Array.isArray(timing.events)) throw new Error('缺少版本 1 的导演时间计划')
+  shot.timingPlan = timing
   const dialogue = (Array.isArray(shot.dialogue) ? shot.dialogue : []).map((line) => {
     if (!clean(line?.character) || !clean(line?.text) || !sourceText(shot.scriptSpan).includes(sourceText(line.text))) {
       throw new Error('台词必须保留本镜剧本片段的原句和说话人')
@@ -80,7 +260,7 @@ export function prepareDirectorShot(shot, { sceneText, beatOrdinals, previousOrd
   const draft = { ...shot, dialogue, startTime: 0,
     actionNote: [shot.visualIntent || shot.purpose, ...events.map((event) => event?.visibleEvidence)].filter(Boolean).join('\n') }
   const scheduled = applyShotTimingPlan({ ...draft, timingPlan: bindDirectorTiming(draft, plan) }, { checkDerived: false })
-  return { duration: scheduled.duration, dialogue, timingPlan: plan }
+  return { duration: scheduled.duration, dialogue, timingPlan: plan, notes }
 }
 
 // 续段的【人物初始位】确定性承接声明（2026-12-26）：续段首镜承接上一段末镜的既有站位，
@@ -136,6 +316,50 @@ export function splitOverlongDirectorSegment(segment, { minSeconds, maxSeconds }
     parts.push({ ...segment, blockingPlan, shots: shots.slice(start, nextCut[start]) })
   }
   return parts
+}
+
+// 场景级重分组（2026-12-26）：段内拆不动时，把整场镜序当成一条序列重新找合法切分。
+// 实测（ep55 场3 第 2 次规划）：末段 1.2+1.2+4.4+14.15+1.2 = 22.15s，段内任何切法都落不进
+// 4-15s——14.15s 长镜与 1.2s 尾镜既不能同段（15.35s 超上限），各自又成不了段（<4s），
+// 整份计划被打回重试，而模型并不写镜长、只能靠猜着改内容。镜序与镜内内容都不变，只重新分组；
+// 只有「不重分组就必然被拒」时才动，已合法的计划零改动（第一行即返回原数组）。
+// 边界：镜序是硬约束，所以「小镜正好落在全场末尾」时重分组同样无解（它只能和它后面的镜成组），
+// 这类只能由模型改内容切分（并入相邻镜或拆长镜），平台不替模型合并镜头。
+export function resegmentDirectorScene(segments, { minSeconds, maxSeconds }) {
+  const secondsOf = (seg) => Math.round((seg.shots || []).reduce((sum, shot) => sum + (Number(shot.duration) || 0), 0) * 1000) / 1000
+  const inBounds = (seg) => { const total = secondsOf(seg); return total >= minSeconds && total <= maxSeconds }
+  if (segments.every(inBounds)) return segments
+  const shots = segments.flatMap((seg, origin) => (seg.shots || []).map((shot) => ({ shot, origin })))
+  // 单镜就超上限：无解，只能由模型拆内容，保持原样让上层报错重试。
+  if (shots.some(({ shot }) => (Number(shot.duration) || 0) > maxSeconds)) return segments
+  const nextCut = new Array(shots.length + 1).fill(-1)
+  nextCut[shots.length] = shots.length
+  for (let start = shots.length - 1; start >= 0; start--) {
+    let duration = 0
+    let hasMain = false
+    for (let end = start; end < shots.length; end++) {
+      duration = Math.round((duration + (Number(shots[end].shot.duration) || 0)) * 1000) / 1000
+      if (duration > maxSeconds) break
+      hasMain ||= isMainAnchorShot(shots[end].shot)
+      if (duration >= minSeconds && hasMain && nextCut[end + 1] >= 0) nextCut[start] = end + 1
+    }
+  }
+  if (nextCut[0] < 0) return segments
+  // 调度卡口径与段内拆分一致：从某张原卡的首镜起头的组整卡保留，其余组按续段口径换掉【人物初始位】
+  //（原卡描述的是整段调度，中途起头的组不能再声明原段开场的初始位）。
+  const headOfOrigin = new Map()
+  shots.forEach((entry, index) => { if (!headOfOrigin.has(entry.origin)) headOfOrigin.set(entry.origin, index) })
+  const groups = []
+  for (let start = 0; start < shots.length; start = nextCut[start]) {
+    const end = nextCut[start]
+    const origin = shots[start].origin
+    const source = segments[origin]
+    const blockingPlan = headOfOrigin.get(origin) === start
+      ? String(source.blockingPlan || '')
+      : replacePlanSection(source.blockingPlan, '【人物初始位】', CONTINUATION_INITIAL_POSITIONS)
+    groups.push({ ...source, blockingPlan, shots: shots.slice(start, end).map((entry) => entry.shot) })
+  }
+  return groups
 }
 
 export function validateDirectorDialogue(sceneText, shots, knownSpeakers) {

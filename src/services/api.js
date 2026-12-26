@@ -160,12 +160,6 @@ export const api = {
   // 分镜工作台生成历史列表（全量稳定倒序 + 服务端失败分类，零 LLM）
   getStoryboardVideoJobs: (episodeId) =>
     request(`/episodes/${encodeURIComponent(episodeId)}/storyboard-video-jobs`, { timeout: QUERY_TIMEOUT_MS }),
-  // 某次出片任务当次英文提交稿（本地 submits 归档，零 LLM；无留痕时返回 found:false）
-  getVideoJobPrompt: (episodeId, jobId) =>
-    request(`/episodes/${episodeId}/video-jobs/${encodeURIComponent(jobId)}/prompt`, { timeout: QUERY_TIMEOUT_MS }),
-  // 当前稿实时编译英文预览（显式点击触发；现场翻译可能调文本模型，给足 LLM 超时）
-  previewSegmentVideoPrompt: (episodeId, segmentId, data = {}) =>
-    request(`/episodes/${episodeId}/segments/${segmentId}/video-prompt-preview`, { method: 'POST', body: data, timeout: LLM_TIMEOUT_MS }),
 
   generateScript: (data) => request('/generate/script', { method: 'POST', body: data, timeout: LLM_TIMEOUT_MS }),
   ipRoute: (data) => request('/generate/ip-route', { method: 'POST', body: data, timeout: LLM_TIMEOUT_MS }),

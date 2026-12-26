@@ -20,7 +20,10 @@ import crypto from 'node:crypto'
 import { query, execute } from '../db.js'
 
 // 导演计划或场级核对规则变更时，不复用早于该契约的检查点。
-export const STORYBOARD_CHECKPOINT_CONTRACT_VERSION = 'creative-contract-v11-checkpoint-after-structure'
+// v12（2026-12-26）：计划层时间计划治本——模型不再必填 timingPlan，缺失时由平台按动作/台词/反应
+// 确定性生成；模型给了则做确定性归一（负数等待秒数等无意义数值就地修正）。旧检查点里的镜是
+// 「模型手写事件表」的产物，与新逻辑不同源，必须作废一次。
+export const STORYBOARD_CHECKPOINT_CONTRACT_VERSION = 'creative-contract-v12-auto-timing-plan'
 
 const CHECKPOINT_METADATA_KEYS = new Set(['created_at', 'updated_at', 'createdAt', 'updatedAt', 'syncedAt', 'shotBindings'])
 

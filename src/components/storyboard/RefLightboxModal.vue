@@ -7,7 +7,7 @@ const props = defineProps({
   refItem: { type: Object, required: true },
   segShots: { type: Array, default: () => [] },
 })
-const emit = defineEmits(['close', 'locate-tag', 'select-shot-index'])
+const emit = defineEmits(['close', 'select-shot-index'])
 
 const kindText = computed(() => {
   const k = props.refItem.kind
@@ -70,18 +70,6 @@ const appearList = computed(() => (props.refItem.appear || []).filter((k) => k >
     </div>
     <template #foot>
       <button type="button" class="btn btn-line" @click="emit('close')">关闭</button>
-      <button
-        v-if="refItem.subjectNum"
-        type="button"
-        class="btn btn-primary"
-        @click="emit('locate-tag', { type: 'subject', num: refItem.subjectNum }); emit('close')"
-      >在提示词中定位 &lt;Subject {{ refItem.subjectNum }}&gt;</button>
-      <button
-        v-else-if="refItem.picNum"
-        type="button"
-        class="btn btn-primary"
-        @click="emit('locate-tag', { type: 'pic', num: refItem.picNum }); emit('close')"
-      >在提示词中定位 &lt;Picture {{ refItem.picNum }}&gt;</button>
     </template>
   </StoryboardModal>
 </template>

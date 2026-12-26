@@ -5,18 +5,18 @@
 //   2109907990638850050（api-detail 页「接口」一行；任何账号的 Key 都可直接调用）。
 //   节点结构取自作者导出的 api.json（38 节点，2026-12-08 逐节点核对）。
 //
-// 【与 h3yz（文武双全）的差别 —— 只差这两处，节点号其余完全相同】
-//   1. 参考图只有 6 个槽：265 的 ref_image_0..5 直连 LoadImage 51/49/50/43/19/23。
-//      图里【没有】199/200/201（图像7/8/9 组），所以 imageRefs=6。
-//      2026-12-08 实测：用 h3yz 提交会被云端拒绝
-//      （NODE_INFO_MISMATCH nodeId=199 node_not_found_in_workflow，未建任务）。
-//   2. 图里【没有】武打 LoRA 组（342/344/345）与速度滑块（366），因此本引擎
-//      不登记这些键，buildValues 也不下发——文戏武戏都只有图内两条底味 LoRA
-//      （53 dmad 0.75 / 400 MysticXXX 0.4）。
+// 【与 h3yz（文武双全）的差别】
+//   1. 节点结构已对齐（2026-12-26 用户导出的 api.json 逐节点核对）：265 的 ref_image_0..8 九个槽齐全
+//      （图像1..6 = LoadImage 51/49/50/43/19/23；图像7/8/9 = LoadImage 199/200/201，经 SetNode 202/203/204
+//      → GetNode 桥接 ref_image_6/7/8），图内作者备注「参考图像最多只能接入 9 张图像」。因此 imageRefs=9。
+//      旧注释「图里没有 199/200/201，所以 imageRefs=6」已过期；2026-12-08 实测「提交带 nodeId=199 被云端拒绝
+//      （NODE_INFO_MISMATCH，未建任务）」是当时图里还没有这组节点。
+//   2. 图里已有武打 LoRA 组（342/344/345）与速度滑块（366），但本引擎不登记这些键、buildValues 也不下发——
+//      沿用图内默认值，文戏武戏都只有图内两条底味 LoRA（53 dmad 0.75 / 400 MysticXXX 0.4）。
 //
 // 【连线核对（节点 265 MiniMaxH3ReferenceToVideo）】
 //   prompt=263.text；ref_image_0..5 = 51/49/50/43/19/23（槽位顺序≠节点号顺序）；
-//   ref_audio_0..2 = 48/14/15；ref_video_0 = 27（恒连无旁路，普通镜由 v4Video 传
+//   ref_image_6..8 = 199/200/201；ref_audio_0..2 = 48/14/15；ref_video_0 = 27（恒连无旁路，普通镜由 v4Video 传
 //   1 秒黑场占位）；length 由 259（秒）经 250 公式换算；画幅/像素 = 252；
 //   seed = 397；输出节点 364。
 // ═══════════════════════════════════════════════════════════════════════════
@@ -30,12 +30,12 @@ export default {
     kind: 'general',
     label: '终极篇-文武双全',
     short: '终极篇',
-    desc: 'YZ金鱼 MiniMax H3 终极篇-文武双全（公开版）· 6 参考图 + 3 音色 + 视频参考（无武打 LoRA 组）',
+    desc: 'YZ金鱼 MiniMax H3 终极篇-文武双全（公开版）· 9 参考图 + 3 音色 + 视频参考（武打 LoRA 组沿用图内默认，不下发）',
     isDefault: false,
   },
 
   capabilities: {
-    imageRefs: 6,
+    imageRefs: 9,
     audioRefs: 3,
     continuationVideo: true,
   },
@@ -52,6 +52,11 @@ export default {
     image3: { nodeId: '43', fieldName: 'image' },
     image4: { nodeId: '19', fieldName: 'image' },
     image5: { nodeId: '23', fieldName: 'image' },
+    // 图像7/8/9：经 SetNode(202/203/204)→GetNode 变量桥接 265 的 ref_image_6/7/8，
+    // 提交时直接下发 LoadImage 的 image widget，桥链原样传递（与 h3yz 同口径）。
+    image6: { nodeId: '199', fieldName: 'image' },
+    image7: { nodeId: '200', fieldName: 'image' },
+    image8: { nodeId: '201', fieldName: 'image' },
     audio0: { nodeId: '48', fieldName: 'audio' },
     audio1: { nodeId: '14', fieldName: 'audio' },
     audio2: { nodeId: '15', fieldName: 'audio' },

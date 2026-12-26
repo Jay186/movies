@@ -17,7 +17,7 @@ const props = defineProps({
 })
 const emit = defineEmits([
   'update:viewingJobId', 'update:selectedShotId', 'select-segment',
-  'toggle-play-all', 'go-video', 'open-sound', 'open-review', 'seek-prompt-shot',
+  'toggle-play-all', 'go-video', 'open-sound', 'open-review',
 ])
 const store = useProjectStore()
 const { thumbs, requestThumb } = useVideoThumbs()
@@ -104,6 +104,8 @@ const missingLocalFile = computed(() => {
   if (currentJob.value) return currentJob.value.fileExists === false
   return false
 })
+// 没有可播放成片时舞台不画播放器外框（竖屏画幅下外框太窄，文案塞不下会被裁切）
+const hasVideo = computed(() => !!activeVideoUrl.value && !videoError.value && !missingLocalFile.value)
 
 const playing = ref(false)
 const currentTime = ref(0)
@@ -207,7 +209,6 @@ function seekToShot(index, play = false) {
       if (play) playOnLoad = true
     }
   }
-  emit('seek-prompt-shot', idx)
 }
 
 // 进度条拖拽 seek
@@ -376,8 +377,9 @@ defineExpose({
         <div class="stage-main">
           <div ref="stageTopRef" class="stage-top">
             <div
+              v-if="hasVideo"
               class="video-canvas"
-              :class="{ 'is-playing': playing, 'has-video': !!activeVideoUrl && !videoError && !missingLocalFile }"
+              :class="{ 'is-playing': playing }"
               :style="canvasStyle"
             >
               <video
@@ -433,25 +435,27 @@ defineExpose({
                 <span class="vc-time mono"><b>{{ formatClock(currentTime) }}</b><i> / {{ formatClock(totalClock) }}</i></span>
               </div>
 
-              <div v-if="videoError || missingLocalFile" class="vs-empty">
-                <div class="vs-empty-text">
-                  <h4>该版本视频文件已不在本地</h4>
-                  <p>本地视频文件已清理或读取失败；当次提交的英文提示词仍可在右侧查看。</p>
-                </div>
-              </div>
-              <div v-else-if="!activeVideoUrl" class="vs-empty">
-                <div class="vs-empty-text">
-                  <template v-if="item.isGenerating">
+            </div>
+
+            <div v-else class="vs-empty">
+              <!-- 无成片：整块舞台居中提示，不再塞进画幅外框（竖屏外框过窄会被裁切） -->
+              <div class="vs-empty-text">
+                <div class="ve-main">
+                  <template v-if="videoError || missingLocalFile">
+                    <h4>该版本视频文件已不在本地</h4>
+                    <p>本地视频文件已清理或读取失败；当次提交的英文提示词仍可在右侧查看。</p>
+                  </template>
+                  <template v-else-if="item.isGenerating">
                     <h4>正在生成这条分镜成片…</h4>
                     <p>云端生成中，完成后页面会自动刷新显示成片。</p>
                   </template>
                   <template v-else>
                     <h4>本分镜还没有成片视频</h4>
                     <p>当前共 {{ item.shots.length }} 个镜头、合计 {{ durationSumRounded }}s。可先在下方核对镜头稿与参考图，出片在「短片」页进行。</p>
-                    <div class="ve-actions">
-                      <button type="button" class="btn btn-primary btn-sm" @click="emit('go-video')">去短片页出片 →</button>
-                    </div>
                   </template>
+                </div>
+                <div v-if="!videoError && !missingLocalFile && !item.isGenerating" class="ve-actions">
+                  <button type="button" class="btn btn-primary btn-sm" @click="emit('go-video')">去短片页出片 →</button>
                 </div>
               </div>
             </div>

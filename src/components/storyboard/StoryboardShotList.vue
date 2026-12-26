@@ -15,7 +15,7 @@ const props = defineProps({
 })
 const emit = defineEmits([
   'select-shot', 'open-duration', 'open-timing', 'open-edit', 'open-position',
-  'open-regen', 'open-versions', 'open-ref', 'locate-tag', 'open-sound', 'saved',
+  'open-regen', 'open-versions', 'open-ref', 'open-sound', 'saved',
 ])
 const store = useProjectStore()
 const { playingUrl, toggleVoice, stopVoice } = useVoicePlayer()
@@ -115,7 +115,6 @@ defineExpose({ revealShot })
         @open-regen="(sh) => emit('open-regen', sh)"
         @open-versions="(sh) => emit('open-versions', sh)"
         @open-ref="(r, idx) => emit('open-ref', r, idx)"
-        @locate-tag="(t) => emit('locate-tag', t)"
         @saved="emit('saved')"
       >
         <template #audio-play="{ audio }">

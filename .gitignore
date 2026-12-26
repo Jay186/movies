@@ -68,9 +68,3 @@ generated/
 
 # [约束 2026-10-01] 运行期落盘的 AI 原始响应调试文件（含真实剧本内容，勿入库）
 server/tasks/
-
-# [安全 2026-12-26] AI 工具的会话/项目数据目录（含对话记录与本机路径，勿入库）
-.codex/
-.workbuddy/
-.workbuddy-ai/
-*.miora

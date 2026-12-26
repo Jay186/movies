@@ -1216,7 +1216,9 @@ function validateShot(shot, index, previousEnd, names, errors, warnings, context
   // 时长规定固定上限，因此不能用未经来源确认的预算否决或改写原分镜。
   // 普通生成阶段仅保留观测结果；拍点间隔不是 Skill 或 Ref2VA 的失败条件。
   for (let i = 1; i < points.length; i++) if (points[i] <= points[i - 1]) pushIssue(warnings, 'ACTION_POINT_ORDER', '动作拍点未按时间递增', shot)
-  if (duration && Number.isFinite(start) && Number.isFinite(end) && end - start > duration) pushIssue(warnings, 'DURATION_MISMATCH', '时间轴长度大于 duration', shot)
+  // 浮点容差：start/end 是毫秒取整后的绝对时间，end-start 常比 duration 大 1e-15（如 23.85-22.65=1.2000000000000028），
+  // 不加容差会把「时间轴正好等于 duration」的镜误报成 DURATION_MISMATCH（ep55 实测 32/69 镜全是这种假阳性）。
+  if (duration && Number.isFinite(start) && Number.isFinite(end) && end - start > duration + 0.001) pushIssue(warnings, 'DURATION_MISMATCH', '时间轴长度大于 duration', shot)
   validateActionTiming(shot, errors)
 }
 function appendDurationBudgetIssues(document, context, errors, warnings) {

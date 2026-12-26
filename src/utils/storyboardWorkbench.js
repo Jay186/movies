@@ -2,24 +2,6 @@
 import { parseStateArray } from '../../shared/storyboardState.js'
 import { timingPlanValue } from '../../shared/storyboardTiming.js'
 
-export const H3_SIX_KEYS = [
-  'subject_definitions:',
-  'summary:',
-  'retention_analysis:',
-  'detailed_description:',
-  'overall_soundscape:',
-  'non_diegetic_music:',
-]
-
-export const H3_SEC_META = [
-  { h: H3_SIX_KEYS[0], zh: '主体定义', short: '主体' },
-  { h: H3_SIX_KEYS[1], zh: '任务概述', short: '概述' },
-  { h: H3_SIX_KEYS[2], zh: '留存分析', short: '留存' },
-  { h: H3_SIX_KEYS[3], zh: '详细描述', short: '详细描述' },
-  { h: H3_SIX_KEYS[4], zh: '整体声景', short: '声景' },
-  { h: H3_SIX_KEYS[5], zh: '非叙事配乐', short: '配乐' },
-]
-
 export function cleanSceneTitle(rawTitle) {
   const raw = String(rawTitle || '').trim()
   const stripped = raw.replace(/^\d+-\d+\s*/, '').trim()
@@ -106,91 +88,6 @@ export function createAssetMentionTokenizer({ characters = [], scenes = [], prop
     if (last < src.length) out.push({ text: src.slice(last), kind: 'text' })
     return out.length ? out : [{ text: src, kind: 'text' }]
   }
-}
-
-export function splitSixSections(promptText) {
-  const p = String(promptText || '')
-  const out = {}
-  const posList = H3_SIX_KEYS.map((h) => {
-    const idx = p.indexOf('\n' + h)
-    if (idx >= 0) return { h, start: idx + 1, bodyStart: idx + 1 + h.length }
-    if (p.startsWith(h)) return { h, start: 0, bodyStart: h.length }
-    return { h, start: -1, bodyStart: -1 }
-  })
-  for (let i = 0; i < H3_SIX_KEYS.length; i++) {
-    const cur = posList[i]
-    if (cur.start < 0) { out[H3_SIX_KEYS[i]] = { body: '', start: -1, bodyStart: -1 }; continue }
-    let end = p.length
-    for (let j = i + 1; j < H3_SIX_KEYS.length; j++) {
-      if (posList[j].start >= cur.bodyStart) { end = posList[j].start - 1; break }
-    }
-    out[H3_SIX_KEYS[i]] = { body: p.slice(cur.bodyStart, end).trim(), start: cur.start, bodyStart: cur.bodyStart }
-  }
-  return out
-}
-
-// 排除括号/列表引用中的 [Shot 1], [Shot 2]，顺序匹配真正切点起点（已在多份真实中英文稿验证）
-export function findShotStartsInBody(body, kCount) {
-  const pos = []
-  let cursor = 0
-  for (let k = 1; k <= kCount; k++) {
-    const needle = `[Shot ${k}] `
-    let found = -1
-    let from = cursor
-    while (true) {
-      const idx = body.indexOf(needle, from)
-      if (idx === -1) break
-      const before = body.slice(Math.max(0, idx - 6), idx)
-      const after = body.slice(idx + needle.length, idx + needle.length + 30)
-      const openParen = before.lastIndexOf('(')
-      const closeParen = before.lastIndexOf(')')
-      const isRef = (before.includes(',') && /[\(,、]\s*$/.test(before)) || before.trim().endsWith('(') || after.startsWith(',') || after.startsWith(']')
-      if (openParen > closeParen || isRef) { from = idx + needle.length; continue }
-      found = idx
-      break
-    }
-    if (found === -1) return null
-    pos.push(found)
-    cursor = found + needle.length
-  }
-  return pos
-}
-
-export function parseShotBlocks(promptText, kCount) {
-  const six = splitSixSections(promptText)
-  const dd = six[H3_SIX_KEYS[3]]
-  if (!dd || !dd.body) return { preamble: '', blocks: [], six, fallback: false }
-  const body = dd.body
-  const pos = findShotStartsInBody(body, kCount)
-  if (!pos) return { preamble: body.slice(0, 200), blocks: [body], six, fallback: true }
-  const blocks = pos.map((p, i) => body.slice(p, i + 1 < pos.length ? pos[i + 1] : body.length).trim())
-  return { preamble: body.slice(0, pos[0]).trim(), blocks, six, fallback: false }
-}
-
-// 提示词标签切 token：<d>…</d> / <Subject N> / <Picture N> / <Audio N> / <Video N> / [Shot N]
-const TOKEN_RE = /(<d>[^\n]*?(?:<\/d>|$)|<Subject\s+\d+>|<Picture\s+\d+>|<Audio\s+\d+>|<Video\s+\d+>|\[Shot\s+\d+\])/g
-export function tokenizePromptLine(line) {
-  const src = String(line ?? '')
-  const out = []
-  let last = 0
-  TOKEN_RE.lastIndex = 0
-  let m
-  while ((m = TOKEN_RE.exec(src)) !== null) {
-    if (m.index > last) out.push({ text: src.slice(last, m.index), kind: 'plain' })
-    const tok = m[0]
-    let kind = 'plain'
-    let num = null
-    if (tok.startsWith('<d>')) kind = 'dlg'
-    else if (tok.startsWith('<Subject')) { kind = 'subject'; num = Number(tok.match(/\d+/)?.[0]) || null }
-    else if (tok.startsWith('<Picture')) { kind = 'pic'; num = Number(tok.match(/\d+/)?.[0]) || null }
-    else if (tok.startsWith('<Audio')) { kind = 'aud'; num = Number(tok.match(/\d+/)?.[0]) || null }
-    else if (tok.startsWith('<Video')) { kind = 'video'; num = Number(tok.match(/\d+/)?.[0]) || null }
-    else if (tok.startsWith('[Shot')) { kind = 'shot' }
-    out.push({ text: tok, kind, num })
-    last = m.index + tok.length
-  }
-  if (last < src.length) out.push({ text: src.slice(last), kind: 'plain' })
-  return out.length ? out : [{ text: src, kind: 'plain' }]
 }
 
 export function aspectRatioValue(raw) {

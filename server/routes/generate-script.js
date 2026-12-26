@@ -34,6 +34,31 @@ import { currentBeatsForSource } from '../ai/storyboardReviewFlow.js'
 import { clearSceneCheckpoints } from '../ai/storyboardCheckpoint.js'
 import { resolveStyleLabelEn } from '../ai/compileShot.js'
 import { directorShotIssues } from '../ai/directorContract.js'
+import { locationRefKey } from '../../shared/storyboardState.js'
+
+// 重新提取的位置标签对齐（2026-12-26 治本）：同 sourceSceneId+localKey 的位置，中文标签以已落库的为准。
+// 实测 ep55：计划层模型把已落库的「供案」改写成「中轴供案」而英文没变，保存闸按「中文已改变须同步英文」
+// 判 422 —— 整集 69 镜生成完却落不了库。模型改写不是用户编辑，不该拦自动落库：只把会触发该闸的
+// 中文标签对齐回已落库命名（英文本来就相同），新位置与英文有变化的引用一律不动。
+function reconcileLocationLabels(episodeId, storyboard) {
+  const previousRows = query('SELECT scene_number, location_refs_json FROM storyboard_scenes WHERE episode_id = ?', [episodeId])
+  if (!previousRows.length) return
+  const previousByScene = new Map(previousRows.map((row) => [Number(row.scene_number), row.location_refs_json]))
+  for (const [index, scene] of (storyboard?.scenes || []).entries()) {
+    const previousRaw = previousByScene.get(index + 1)
+    if (!previousRaw || !Array.isArray(scene?.locationRefs)) continue
+    let previousRefs = []
+    try { previousRefs = JSON.parse(previousRaw) || [] } catch { previousRefs = [] }
+    const previousByKey = new Map(previousRefs.filter((ref) => locationRefKey(ref)).map((ref) => [locationRefKey(ref), ref]))
+    scene.locationRefs = scene.locationRefs.map((ref) => {
+      const before = previousByKey.get(locationRefKey(ref))
+      if (!before) return ref
+      const zhChanged = String(ref.labelZh || '') !== String(before.labelZh || '')
+      const enSame = String(ref.labelEn || '') === String(before.labelEn || '')
+      return zhChanged && enSame ? { ...ref, labelZh: before.labelZh } : ref
+    })
+  }
+}
 
 // 项目画风的类别（realistic / 3d-special / 2d …），供毒词豁免分桶使用；查不到返回空（退回仅按画风名豁免）。
 function styleCategoryOf(label) {
@@ -628,6 +653,7 @@ router.post('/storyboard', async (req, res) => {
     pendingAlerts = generated.alerts
     backfillStoryboardAssets(storyboard, assets)
     backfillStoryboardSpace(storyboard, scenes)
+    reconcileLocationLabels(episodeId, storyboard)
     const validation = validateStoryboardImport(storyboard, {
       script: episode.script_content,
       characters,
@@ -711,6 +737,7 @@ router.post('/storyboard', async (req, res) => {
         const partial = { scenes: completed }
         backfillStoryboardAssets(partial, assets)
         backfillStoryboardSpace(partial, scenes)
+        reconcileLocationLabels(episodeId, partial)
         const r = saveStoryboardDocument(episodeId, {
           storyboardScenes: partial.scenes,
           storyboard_confirmed: false,

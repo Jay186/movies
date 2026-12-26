@@ -17,7 +17,6 @@ import StoryboardToolbar from '../components/storyboard/StoryboardToolbar.vue'
 import StoryboardLeftRail from '../components/storyboard/StoryboardLeftRail.vue'
 import StoryboardStage from '../components/storyboard/StoryboardStage.vue'
 import StoryboardShotList from '../components/storyboard/StoryboardShotList.vue'
-import StoryboardPromptPanel from '../components/storyboard/StoryboardPromptPanel.vue'
 import RefLightboxModal from '../components/storyboard/RefLightboxModal.vue'
 import StoryboardQcDialog from '../components/storyboard/StoryboardQcDialog.vue'
 import ConfirmFailDialog from '../components/storyboard/ConfirmFailDialog.vue'
@@ -27,7 +26,6 @@ import ShotPositionDialog from '../components/storyboard/ShotPositionDialog.vue'
 import ShotRegenDialog from '../components/storyboard/ShotRegenDialog.vue'
 import ShotVersionsDialog from '../components/storyboard/ShotVersionsDialog.vue'
 import SegmentSoundDialog from '../components/storyboard/SegmentSoundDialog.vue'
-import ScriptCompareDialog from '../components/storyboard/ScriptCompareDialog.vue'
 
 import { useStoryboardQc } from '../composables/useStoryboardQc'
 import { createAssetMentionTokenizer, hasTimingPlan as shotHasTimingPlan } from '../utils/storyboardWorkbench'
@@ -196,14 +194,6 @@ const jobsBySegSummary = computed(() => {
   return map
 })
 
-const curOkJobs = computed(() => curSegJobs.value.filter((j) => j.status === 'succeeded'))
-const curCurrentJob = computed(() => {
-  const item = selectedItem.value
-  if (!item) return null
-  return curOkJobs.value.find((j) => j.resultUrl && j.resultUrl === item.videoUrl) || (item.videoUrl ? curOkJobs.value[0] : null)
-})
-const curViewingJob = computed(() => curOkJobs.value.find((j) => String(j.id) === String(viewingJobId.value)) || null)
-
 const producedSegmentCount = computed(() => flatSegments.value.filter((x) => !!x.videoUrl).length)
 const playingAll = ref(false)
 function togglePlayAll() {
@@ -261,7 +251,6 @@ const warningsByShot = computed(() => {
 const pageRef = ref(null)
 const stageRef = ref(null)
 const shotListRef = ref(null)
-const promptPanelRef = ref(null)
 
 async function locateShotById(shotId) {
   if (shotId == null) return
@@ -280,7 +269,6 @@ async function locateShotById(shotId) {
     el.scrollIntoView({ behavior: 'smooth', block: 'center' })
     if (el.animate) el.animate([{ boxShadow: '0 0 0 2px rgba(200,245,66,0.75)' }, { boxShadow: 'none' }], { duration: 1800 })
   }
-  promptPanelRef.value?.scrollToShotBlock?.(Math.max(0, idx))
 }
 
 // 键盘 ← / → 切分镜（弹窗打开或输入框聚焦时不响应）
@@ -399,14 +387,10 @@ function openSoundForTargetShot() {
   openSoundModal(item || selectedItem.value)
 }
 
-// 参考图灯箱与提示词定位联动
+// 参考图灯箱
 function openRefLightbox(refItem) {
   activeRefItem.value = refItem
   activeModal.value = 'lightbox'
-}
-function locateInPromptFromModal(tag) {
-  activeModal.value = null
-  nextTick(() => promptPanelRef.value?.locateTag?.(tag))
 }
 function selectShotFromCard(shot, opts = {}) {
   selectedShotId.value = shot.id
@@ -559,12 +543,6 @@ onBeforeUnmount(() => {
   if (jobPollTimer) clearInterval(jobPollTimer)
 })
 
-// 当前分镜剧本原文（按 storyboardSceneId 精确取 stageContext.sceneScripts）
-const currentScriptText = computed(() => {
-  const scId = selectedItem.value?.scene?.id
-  if (scId == null) return ''
-  return stageContext.value.sceneScripts?.[scId] || ''
-})
 </script>
 
 <template>
@@ -652,7 +630,6 @@ const currentScriptText = computed(() => {
             @go-video="goVideo()"
             @open-sound="openSoundModal()"
             @open-review="activeModal = 'review'"
-            @seek-prompt-shot="(idx) => promptPanelRef?.scrollToShotBlock?.(idx)"
           />
 
           <StoryboardShotList
@@ -671,7 +648,6 @@ const currentScriptText = computed(() => {
             @open-regen="(sh) => openShotModal('regen', sh)"
             @open-versions="(sh) => openShotModal('versions', sh)"
             @open-ref="openRefLightbox"
-            @locate-tag="(t) => promptPanelRef?.locateTag?.(t)"
             @open-sound="openSoundModal()"
             @saved="refreshAfterWrite"
           />
@@ -688,17 +664,6 @@ const currentScriptText = computed(() => {
         </div>
       </main>
 
-      <StoryboardPromptPanel
-        ref="promptPanelRef"
-        :item="selectedItem"
-        :seg-ctx="curSegCtx"
-        :viewing-job="curViewingJob"
-        :current-job="curCurrentJob"
-        :viewing-job-id="viewingJobId"
-        :selected-shot-id="selectedShotId"
-        @select-shot-index="(idx) => { const sh = selectedItem?.shots?.[idx]; if (sh) { selectedShotId = sh.id; stageRef?.seekToShot?.(idx, false) } }"
-        @open-compare="activeModal = 'compare'"
-      />
     </div>
 
     <!-- 导入弹窗（v-model 兼容） -->
@@ -775,21 +740,11 @@ const currentScriptText = computed(() => {
       @close="activeModal = null"
       @saved="onSoundSaved"
     />
-    <ScriptCompareDialog
-      v-if="activeModal === 'compare' && selectedItem"
-      :item="selectedItem"
-      :script-text="currentScriptText"
-      :tokenizer="tokenizer"
-      :selected-shot-id="selectedShotId"
-      @close="activeModal = null"
-      @select-shot="(sh) => { selectShotFromCard(sh, { seek: true }) }"
-    />
     <RefLightboxModal
       v-if="activeModal === 'lightbox' && activeRefItem"
       :ref-item="activeRefItem"
       :seg-shots="selectedItem?.shots || []"
       @close="activeModal = null"
-      @locate-tag="locateInPromptFromModal"
       @select-shot-index="(idx) => { activeModal = null; const sh = selectedItem?.shots?.[idx]; if (sh) selectShotFromCard(sh) }"
     />
     <StoryboardQcDialog

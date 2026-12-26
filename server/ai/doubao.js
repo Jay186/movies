@@ -24,7 +24,7 @@ import { buildSpaceTypeTable } from './skillContract.js'
 import { parseScriptSceneBlocks, parseScriptDurationHint, storyboardDurationBudgetIssues } from './scriptBlocks.js'
 import { scheduleDialogue, dialogueContentSeconds, dialogueTailHoldSeconds } from './dialogueTiming.js'
 import { applyShotTimingPlan, timingPlanValue, shotTimingEvaluation } from './shotTimingPlan.js'
-import { bindDirectorTiming, prepareDirectorShot, splitOverlongDirectorSegment, validateDirectorDialogue } from './storyboardDirectorPlan.js'
+import { bindDirectorTiming, prepareDirectorShot, splitOverlongDirectorSegment, resegmentDirectorScene, validateDirectorDialogue } from './storyboardDirectorPlan.js'
 import { buildScriptBeats } from './scriptBeats.js'
 import { parseScriptDocument } from './scriptDocument.js'
 import { validateStoryboardImport, validateStoryboardPerformance, validateStoryboardDocument, parseActionTimeUpperBounds, parseActionTimeLowerBounds, rebaseActionTimeText, parseActionPoints, demoteExtraActionBeats, stateAnchorRequirements, PERF_DISPLAY_VERBS, reactionReceiverOf } from './storyboardContractValidator.js'
@@ -2010,7 +2010,7 @@ export async function generateStoryboard(script, style = config.defaultArtStyle,
   const planDurationViolations = (segments) => segments.flatMap((seg, i) => {
     const parts = (seg.shots || []).map((s) => Number(s.duration) || 0)
     const sum = Math.round(parts.reduce((n, d) => n + d, 0) * 1000) / 1000
-    return sum < planSegMin || sum > planSegMax ? [`第 ${i + 1} 段 ${sum}s（${parts.join('+')}s）不在段边界 ${planSegMin}-${planSegMax}s；请重组切点，不为凑段长拖长短镜`] : []
+    return sum < planSegMin || sum > planSegMax ? [`第 ${i + 1} 段 ${sum}s（${parts.join('+')}s）不在段边界 ${planSegMin}-${planSegMax}s；镜长由平台按内容推导、不能改秒数：请把装不进任何段的小镜内容并入相邻镜，或把超长镜按台词/动作拆成两镜，不为凑段长拖长短镜`] : []
   })
   const validatePlanCausality = (segments, diagnostics) => {
     const previous = []
@@ -2128,7 +2128,7 @@ ${taskRules.plan}
 ${skillRules.decision}
 </skill_decision_rules>
 ${taskRules.visualQualityPlan ? `<skill_visual_quality_rules>\n${taskRules.visualQualityPlan}\n</skill_visual_quality_rules>` : ''}
-${planCombatBlock ? `${planCombatBlock}\n【打戏规则适用范围】以上打戏规则用于决定本场打斗镜的切点密度、景别机位交替与运镜选型；其输出格式、JSON 字段、时长与段/切边界一律服从下方【计划硬约束】与【时间计划】（不写 description、不写 At 时间戳或正文秒数）。文戏镜仍以分镜规则为准。` : ''}
+${planCombatBlock ? `${planCombatBlock}\n【打戏规则适用范围】以上打戏规则用于决定本场打斗镜的切点密度、景别机位交替与运镜选型；其输出格式、JSON 字段、时长与段/切边界一律服从下方【计划硬约束】与【时间排布】（不写 description、不写 At 时间戳或正文秒数）。文戏镜仍以分镜规则为准。` : ''}
 <skill_blocking_rules>
 ${skillRules.blocking}
 </skill_blocking_rules>
@@ -2139,34 +2139,35 @@ ${assetListPrompt}
 已注册场景来源ID（只作引用）：${JSON.stringify((selectStoryboardContextAssets(assets || {}, { scene: scope }).scenes || []).filter((row) => row && typeof row === 'object').map((row) => ({ id: row.id, name: row.title || row.name })))}
 ${styleLockRule(style, options.styleCategory || '')}
 【计划硬约束】
-1. 先找每个原文拍点必须让观众看到的变化，再决定景别、机位和切点。段 ${planSegMin}-${planSegMax} 秒、镜 ${planCutMin}-${planCutMax} 秒。若主拍法会遮住关键结果或装不下先后动作，可附一个覆盖同样内容的 alternativeSegments 数组（与 segments 同构），将接触、动作或反应改用前后镜交代；完整台词不得重复。系统按实际事件与台词用时校验，选择首个可执行方案。每段至少留一镜承担本段主要叙事。切点与镜数服务于叙事需要，不是拍点数量的机械映射：无位移冲突的静态/亲密/氛围戏优先单段少镜（可一镜到底），台词密集前置，段尾可用 hold 事件做氛围留白（数秒级，保留呼吸微动）；时长按事件真实所需分配——微动作（表情/视线/轻蹭/挪动）0.6-1 秒即可，大位移或姿态变化 2-4 秒，不为凑时长拖长事件；反应/视线/特写插入拍可用亚秒短切（${planCutMin}-1s，仅限无台词的短促画面；有台词的镜时长须装下完整台词）。亚秒短镜应在同一段内与其他镜混排，每段总时长仍须落在 ${planSegMin}-${planSegMax}s 内，不要把一串亚秒短镜单独凑成不足 ${planSegMin}s 的小段。镜长由 timingPlan 事件时长精确计算（支持小数毫秒精度，平台不再把镜长向上取整为整数秒）。
+1. 先找每个原文拍点必须让观众看到的变化，再决定景别、机位和切点。段 ${planSegMin}-${planSegMax} 秒、镜 ${planCutMin}-${planCutMax} 秒。若主拍法会遮住关键结果或装不下先后动作，可附一个覆盖同样内容的 alternativeSegments 数组（与 segments 同构），将接触、动作或反应改用前后镜交代；完整台词不得重复。系统按实际事件与台词用时校验，选择首个可执行方案。每段至少留一镜承担本段主要叙事。切点与镜数服务于叙事需要，不是拍点数量的机械映射：无位移冲突的静态/亲密/氛围戏优先单段少镜（可一镜到底），台词密集前置，段尾可用无动作的停留镜做氛围留白（数秒级，保留呼吸微动）；时长按事件真实所需分配——微动作（表情/视线/轻蹭/挪动）0.6-1 秒即可，大位移或姿态变化 2-4 秒，不为凑时长拖长事件；反应/视线/特写插入拍可用亚秒短切（${planCutMin}-1s，仅限无台词的短促画面；有台词的镜时长须装下完整台词）。亚秒短镜应在同一段内与其他镜混排，每段总时长仍须落在 ${planSegMin}-${planSegMax}s 内，不要把一串亚秒短镜单独凑成不足 ${planSegMin}s 的小段。镜长由平台按你写的动作与台词用时自动计算（支持小数毫秒精度，平台不再把镜长向上取整为整数秒），你不要写 duration。
 2. 每个剧本信息点都要有明确的主承担镜；必要时可让紧邻镜头分担同一拍点的动作和反应，但不重复台词。scriptSpan 必须从本场原文逐字复制，不得概括、跨段拼接或遗漏台词。
 3. dialogue 逐句保留原文与说话人（dialogue.character 逐字照抄剧本原说话人——即使该说话人不在角色资产清单也照抄，不得改成清单内的群体角色名或他人名；与下方 characters 入画资产栏分工不同），tone 写 2-8 字声学递送状语（语速偏慢须含「低语/拖长/一字一顿」等词、偏快须含「急促/连珠/拔高/抢话」等词，以便平台识别语速档位估时）；不得提前写 startTime/endTime，平台统一排轴。同一镜头最多 3 个不同说话人（出片引擎音色槽上限 3）：超过时必须拆成多镜分摊说话人，否则第 4 人起没有参考音色。
 ${storyboardCharacterScopeRule()} 资产名单纪律：characters/sceneAssets/propAssets 只填上方资产清单里逐字存在的名称（不带 @ 前缀、不用剧本称谓/外号代替清单名）；不在清单的名字平台会先按项目别名与包含关系归一；仍无法归一的会从入画资产栏移除并告警（不再整单打回），该镜入画资产以归一后的清单名为准。此纪律只管入画资产栏，不管 dialogue.character：原文台词的说话人未建角色卡时，不要写进 characters，改填本镜实际入画的清单内角色（围观群众戏通常填对应的群体角色资产），dialogue.character 仍保留原文说话人。
-4. visualIntent 只写一句拍摄意图（独立必填），供后续单镜生成展开，不得写成完整 description。每条可解析台词必须在其原文所在镜按顺序完整出现一次。purpose 与 goal 是两个独立字段，不得合并或互相替代：purpose 只写一句叙事任务（本镜叙事功能），不得包含目标/障碍/战术/反应分段；goal 是表演行四段式（目标 | 障碍 | 战术 | 反应），凡 characters 非空（有角色/画外说话人）的镜必须独立完整输出——把四段写进 purpose 而省略 goal 属于缺字段，计划会被拒；characters 为空的纯空镜/环境镜可填 goal:""。goal 的「反应」段只能写本镜 scriptSpan/拍点内接收者真实发生的可见反应（并有 timingPlan 主体事件承载）；属于后续镜的反应不得提前写进本镜，本镜写接收者的即时反应（未回应/停顿/保持）。
+4. visualIntent 只写一句拍摄意图（独立必填），供后续单镜生成展开，不得写成完整 description。每条可解析台词必须在其原文所在镜按顺序完整出现一次。purpose 与 goal 是两个独立字段，不得合并或互相替代：purpose 只写一句叙事任务（本镜叙事功能），不得包含目标/障碍/战术/反应分段；goal 是表演行四段式（目标 | 障碍 | 战术 | 反应），凡 characters 非空（有角色/画外说话人）的镜必须独立完整输出——把四段写进 purpose 而省略 goal 属于缺字段，计划会被拒；characters 为空的纯空镜/环境镜可填 goal:""。goal 的「反应」段只能写本镜 scriptSpan/拍点内接收者真实发生的可见反应（平台会据此把接收者的反应排进本镜时间）；属于后续镜的反应不得提前写进本镜，本镜写接收者的即时反应（未回应/停顿/保持）。
 5. shotRole 标「主镜/辅助镜」；每镜必须明确 shotType/cameraAngle/cameraElevation/cameraMovement。cameraAngle 必须从 ${CAMERA_ANGLE_VALUES.join('、')} 中选择一个单值，俯仰单独写 cameraElevation，不得将角度、方位或多个机位拼进 cameraAngle。cameraMovement 从上文《运镜枚举》中选；其中本身不带方向的运镜必须写明方向——${cameraMovementDirectionText()}——不得只写不带方向的词（出片引擎需要方向，缺方向时成片的运镜方向会与设计不符）。机位由你直接选型落地，逐镜层不得重新选型。shotType 必须装得下本镜调度：同一镜内有角色走位或位移（走到、跑向、起身、退开、被打飞）、要在两个角色之间递送或接触、或要看清脚下与重心时，用中景或更松的景别；近景/特写只承载不改变位置的小幅动作（表情、视线、手部细节），既要走位又要紧景别细节时拆成前后两镜。「情绪越强景别越紧」只适用于没有位移的镜。每镜必须输出 spaceType（S1~S4/O1/O2/X 之一；默认与本镜所挂场景资产标注的空间类型一致，本镜视点跨入其他空间时按实际空间选并让 sceneAssets 挂对应空间条目）与 spaceEvidence（写一句客观物理特征依据，如「约20㎡客厅」「两侧高墙夹持仅容一人」，不必硬抄原文，但须与 spaceType 自洽：O2 须写明受限/夹持，室内 S 类不要写成露天/街道）。
-6. ${locationRefsOutputRule()}场级 locationRefs 仅登记实际需要的局部支撑位置；sourceSceneId 取下方已注册场景ID，sourceFingerprint 留空由平台绑定，证据逐字引自场景说明或本场原文。有主要动作时输出 actionIntent：subject=发起者、action=主动作、target=作用对象（无则空）、causeSpan=诱因的剧本原文逐字片段（无则空）。反应由 goal 与时间事件承载，动作结果由 visibleEvidence 说明，不重复输出结构状态。接触、支撑或持物是本镜关键事实时，composition 与 visibleEvidence 须说明画面如何让观众辨认该关系；不能只写情绪或意图。反应不得早于诱因，靠近目标的动作方向必须与站位一致。
-7. ${scopeBeats.length ? `【剧本拍点】每镜必须输出 scriptBeatIds（本场拍点序号，如 [1,2]）；每个拍点至少被一镜承接，且镜序与原文一致。` : ''}director.viewpoint 写观众随谁或从哪里观察，composition 写优先看清什么以及如何避免遮挡，revealAfterBeatOrdinals 只填前镜必须已发生的本场拍点序号，无则 []。同镜内的因果按事件 after 依赖表达。
-【时间计划】每镜必填 timingPlan。version=1；常规填 tailHoldSeconds:0，确有额外镜尾停留时同填 tailHoldSeconds 与 tailReason。已经写成 hold 事件的停留不要再重复填镜尾秒数；不填单镜 duration 或绝对时间戳。每个事件有唯一字符串 id、after（完成后才开始的事件 id 数组）、offsetSeconds（额外等待秒数，通常 0）、reason。kind=action 时填 phase（preparation / execution / result / reaction）、durationSeconds（正数，支持小数、建议按 0.1s 精度填，如 0.5、0.8；按真实所需：微动作 0.6-1 秒、亚秒反应/特写插镜 0.4-0.9 秒，大位移/姿态变化 2-4 秒）。一个镜只安排一个 execution，必须填简短、可直接在画面辨认的 visibleEvidence；其他阶段有关键可见结果也填。只拍反应或结果时，若所拍变化用 kind=action，变化本身仍须作为本镜唯一 execution；reaction/result 仅承载本镜主动作的附加阶段。上镜已发生的动作结果（如剧本写「△婚书已被撕成两半」「门已被推开」时，该结果在上镜已演出）是本镜开场的既有状态：不排成本镜的 result 或 action 事件（result 排轴必须在本镜主动作之后，放最前会被判违规），把它写进本镜画面描述与开场态即可，本镜排轴从真正新发生的变化开始。纯保持用 hold，禁止为补阶段编造原文不存在的动作。静态定场（环境建立、角色已在进行的持续状态，如已躺卧休息、呼吸微动）同样用 hold，不标 action；action 仅用于本镜内新发生的可见动作变化，且必须配 actionIntent。对话事件 kind=dialogue，只填 dialogueIndex（从 0 开始），平台按锁定台词语气估时，每句恰好一次。没有动作时可用 dialogue、pause 或 hold；pause/hold 填 durationSeconds，不填 phase，hold 可填 visibleEvidence 说明维持姿态时仍可见的微动。仅剧本确实要求冻结时才声明全体冻结，普通停留保留呼吸等微动。hold 只表示姿态基本不变（停留、未回应、呼吸微动）；接收者因主动作发生的可见位移或姿态变化（被击退、跌倒、起身、转头、表情明显改变）属于主动作的反应阶段，用 kind=action、phase=reaction 登记，不要写成 hold——hold 在出片稿里按保持段下达，与动作正文互相矛盾。
-【事件来源与主体】每个事件都输出 sourceRefs:[{beatOrdinal:本场拍点序号,factId:可选事实编号}]；仅引用本镜 scriptSpan 承接的原文拍点。动作及保持事件另输出 subjects:[实际动作或保持的角色/物名称]，每个阶段分别点明主体，不能用本镜主动作主体代替所有后续阶段。【反应联动·硬约束（2026-11-23 实测高频）】goal 反应段点名的接收者，必须在本镜 events 里有一条以他为主体的 action 或 hold 事件——哪怕设计是「未回应/停顿/保持」，也要建一条 hold 事件并在 visibleEvidence 写清可见结果；接收者没有事件，就等于这个反应在本镜不存在，计划会被直接打回重排（ep48 连续两次因此失败）。反过来说：下一镜才发生的反应不得写进本镜 goal 的反应段。自动候选事实是对原文的待核对解释，原文与资产 description 高于候选，不得复制候选中的明显错误。
+6. ${locationRefsOutputRule()}场级 locationRefs 仅登记实际需要的局部支撑位置；sourceSceneId 取下方已注册场景ID，sourceFingerprint 留空由平台绑定，证据逐字引自场景说明或本场原文。有主要动作时输出 actionIntent：subject=发起者、action=主动作、target=作用对象（无则空）、causeSpan=诱因的剧本原文逐字片段（无则空）。反应由 goal 的反应段承载（点名接收者），动作结果写进 actionIntent.action，不重复输出结构状态。接触、支撑或持物是本镜关键事实时，composition 须说明画面如何让观众辨认该关系；不能只写情绪或意图。反应不得早于诱因，靠近目标的动作方向必须与站位一致。
+7. ${scopeBeats.length ? `【剧本拍点】每镜必须输出 scriptBeatIds（本场拍点序号，如 [1,2]）；每个拍点至少被一镜承接，且镜序与原文一致。` : ''}director.viewpoint 写观众随谁或从哪里观察，composition 写优先看清什么以及如何避免遮挡，revealAfterBeatOrdinals 只填前镜必须已发生的本场拍点序号，无则 []。同镜内的因果用 actionIntent.causeSpan（逐字引原文）表达，不要写事件依赖。
+【时间排布·不要输出 timingPlan】时间排布由平台按你给的内容自动生成，你**不要**输出 timingPlan / events / 任何秒数或时间戳，也**不要**写单镜 duration。平台排布规则：先放本镜主动作（actionIntent），再按原文顺序放全部台词，最后放 goal 反应段点名的接收者反应；若 actionIntent.causeSpan 逐字落在某句台词里，说明该动作由这句台词触发，平台会把该台词排在动作之前。你要做的是把内容写准：① actionIntent.subject/action 写清谁做了什么（无动作的静态镜可留空）；② dialogue 逐句保留原文与顺序（每句恰好一次，说话人逐字照抄原文）；③ goal 的「反应」段必须点名接收者并写他在本镜内可见的反应（未回应/停顿/保持也要写），下一镜才发生的反应不得写进本镜；④ 每镜 scriptBeatIds 写全本镜承接的拍点序号。
+【主体与依据】动作主体写在 actionIntent.subject；接收者反应主体写在 goal 反应段（点名角色名，用资产清单里的名字）。不要写事件表，也不要写 subjects / sourceRefs / visibleEvidence / reason —— 这些由平台派生。自动候选事实是对原文的待核对解释，原文与资产 description 高于候选，不得复制候选中的明显错误。
 【外观红线】动作、visibleEvidence 及一切可见证据描述只能使用对应资产 description 已声明的身体结构与部位；description 明确否定的部位（如「无四肢分指」）禁止出现对应的独立活动词汇（如手指、指节、握拳、分指动作）。角色没有的部位不得成为动作主体或可见证据——语义复核员会按资产 description 逐条比对外观事实，此类违规直接导致整单计划被毙。
-8. 输出结构：{"title":"场次标题","locationRefs":[],"segments":[{"overallSoundscape":"环境底噪","nonDiegeticMusic":"","blockingPlan":"六段式调度卡（见调度规则）：【场景坐标系】方位基必须写明机位在哪一侧（如「南=床尾，也是本段机位所在」）——不写机位锚，下游镜级的画面左/右无换算基准，只能脑补，实测会整段镜像；【人物初始位】用绝对方位+依托物+朝向+姿态，禁画面左/右","shots":[{"scriptSpan":"原文片段"${scopeBeats.length ? ',"scriptBeatIds":[1]' : ''},"visualIntent":"一句拍摄意图","director":{"viewpoint":"观察视点","composition":"让关键变化可见的构图","revealAfterBeatOrdinals":[]},"timingPlan":{"version":1,"tailHoldSeconds":0,"tailReason":"","events":[{"id":"main","kind":"action","phase":"execution","after":[],"offsetSeconds":0,"durationSeconds":2,"reason":"动作所需安排","sourceRefs":[{"beatOrdinal":1}],"subjects":["发起角色"],"visibleEvidence":"本事件可见结果"},{"id":"words","kind":"dialogue","dialogueIndex":0,"after":["main"],"offsetSeconds":0,"reason":"本镜第1句台词在动作后发声","sourceRefs":[{"beatOrdinal":1}]}]},"dialogue":[{"character":"说话人","tone":"声学语气","text":"原文台词","offscreen":false}],"purpose":"一句叙事任务（不含目标/障碍/战术/反应）","goal":"目标{及物动词·指向对手，写他要从具体某个人身上拿到什么；非对抗场景（亲密/安抚/守护）用给予与维持型及物动词（哄…安心入睡/让…放松下来/护着…不被惊醒），同样必须指向具体对手；禁止状态词或展示类动词（${PERF_DISPLAY_VERBS.join('/')}），否则计划被拒} | 障碍{什么挡着·代价} | 战术{动作动词} | 反应{接收者的可见反应}","emotionTone":"情绪基调","shotRole":"主镜","shotType":"中景","cameraAngle":"侧45度","cameraElevation":"微俯","cameraMovement":"固定","lens":"标准 35mm","colorLighting":"主色调/高光与阴影色/色温/光源方向（供逐镜画面与末帧光位使用）。色温与光源方向必须与对应场景资产描述里已声明的光位一致，不得自造冷暖基调、不得给资产已声明的光源改色（如资产声明冷白光，禁止写成暖光）","spaceType":"S2","spaceEvidence":"室内客厅约20㎡","actionIntent":{"subject":"发起者","action":"主动作","target":"作用对象或空","causeSpan":"诱因剧本原文或空"},"characters":["画面内角色"],"sceneAssets":["场景"],"propAssets":[]}]}]}`,
+8. 输出结构：{"title":"场次标题","locationRefs":[],"segments":[{"overallSoundscape":"环境底噪","nonDiegeticMusic":"","blockingPlan":"六段式调度卡（见调度规则）：【场景坐标系】方位基必须写明机位在哪一侧（如「南=床尾，也是本段机位所在」）——不写机位锚，下游镜级的画面左/右无换算基准，只能脑补，实测会整段镜像；【人物初始位】用绝对方位+依托物+朝向+姿态，禁画面左/右","shots":[{"scriptSpan":"原文片段"${scopeBeats.length ? ',"scriptBeatIds":[1]' : ''},"visualIntent":"一句拍摄意图","director":{"viewpoint":"观察视点","composition":"让关键变化可见的构图","revealAfterBeatOrdinals":[]},"dialogue":[{"character":"说话人","tone":"声学语气","text":"原文台词","offscreen":false}],"purpose":"一句叙事任务（不含目标/障碍/战术/反应）","goal":"目标{及物动词·指向对手，写他要从具体某个人身上拿到什么；非对抗场景（亲密/安抚/守护）用给予与维持型及物动词（哄…安心入睡/让…放松下来/护着…不被惊醒），同样必须指向具体对手；禁止状态词或展示类动词（${PERF_DISPLAY_VERBS.join('/')}），否则计划被拒} | 障碍{什么挡着·代价} | 战术{动作动词} | 反应{接收者的可见反应}","emotionTone":"情绪基调","shotRole":"主镜","shotType":"中景","cameraAngle":"侧45度","cameraElevation":"微俯","cameraMovement":"固定","lens":"标准 35mm","colorLighting":"主色调/高光与阴影色/色温/光源方向（供逐镜画面与末帧光位使用）。色温与光源方向必须与对应场景资产描述里已声明的光位一致，不得自造冷暖基调、不得给资产已声明的光源改色（如资产声明冷白光，禁止写成暖光）","spaceType":"S2","spaceEvidence":"室内客厅约20㎡","actionIntent":{"subject":"发起者","action":"主动作","target":"作用对象或空","causeSpan":"诱因剧本原文或空"},"characters":["画面内角色"],"sceneAssets":["场景"],"propAssets":[]}]}]}`,
       },
       { role: 'user', content: `本场剧本（第 ${scope.index}/${scope.total} 场「${scope.title || ''}」）：\n${scope.text}${beatListBlock}${parseScriptDurationHint(scope.text, { scope: 'scene' }) ? `\n本场时长标注：${JSON.stringify(parseScriptDurationHint(scope.text, { scope: 'scene' }))}。预估仅供参考；目标允许核对，明确上限不可超出，不为凑秒数删事件或拉长空镜。` : ''}${wholeBudget ? `\n全集时长标注：${JSON.stringify(wholeBudget)}。它属于全集，不能每场重复套用；估计值不强制锚定。` : ''}${Number.isFinite(scope.secondsRemaining) ? `\n全集硬预算当前剩余可用：${scope.secondsRemaining}s（本场计划总时长不得超过此剩余值）。` : ''}${Number.isFinite(scope.budgetTargetSeconds) ? `\n本场时长参考配额：约 ${scope.budgetTargetSeconds}s（按剩余场次均摊的建议目标，可在全集剩余预算内按剧情轻重前后浮动；不删减剧本事件与完整台词）。` : ''}${String(scope.prevFinalFrame || '').trim() ? `\n上一场末镜收尾画面（供本场开场站位与承接参考，不替代本场原文）：${String(scope.prevFinalFrame).trim()}` : ''}${extraNote}` },
     ]
     let lastError = null
     let lastPlanFailure = null
     let lastDumpPath = ''
-    // 3 轮尝试（2026-12-22，ep52 两轮实证：attempt 1 常已修好多数问题只差最后一处，
-    // 2 轮用尽功亏一篑；多出的轮次只在失败路径发生，成功路径零开销）
-    for (let attempt = 0; attempt < 3; attempt++) {
+    // 4 轮尝试（2026-12-22 ep52 两轮实证：attempt 1 常已修好多数问题只差最后一处；
+    // 2026-12-26 ep55 场3 实证：镜长改由平台推导后，「小镜落在全场末尾装不进任何段」这类
+    // 结构性诊断要靠模型改内容切分，3 轮刚好用尽才过——第 4 轮只在失败路径发生，成功路径零开销）
+    for (let attempt = 0; attempt < 4; attempt++) {
       let raw = ''
       let failedParsedPlan = null
       try {
         raw = await chatCompletion(attempt === 0 ? messages : [
           ...messages,
           { role: 'assistant', content: String(lastPlanFailure?.raw || JSON.stringify(lastPlanFailure?.plan || {})) },
-          { role: 'user', content: `上一次完整计划未通过校验。请针对诊断修复，不要只重写无关计划。每项诊断标明责任拍点或字段；只修对应责任镜/字段，同时保留全部 scriptBeatIds、逐字剧本文段、台词原文与顺序、段镜结构、空间调度及未被指认的机位。若诊断缺 goal：goal 不得省略或并入 purpose——把「目标 | 障碍 | 战术 | 反应」四段写进独立 goal 字段，purpose 只保留一句叙事任务。若事件缺少主体或唯一 execution 阶段，修正该事件；action 事件缺 actionIntent 时：确有可见动作才补全 actionIntent.subject/action，静态定场/持续状态镜应把该事件 kind 改为 hold，不得为通过校验编造原文不存在的动作。修复后仍须符合上述完整格式与全部约束，并完整输出 JSON。\n<failed_plan_diagnostics_json>\n${JSON.stringify({ diagnostics: lastPlanFailure?.diagnostics || [lastError?.message || '上一份计划未通过校验'] })}\n</failed_plan_diagnostics_json>\n<end_failed_plan_data>` },
+          { role: 'user', content: `上一次完整计划未通过校验。请针对诊断修复，不要只重写无关计划。每项诊断标明责任拍点或字段；只修对应责任镜/字段，同时保留全部 scriptBeatIds、逐字剧本文段、台词原文与顺序、段镜结构、空间调度及未被指认的机位。若诊断缺 goal：goal 不得省略或并入 purpose——把「目标 | 障碍 | 战术 | 反应」四段写进独立 goal 字段，purpose 只保留一句叙事任务。若事件缺少主体或唯一 execution 阶段，修正该事件；action 事件缺 actionIntent 时：确有可见动作才补全 actionIntent.subject/action，静态定场/持续状态镜应把该事件 kind 改为 hold，不得为通过校验编造原文不存在的动作。镜长由平台按你写的动作与台词用时推导，你无法靠改秒数解决时长问题：若诊断说某段超出段边界或某镜超过上限，只能改内容切分——把装不进任何段的小镜内容并入相邻镜（scriptSpan 顺延合并、台词按原文顺序并入），或把超长镜按台词/动作拆成两镜；每镜仍须逐字承接原文、台词不重不漏。修复后仍须符合上述完整格式与全部约束，并完整输出 JSON。\n<failed_plan_diagnostics_json>\n${JSON.stringify({ diagnostics: lastPlanFailure?.diagnostics || [lastError?.message || '上一份计划未通过校验'] })}\n</failed_plan_diagnostics_json>\n<end_failed_plan_data>` },
         ], {
           temperature: 0.4,
           maxTokens: Number(config.storyboard.maxOutputTokens) || 24000,
@@ -2241,7 +2242,10 @@ ${storyboardCharacterScopeRule()} 资产名单纪律：characters/sceneAssets/pr
               // 只比接收者本人：事件 subjects 里可能是道具名；群体/多角色反应 reactionReceiverOf
               // 已返回 ''，天然跳过。
               const planReceiver = reactionReceiverOf(shot?.goal, Array.isArray(shot?.characters) ? shot.characters : [])
-              if (planReceiver) {
+              // 时间计划治本（2026-12-26）：模型没给事件表时由平台按「动作 → 台词 → 反应」确定性生成，
+              // 接收者事件由平台补，这条只在模型自己交了事件表时才核。
+              const modelGaveEvents = Array.isArray(shot?.timingPlan?.events) && shot.timingPlan.events.length > 0
+              if (planReceiver && modelGaveEvents) {
                 const planEvents = Array.isArray(shot?.timingPlan?.events) ? shot.timingPlan.events : []
                 const receiverCarried = planEvents.some((e) => (e?.kind === 'action' || e?.kind === 'hold')
                   && Array.isArray(e?.subjects)
@@ -2275,8 +2279,10 @@ ${storyboardCharacterScopeRule()} 资产名单纪律：characters/sceneAssets/pr
               }
             }
             validatePlanCausality(segments, structureErrors)
-            const prepared = preparePlanSegments(segments, scope, structureErrors).flatMap((segment) =>
+            const splitSegments = preparePlanSegments(segments, scope, structureErrors).flatMap((segment) =>
               splitOverlongDirectorSegment(segment, { minSeconds: planSegMin, maxSeconds: planSegMax }))
+            // 段内拆不动（长镜与装不成段的小镜同处一段）时，整场镜序重新分组；已合法的计划零改动。
+            const prepared = resegmentDirectorScene(splitSegments, { minSeconds: planSegMin, maxSeconds: planSegMax })
             // 拆段后重跑导演契约（2026-12-26）：拆段会改写段级调度卡，拆前跑过的 directorPlanIssues
             // 覆盖不到拆后的每一段——此前续段只剩【场景坐标系】，必需章节缺失却无人校验。
             const splitDirectorIssues = directorPlanIssues(prepared)
@@ -2351,7 +2357,7 @@ ${storyboardCharacterScopeRule()} 资产名单纪律：characters/sceneAssets/pr
     // 落 system_alerts：场号 + 责任诊断 + 原始输出路径（2026-12-26）。
     try {
       recordAlert({ episodeId: options.episodeId, source: 'storyboardPlanFailed', level: 'error',
-        message: `第 ${scope.index}/${scope.total} 场「${scope.title || ''}」拍摄计划 3 次均未通过校验：${String(lastPlanFailure?.diagnostics?.[0] || lastError?.message || '').slice(0, 200)}`,
+        message: `第 ${scope.index}/${scope.total} 场「${scope.title || ''}」拍摄计划 4 次均未通过校验：${String(lastPlanFailure?.diagnostics?.[0] || lastError?.message || '').slice(0, 200)}`,
         detail: JSON.stringify({ sceneIndex: scope.index, title: scope.title, diagnostics: lastPlanFailure?.diagnostics || [], dumpPath: lastDumpPath }).slice(0, 4000) })
     } catch { /* 告警落库失败不阻断错误抛出 */ }
     throw lastError || new Error('拍摄计划生成失败')

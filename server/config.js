@@ -99,6 +99,16 @@ export const config = {
     // 此前硬编码 2 —— 14 个待修镜要排 7 轮，占整段提取墙钟约 44%。默认 4，上限仍受全局
     // LLM_MAX_CONCURRENT 并发池约束（超出自动排队，不会打爆上游）。
     repairConcurrency: Math.max(1, Number(process.env.STORYBOARD_REPAIR_CONCURRENCY) || 4),
+    // ── 计划层时间计划治本（2026-12-26）──
+    // autoTimingPlan：模型不再必填 timingPlan——缺失时由平台按「动作 → 台词 → 接收者反应」确定性生成
+    //（storyboardDirectorPlan.buildDirectorTimingPlan）；模型给了则做确定性归一（负数等待秒数等
+    // 无意义数值就地修正，不再因此整单否决）。置 false 恢复「必须模型给事件表」的旧口径。
+    autoTimingPlan: process.env.STORYBOARD_AUTO_TIMING_PLAN !== 'false',
+    // 自动排布时单个动作/反应事件的默认时长（秒）；镜长仍由事件总时长推导，不另设镜长下限。
+    autoActionSeconds: Math.max(0.1, Number(process.env.STORYBOARD_AUTO_ACTION_SECONDS) || 1.2),
+    // 无角色、无台词、无主动作的空镜/物证静帧/字幕卡：没有主体可「保持」，排成「停顿」事件的默认时长（秒）。
+    // 比动作默认略长——这类镜要留给观众看清画面/读完字幕的时间；仍是数据可调，不写死业务判断。
+    autoPauseSeconds: Math.max(0.1, Number(process.env.STORYBOARD_AUTO_PAUSE_SECONDS) || 2),
     // ── 段内切重构（2026-10-13，任务#3）：时长口径双层化 ──
     // durationMin/Max 语义为【段】= 一次 H3 生成的物理边界 4-15s。
     //   官方依据（platform.minimax.io，2026-09-30 复核）：duration 取 4-15 整数秒，

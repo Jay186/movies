@@ -1,21 +1,14 @@
-// 分镜工作台舞台数据（只读扩展）：段参考包槽位、音色槽、段级中文六段对照稿、当次英文提交留痕。
+// 分镜工作台舞台数据（只读扩展）：段参考包槽位、音色槽、当次英文提交留痕。
 // 设计纪律：
 //  1. 纯只读——所有编译计算包在 withReadOnlyCompile 中，recordAlert 直接短路不写 system_alerts；
-//  2. 默认中文对照零 LLM——显式传 environmentBaselineTranslator / worldStateTranslator / translate 纯本地函数，
-//     不触碰出片期 translateShotForCompile；
-//  3. 槽位与编译器物理同源——复用 collectSegmentReferences / computeRefSlotNumbers / buildSegmentAudioRefs，
+//  2. 槽位与编译器物理同源——复用 collectSegmentReferences / computeRefSlotNumbers / buildSegmentAudioRefs，
 //     不另写第二份槽位收集逻辑。
 import fs from 'node:fs'
 import path from 'node:path'
 import { query, queryOne } from '../db.js'
-import { serverDir, uploadsDir, continuityTailImagePath, continuityTailImageUrl } from '../paths.js'
-import {
-  loadSegment, compileSegmentCard, collectSegmentReferences, buildSegmentAudioRefs,
-} from './compileSegment.js'
-import {
-  loadStyleAndAssetRows, computeRefSlotNumbers, buildSegmentVideoPromptV4, segmentCharacterAppearancesOf,
-} from './compileShot.js'
-import { stripStateModifiers, dedupeStateModifierPhrases } from './stateModifiers.js'
+import { uploadsDir, continuityTailImagePath, continuityTailImageUrl } from '../paths.js'
+import { collectSegmentReferences, buildSegmentAudioRefs } from './compileSegment.js'
+import { loadStyleAndAssetRows, computeRefSlotNumbers } from './compileShot.js'
 import { withReadOnlyCompile } from './alerts.js'
 import { classifyVideoFailure } from './videoFailure.js'
 import { DEFAULT_VIDEO_ENGINE, getEnginePack, engineForWorkflowKey } from './videoEngines.js'
@@ -52,50 +45,6 @@ function posterUrlOfSegment(segmentId, continuityUrl = '') {
     }
   } catch { /* 文件不存在时回退 continuityUrl */ }
   return String(continuityUrl || '').trim()
-}
-
-// 段级中文六段查看稿：与出片同一装配器 buildSegmentVideoPromptV4，只把翻译源换成本地中文原文。
-// 显式覆盖 baseline / worldState 两个默认走 LLM 的翻译入口，保证 100% 纯 CPU 零模型调用。
-async function buildSegmentChinesePrompt({ segment, shots, prep, refs, audioRefs }) {
-  const segZh = {
-    ...segment,
-    overall_soundscape_en: segment.overall_soundscape || '',
-    non_diegetic_music_en: segment.non_diegetic_music || '',
-    blocking_plan_en: '',
-  }
-  const raw = await buildSegmentVideoPromptV4(segZh, shots, {
-    refs: refs.map((r) => ({ ...r, descEn: r.desc || r.descEn || '' })),
-    audioRefs,
-    propStatesByShot: prep.collector.propStatesByShot,
-    stylePrompt: prep.ctx.stylePrompt,
-    stylePromptEn: '',
-    styleLabelEn: '',
-    styleSlotEn: prep.ctx.styleSlotEn || '',
-    charRowsAll: prep.ctx.charRowsAll,
-    sceneRows: prep.ctx.sceneRows,
-    propRows: prep.ctx.propRows,
-    styleBansFilmLook: prep.ctx.styleBansFilmLook,
-    allowCjk: true,
-    environmentBaselineTranslator: async (zh) => zh,
-    worldStateTranslator: async () => ({}),
-    continuationVideo: false,
-    segmentAppearances: prep.appearances,
-    segmentCharacterAppearances: segmentCharacterAppearancesOf(shots, prep.ctx.charRowsAll),
-    combat: prep.combatInfo.byShotId,
-    retryNote: '',
-    onDegrade: () => {},
-    translate: async (s) => ({
-      description_en: s.description || '',
-      action_note_en: s.action_note || '',
-      soundscape_en: s.overall_soundscape || '',
-      music_en: s.non_diegetic_music || '',
-      tone_en: '',
-      final_frame_en: s.final_frame || '',
-      world_state_en: s.world_state_in || '',
-      world_state_end_en: s.world_state_out || '',
-    }),
-  })
-  return dedupeStateModifierPhrases(stripStateModifiers(raw || ''))
 }
 
 export async function buildStoryboardStageContext(episodeIdInput, { engine: engineInput = '' } = {}) {
@@ -169,8 +118,6 @@ export async function buildStoryboardStageContext(episodeIdInput, { engine: engi
         missingAssets: [],
         maxImageRefs: 0,
         maxAudioRefs: 0,
-        promptZh: '',
-        promptZhError: '',
       }
       if (!shots.length) {
         segments[seg.id] = entry
@@ -225,15 +172,8 @@ export async function buildStoryboardStageContext(episodeIdInput, { engine: engi
           .filter((m) => m?.reason === 'asset')
           .map((m) => ({ kind: m.kind || '', label: String(m.label || '') }))
 
-        try {
-          entry.promptZh = await buildSegmentChinesePrompt({
-            segment: seg, shots, prep, refs: prep.collector.refs || [], audioRefs,
-          })
-        } catch (e) {
-          entry.promptZhError = e?.message || '中文对照稿组装失败'
-        }
       } catch (e) {
-        entry.promptZhError = e?.message || '参考包计算失败'
+        console.warn('[storyboard-stage-context] 段参考包计算失败:', e?.message || e)
       }
       segments[seg.id] = entry
     }
@@ -251,43 +191,6 @@ export async function buildStoryboardStageContext(episodeIdInput, { engine: engi
   })
 
   return { status: 200, body: { episodeId, ...result } }
-}
-
-// 英文提交稿本地归档读取：只读，不联网、不调模型。
-function extractPromptFromSubmitRecord(rec, engine) {
-  const mapping = getEnginePack(engine)?.nodeMap?.prompt || null
-  const list = Array.isArray(rec?.nodeInfoList) ? rec.nodeInfoList : null
-  if (list) {
-    if (mapping?.nodeId && mapping?.fieldName) {
-      const exact = list.find((n) => String(n?.nodeId) === String(mapping.nodeId) && String(n?.fieldName) === String(mapping.fieldName))
-      const val = String(exact?.fieldValue ?? exact?.field_value ?? '')
-      if (val.trim()) return val
-    }
-    for (const n of list) {
-      const val = String(n?.fieldValue ?? n?.field_value ?? '')
-      if (val.includes('subject_definitions:') || (val.includes('[Shot 1]') && val.length > 1500)) return val
-    }
-  }
-  // 兼容非标准留痕结构：递归找含六段标识的长字符串
-  const seen = new Set()
-  const visit = (node, depth) => {
-    if (depth > 8 || node == null) return ''
-    if (typeof node === 'string') {
-      return node.includes('subject_definitions:') && node.length > 500 ? node : ''
-    }
-    if (typeof node !== 'object' || seen.has(node)) return ''
-    seen.add(node)
-    if (Array.isArray(node)) {
-      for (const item of node) { const hit = visit(item, depth + 1); if (hit) return hit }
-      return ''
-    }
-    for (const key of Object.keys(node)) {
-      const hit = visit(node[key], depth + 1)
-      if (hit) return hit
-    }
-    return ''
-  }
-  return visit(rec, 0)
 }
 
 function localVideoFileExists(url) {
@@ -341,82 +244,3 @@ export function listWorkbenchVideoJobs(episodeIdInput) {
   return { status: 200, body: { episodeId, jobs } }
 }
 
-export function readJobSubmitPrompt(episodeIdInput, jobIdInput) {
-  const episodeId = Number(episodeIdInput)
-  const job = queryOne('SELECT id, episode_id, engine, status, provider_task_id, created_at FROM video_jobs WHERE id = ? AND episode_id = ?', [String(jobIdInput || ''), episodeId])
-  if (!job) return { status: 404, body: { error: '任务不存在或不属于本集' } }
-
-  const base = { jobId: job.id, taskId: String(job.provider_task_id || ''), engine: job.engine || '', createdAt: job.created_at || '' }
-  if (!base.taskId || !/^[\w-]+$/.test(base.taskId)) {
-    return {
-      status: 200,
-      body: {
-        ...base, found: false, reason: 'no_provider_task',
-        message: '该任务在提交到出片平台之前已结束（未生成平台任务号），因此没有当次英文提交稿留痕。',
-      },
-    }
-  }
-
-  const candidates = [
-    path.join(serverDir, 'generated', 'submits', `${base.taskId}.json`),
-    path.resolve(process.cwd(), 'generated', 'submits', `${base.taskId}.json`),
-  ]
-  const file = candidates.find((p) => { try { return fs.existsSync(p) } catch { return false } })
-  if (!file) {
-    return {
-      status: 200,
-      body: {
-        ...base, found: false, reason: 'archive_missing',
-        message: '本地提交归档文件已不存在（可能被清理或未落盘）。',
-      },
-    }
-  }
-
-  try {
-    const rec = JSON.parse(fs.readFileSync(file, 'utf8'))
-    const prompt = extractPromptFromSubmitRecord(rec, job.engine)
-    if (!prompt.trim()) {
-      return {
-        status: 200,
-        body: { ...base, found: false, reason: 'prompt_field_missing', message: '归档文件中未找到提示词文本字段。' },
-      }
-    }
-    return {
-      status: 200,
-      body: {
-        ...base, found: true, prompt, promptChars: prompt.length,
-        workflowKey: rec.workflowKey || '', at: rec.at || '',
-      },
-    }
-  } catch (e) {
-    return { status: 200, body: { ...base, found: false, reason: 'archive_read_error', message: `归档读取失败：${e.message}` } }
-  }
-}
-
-export async function previewSegmentEnglishPrompt(episodeIdInput, segmentIdInput, { engine = '' } = {}) {
-  const episodeId = Number(episodeIdInput)
-  const segmentId = Number(segmentIdInput)
-  const data = loadSegment(segmentId)
-  if (!data || Number(data.segment?.episode_id) !== episodeId) {
-    return { status: 404, body: { error: '分镜段不存在或不属于本集' } }
-  }
-  if (!data.shots.length) return { status: 422, body: { error: '该分镜段内没有镜头，无法编译提示词' } }
-
-  const live = await withReadOnlyCompile(() => compileSegmentCard({
-    segment: data.segment,
-    shots: data.shots,
-    params: { readOnly: true },
-    engine,
-  }))
-  const english = String(live?.effectivePrompt || '')
-  return {
-    status: 200,
-    body: {
-      segmentId,
-      english,
-      promptChars: english.length,
-      pipeline: live?.pipeline || 'builtin',
-      compiledAt: new Date().toISOString(),
-    },
-  }
-}

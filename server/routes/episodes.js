@@ -105,7 +105,7 @@ import { sourceFingerprint as videoSourceFingerprint } from '../ai/videoSemantic
 import { loadStateAssets, prepareLocationRefs, prepareShotStateInput, persistShotStateFields, shotStateIssues } from '../storyboard/statePersistence.js'
 import { stateLocationRefs, locationRefKey, locationRefsForShot } from '../../shared/storyboardState.js'
 import { physicalStatePrevious } from '../ai/storyboardStateContinuity.js'
-import { buildStoryboardStageContext, readJobSubmitPrompt, previewSegmentEnglishPrompt, listWorkbenchVideoJobs } from '../ai/storyboardStageContext.js'
+import { buildStoryboardStageContext, listWorkbenchVideoJobs } from '../ai/storyboardStageContext.js'
 
 if (!fs.existsSync(uploadsDir)) fs.mkdirSync(uploadsDir, { recursive: true })
 const removeLocalUploads = (urls) => removeLocalUploadsShared(urls, uploadsDir)
@@ -135,7 +135,7 @@ router.post('/:id/shots/:shotId/timing-preview', (req, res) => {
 })
 
 // ── 分镜工作台（三栏舞台版）只读数据端点：默认零 LLM、不写库、不触发 system_alerts ──
-// 1) 段参考包（真实槽位编号/出现镜次/音色槽/超槽预警）+ 段级中文六段对照稿 + 本场剧本原文
+// 1) 段参考包（真实槽位编号/出现镜次/音色槽/超槽预警）+ 本场剧本原文
 router.get('/:id/storyboard-stage-context', async (req, res) => {
   try {
     const r = await buildStoryboardStageContext(req.params.id, { engine: req.query.engine })
@@ -146,16 +146,6 @@ router.get('/:id/storyboard-stage-context', async (req, res) => {
   }
 })
 
-// 2) 某次出片任务当次真实英文提交稿（读本地 submits 归档；无归档时如实返回 found:false 原因）
-router.get('/:id/video-jobs/:jobId/prompt', (req, res) => {
-  try {
-    const r = readJobSubmitPrompt(req.params.id, req.params.jobId)
-    res.status(r.status).json(r.body)
-  } catch (e) {
-    res.status(e.status || 500).json({ error: e.message || '任务提交稿读取失败' })
-  }
-})
-
 // 2b) 工作台生成历史列表（本集全量按创建时间+rowid 稳定倒序，零 LLM）
 router.get('/:id/storyboard-video-jobs', (req, res) => {
   try {
@@ -163,16 +153,6 @@ router.get('/:id/storyboard-video-jobs', (req, res) => {
     res.status(r.status).json(r.body)
   } catch (e) {
     res.status(e.status || 500).json({ error: e.message || '生成历史读取失败' })
-  }
-})
-
-// 3) 当前稿实时编译英文预览（用户显式点击触发；内部现场翻译可能调文本模型，由前端预先告知耗时）
-router.post('/:id/segments/:segmentId/video-prompt-preview', async (req, res) => {
-  try {
-    const r = await previewSegmentEnglishPrompt(req.params.id, req.params.segmentId, { engine: req.body?.engine })
-    res.status(r.status).json(r.body)
-  } catch (e) {
-    res.status(e.status || 422).json({ error: e.message || '英文提示词编译失败' })
   }
 })
 
