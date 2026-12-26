@@ -1,7 +1,7 @@
 import { Router } from 'express'
 import { UPLOADS_URL_SLASH, uploadsUrl, uploadsDir } from '../paths.js'
 import { getDB } from '../db.js'
-import { removeLocalUploads } from '../ai/shared.js'
+import { removeLocalUploads, filterUnreferencedUploadUrls } from '../ai/shared.js'
 import fs from 'fs'
 import path from 'path'
 
@@ -59,11 +59,40 @@ router.put('/:id', (req, res) => {
   const db = getDB()
   const id = Number(req.params.id)
   const name = String(req.body?.name || '').trim()
-  if (!name) return res.status(400).json({ code: 400, msg: '名称不能为空' })
+  const { imageBase64 } = req.body || {}
+  if (!name && !imageBase64) return res.status(400).json({ code: 400, msg: '没有要修改的内容' })
   const asset = db.prepare('SELECT * FROM library_assets WHERE id = ?').get(id)
   if (!asset) return res.status(404).json({ code: 404, msg: '素材不存在' })
-  if (asset.source !== 'MINE') return res.status(400).json({ code: 400, msg: '只能重命名我的素材' })
-  db.prepare('UPDATE library_assets SET name = ? WHERE id = ?').run(name, id)
+  if (asset.source !== 'MINE') return res.status(400).json({ code: 400, msg: '只能修改我的素材' })
+
+  // 替换图片（2026-10-28）：只换素材库封面本身，不级联引用方——引用方（角色卡）
+  // 有自己的换图入口（apply-image 三层级联）。旧文件在解除引用保护后清理。
+  let newCoverUrl = null
+  if (imageBase64) {
+    const match = String(imageBase64).match(/^data:image\/(\w+);base64,/)
+    if (!match) return res.status(400).json({ code: 400, msg: '图片必须是 data:image/...;base64 格式' })
+    const ext = match[1].toLowerCase()
+    const UPLOAD_EXT_WHITELIST = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'])
+    if (!UPLOAD_EXT_WHITELIST.has(ext)) {
+      return res.status(400).json({ code: 400, msg: `不支持的图片格式：${ext}（仅支持 ${[...UPLOAD_EXT_WHITELIST].join(' / ')}）` })
+    }
+    const timestamp = Date.now()
+    const random = Math.random().toString(36).substring(2, 8)
+    newCoverUrl = uploadsUrl(`mine_${timestamp}_${random}.${ext}`)
+    fs.writeFileSync(
+      path.join(uploadsDir, path.basename(newCoverUrl)),
+      Buffer.from(String(imageBase64).replace(/^data:image\/\w+;base64,/, ''), 'base64')
+    )
+  }
+
+  if (name) db.prepare('UPDATE library_assets SET name = ? WHERE id = ?').run(name, id)
+  if (newCoverUrl) db.prepare('UPDATE library_assets SET cover_url = ? WHERE id = ?').run(newCoverUrl, id)
+
+  if (newCoverUrl && asset.cover_url && asset.cover_url.startsWith(UPLOADS_URL_SLASH)) {
+    // 换库后再判旧文件引用：仍被角色等引用则保留（裂的是引用方，需走角色卡换图修复）
+    removeLocalUploads(filterUnreferencedUploadUrls([asset.cover_url]), uploadsDir)
+  }
+
   res.json({ code: 0, data: db.prepare('SELECT * FROM library_assets WHERE id = ?').get(id) })
 })
 

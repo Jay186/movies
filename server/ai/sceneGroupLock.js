@@ -1,3 +1,5 @@
+import { isLiveRefUrl } from '../paths.js'
+import { bareUrl } from './shared.js'
 
 export function loadGroupLocks(episodeId, db) {
   const out = new Map()
@@ -66,12 +68,16 @@ export function getGroupLockOverview(episodeId, db) {
        WHERE episode_id = ? AND anchor_type = 'spatial'`,
       [episodeId]
     ) || []
+    // 孤儿锚 = 参考图记录还在、但当前没有任何场景归这个组（组名通常被重析改过）。
+    // available 区分两种状态：图仍可用（真的丢了一次基准）vs 图文件已不在（纯数据库残留）。
+    // 前端按它分别措辞：图已丢失的残留不能再说「参考图还在」。
     orphanAnchors = anchors
       .filter((a) => !live.has(String(a.anchor_key || '').trim()))
       .map((a) => ({
         group: String(a.anchor_key || ''),
         image: String(a.image_url || ''),
         confirmed: Number(a.confirmed || 0) === 1,
+        available: isLiveRefUrl(bareUrl(a.image_url)),
       }))
   } catch (e) {
     console.warn('[groupLock] 检测孤儿锚失败:', e.message)

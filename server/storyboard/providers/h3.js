@@ -4,8 +4,13 @@ import { identityFeatures } from '../../ai/shared.js'
 // 7000 是 MiniMax 官方硬性上限，非经验值（2026-09-27 复核属实）：
 // 官方 API 文档《Video Generation》→ Model Specs & Input Requirements → Input Requirements
 // 表格明文「Prompt length limit | ≤ 7000 characters」（模型 MiniMax-H3，端点 /v2/video_generation）。
-// 官方只给了上限，未说明超限行为（无错误码、也未声明截断）——故出片侧按硬阻断处理，
-// 宁可本镜失败重来，也不赌「静默截断丢内容」。可用 h3PromptCharLimit 覆盖，但勿高于 7000。
+// 口径说明（2026-10-09）：该上限出自 MiniMax 云端 API；本项目出片走 RunningHub 本地
+// ComfyUI 开源权重（MiniMaxH3ReferenceToVideo 节点），不经该端点，本地链路无官方字符
+// 上限明文（真实边界是文本编码器上下文，官方未公布数值）。
+// 2026-10-10 用户拍板（终版）：H3_PROMPT_CHAR_LIMIT 已在 server/.env 调高至 20000——
+// 词预算/LLM 压缩/确定性裁剪/参考图摘除防线全部停用，提示词全量进线零压缩；超限告警
+// （promptCharOverLimit）已整体移除，不再因字符数拒绝出片或产生任何告警。可用
+// h3PromptCharLimit 覆盖（调回 7000 可恢复全部防线）。
 const promptCharLimit = config.storyboard?.h3PromptCharLimit ?? 7000
 
 export const h3ProviderProfile = Object.freeze({

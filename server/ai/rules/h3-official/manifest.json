@@ -1,0 +1,14 @@
+{
+  "version": "official-docs-2026-12-26",
+  "skillName": "h3-official-prompt-guide",
+  "source": "MiniMaxAI/MiniMax-H3 Hugging Face 官方仓库 docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md（经 hf-mirror 镜像拉取，内容 LF 原样）",
+  "sourceUrl": "https://huggingface.co/MiniMaxAI/MiniMax-H3/raw/main/docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md",
+  "syncedAt": "2026-12-25T16:39:02.705Z",
+  "notes": "H3 Ref2VA 六段式官方写作规范快照，供「自写六段」写稿管线原样注入模型（不概括、不裁剪）。已交叉核对：与本机官方 skill h3-prompt-writing/references/ref-en.txt 换行归一后逐字相同。仅保留 Ref2VA 规范；不含 base-en.txt 与 SKILL.md。",
+  "files": {
+    "ref-en.txt": {
+      "sha256": "1e574f356716ad55612247ffb7bbccbcdb484ad96599d63c7dca1af186b1fab7",
+      "bytes": 23553
+    }
+  }
+}

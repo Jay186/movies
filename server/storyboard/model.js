@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 
-export const STORYBOARD_SCHEMA_VERSION = 2
+export const STORYBOARD_SCHEMA_VERSION = 3
 
 export const FIELD_SOURCE = Object.freeze({
   MANUAL: 'manual',
@@ -18,16 +18,21 @@ export const STORYBOARD_FIELD_MAP = Object.freeze({
   camera_angle: ['cameraAngle', 'camera_angle'],
   camera_elevation: ['cameraElevation', 'camera_elevation'],
   action_note: ['actionNote', 'action_note'],
+  timing_plan_json: ['timingPlan', 'timing_plan_json'],
+  human_voice: ['humanVoice', 'human_voice'],
   sound_effects: ['soundEffects', 'sound_effects'],
   dialogue: ['dialogue'],
   overall_soundscape: ['overallSoundscape', 'overall_soundscape'],
   non_diegetic_music: ['nonDiegeticMusic', 'non_diegetic_music'],
-  integrated_multimodal_description: ['integratedMultimodalDescription', 'integrated_multimodal_description'],
   final_frame: ['finalFrame', 'final_frame'],
   purpose: ['purpose'],
   goal: ['goal'],
   emotion_tone: ['emotionTone', 'emotion_tone'],
+  emotion_anchor: ['emotionAnchor', 'emotion_anchor'],
   info_points: ['infoPoints', 'info_points'],
+  world_state_in: ['worldStateIn', 'world_state_in'],
+  initial_state_json: ['initialState', 'initialStateJson', 'initial_state_json'],
+  final_state_json: ['finalState', 'finalStateJson', 'final_state_json'],
   world_state_out: ['worldStateOut', 'world_state_out'],
   characters: ['characters'],
   scene_assets: ['sceneAssets', 'scene_assets'],
@@ -110,6 +115,10 @@ export function buildStructuralFieldsForInput(input = {}) {
   setValue('color_lighting', ['colorLighting', 'color_lighting'])
   setValue('space_type', ['spaceType', 'space_type'])
   setValue('space_evidence', ['spaceEvidence', 'space_evidence'])
+  setValue('timing_plan_json', ['timingPlan', 'timing_plan_json'], (v) => v == null || v === '' ? '' : typeof v === 'string' ? v : JSON.stringify(v))
+  setValue('human_voice', ['humanVoice', 'human_voice'])
+  setValue('initial_state_json', ['initialState', 'initialStateJson', 'initial_state_json'], (v) => v == null || v === '' ? '' : typeof v === 'string' ? v : JSON.stringify(v))
+  setValue('action_intent_json', ['actionIntent', 'action_intent_json'], (v) => v == null || v === '' ? '' : typeof v === 'string' ? v : JSON.stringify(v))
   return result
 }
 
@@ -148,6 +157,7 @@ export function normalizeStoryboardDocument(input = {}, options = {}) {
     scenes: rawScenes.map((scene, sceneIndex) => ({
       ...scene,
       sceneNumber: scene.sceneNumber ?? scene.scene_number ?? sceneIndex + 1,
+      locationRefs: scene.locationRefs !== undefined ? scene.locationRefs : scene.location_refs_json,
       shots: (Array.isArray(scene.shots) ? scene.shots : []).map((shot, shotIndex) => ({
         ...shot,
         shotNumber: shot.shotNumber ?? shot.shot_number ?? `${scene.sceneNumber ?? scene.scene_number ?? sceneIndex + 1}-${shotIndex + 1}`,

@@ -1,27 +1,39 @@
 import { Router } from 'express'
-import { randomUUID } from 'crypto'
 import path from 'node:path'
 import fs from 'node:fs'
-import { query, queryOne, execute, transaction } from '../db.js'
-import { scriptHash } from '../scriptHash.js'
+import { query, queryOne } from '../db.js'
 
-import { generateScript, classifyScriptIntent, reviseScriptEdits, applyScriptEdits, rewriteFullScript, rewriteScriptSegment, extractAssets, generateStoryboard, generateStoryboardFromFile, enrichShotIntegrated, extractFinalFrameFromIntegrated } from '../ai/doubao.js'
-import { ensureStandardScript } from '../ai/scriptFormat.js'
+import { generateScript, classifyScriptIntent, reviseScriptEdits, applyScriptEdits, rewriteFullScript, rewriteScriptSegment, extractAssets, generateStoryboard, generateStoryboardFromFile } from '../ai/doubao.js'
 import { assertScriptConfirmed, assertNotStale, assertAssetsExist } from '../ai/guards.js'
-import { recordAlert, clearAlertsByRef } from '../ai/alerts.js'
+import { buildMasterContextForExtraction, buildCrossEpisodeCharacterEvidence, loadAssetAliasRules } from '../ai/assetMasterAlign.js'
+import { buildAliasMapFromRules } from '../ai/assetAliasRules.js'
+import { syncScriptDocument } from '../ai/scriptOutlineService.js'
+import { loadEpisodeBeats } from '../ai/scriptBeatFacts.js'
+import {
+  attachAssetSourceScenes,
+  extractBreakdownList,
+  loadScriptSceneRows,
+  normalizeProductionBreakdown,
+  persistSceneBreakdown,
+} from '../ai/scriptBreakdown.js'
+import { recordAlert, withBufferedAlerts, writeBufferedAlerts, clearStoryboardVersionAlerts, archivePreviousRunAlerts } from '../ai/alerts.js'
 import { backfillStoryboardAssets, backfillStoryboardSpace } from '../ai/assetBackfill.js'
-import { normalizeExtractedAssets, persistAssets, stageAssets, takeStagedAssets, clearStagedAssets } from '../ai/assetPipeline.js'
-import { classifyShotCombat } from '../ai/shotClassifier.js'
+import { normalizeExtractedAssets, persistAssets, stageAssets, takeStagedAssets, clearStagedAssets, assetNameKey, mergeAssetSets } from '../ai/assetPipeline.js'
+import { auditExtractVsScript } from '../ai/extractAudit.js'
 import { config } from '../config.js'
-import { parseDialogue, serializeDialogue } from '../ai/dialogue.js'
 import { validateStoryboardImport, formatStoryboardValidationError } from '../ai/storyboardContractValidator.js'
+import { loadSceneSpatialGroups } from '../ai/sceneAnchors.js'
 import { reportProgress, finishProgress, makeReporter, getProgress, getActiveProgress, listProgress } from '../ai/progressBus.js'
 import { PHASE } from '../ai/progressPhases.js'
 import { mergeMasterIntoEpisodeCharacters } from '../characterLibrary.js'
 import { routeIp, buildCharacterContext, resolveExplicitCharacters } from '../ai/ipRouter.js'
-import { finalFrameHasUndeclaredChinese } from '../ai/shotEnglish.js'
-import { cancelJobsForShots } from '../jobs/videoJobRunner.js'
 import { uploadsDir, tasksDir } from '../paths.js'
+import { saveStoryboardDocument } from './episodes.js'
+import { loadStoryboardReviewContext, scopeForStoryboardScene, storyboardReadiness } from '../ai/storyboardReviewPersistence.js'
+import { currentBeatsForSource } from '../ai/storyboardReviewFlow.js'
+import { clearSceneCheckpoints } from '../ai/storyboardCheckpoint.js'
+import { resolveStyleLabelEn } from '../ai/compileShot.js'
+import { directorShotIssues } from '../ai/directorContract.js'
 
 // 项目画风的类别（realistic / 3d-special / 2d …），供毒词豁免分桶使用；查不到返回空（退回仅按画风名豁免）。
 function styleCategoryOf(label) {
@@ -30,6 +42,151 @@ function styleCategoryOf(label) {
   try {
     return String(queryOne('SELECT category_key FROM style_presets WHERE label = ? LIMIT 1', [s])?.category_key || '')
   } catch { return '' }
+}
+
+// 项目画风的英文短名（2026-11-05）：label_en 直取，缺失回退 prompt_en 首短语——
+// 与 compileShot.loadStyleAndAssetRows 的 resolveStyleLabelEn 同口径。查不到返回空。
+function styleLabelEnOf(label) {
+  const s = String(label || '').trim()
+  if (!s) return ''
+  try {
+    const sp = queryOne('SELECT label_en, prompt_en FROM style_presets WHERE label = ? LIMIT 1', [s])
+    return resolveStyleLabelEn(sp?.label_en, sp?.prompt_en)
+  } catch { return '' }
+}
+
+// 道具状态进资产上下文（镜级触发链路，2026-10-25 激活）：把状态库的非默认态挂到道具
+// 对象上，buildAssetListPrompt 据此输出【可用状态】，分镜契约的 propStates 才有合法 key
+// 可标（shots.asset_states_json 的生产端）。assetState 关闭或无状态时零注入，行为不变。
+function attachPropStates(propRows) {
+  if (!config.assetState?.enabled || !Array.isArray(propRows) || !propRows.length) return propRows
+  try {
+    const rows = query(
+      "SELECT asset_key, state_key, label_zh, is_default FROM asset_states WHERE asset_type = 'prop'"
+    )
+    const byKey = new Map()
+    for (const r of rows) {
+      if (!byKey.has(r.asset_key)) byKey.set(r.asset_key, [])
+      byKey.get(r.asset_key).push(r)
+    }
+    for (const p of propRows) p.states = byKey.get(p.name) || []
+  } catch { }
+  return propRows
+}
+
+// L1（2026-10-10）：时长 clamp 用户可见化。normalizeStoryboard 对越界时长（用户原稿的
+// 3s/20s、或 AI 输出的越界值）确定性归一到 [min,max]——此前只进 server 日志，用户不知道
+// 自己定的时长被改了（actionNote 拍点节奏随之失真）。归一事实在此落告警横幅，查重由
+// recordAlert 按 source+message+episode 去重（同一内容重复生成不重复打扰）。
+function alertDurationClamps(episodeId, storyboard) {
+  for (const issue of storyboard?.durationIssues || []) recordAlert({
+    level: 'warn', source: 'shotTimingConflict', episodeId, shotNumber: issue.shotNumber || '', message: issue.message,
+  })
+  const clamps = Array.isArray(storyboard?.durationClamps) ? storyboard.durationClamps : []
+  if (clamps.length) {
+    const min = config.storyboard?.durationMin ?? 4
+    const max = config.storyboard?.durationMax ?? 15
+    const head = clamps.slice(0, 8).map((c) => `${c.shotNumber} ${c.raw}s→${c.clamped}s`).join('、')
+    const tail = clamps.length > 8 ? ` 等 ${clamps.length} 个` : ''
+    recordAlert({
+      level: 'warn',
+      source: 'durationClamp',
+      episodeId,
+      message: `${clamps.length} 个镜头的时长越界或低于台词/拍点所需（${min}-${max} 秒内、台词按最快语速也念不完的镜已抬到内容下限），已自动归一：${head}${tail}。按原时长设计了台词/动作节奏的镜头请人工复核`,
+    })
+  }
+  // 段超上限自动拆段（2026-10-19，normalizeStoryboard 兜底）：拆点按镜边界贪心、未经叙事节拍
+  // 裁决，用户可行动项是复核跨段衔接，故走用户可见告警链。
+  const splits = Array.isArray(storyboard?.segmentSplits) ? storyboard.segmentSplits : []
+  if (splits.length) {
+    const max = config.storyboard?.durationMax ?? 15
+    recordAlert({
+      level: 'warn',
+      source: 'segmentSplit',
+      episodeId,
+      // 同集只保留一个未处置的拆段议题：新时长刷新原行，不按文案哈希堆积。
+      dedupeKey: 'storyboard-segment-split',
+      message: `${splits.length} 个段的镜头时长总和超过 ${max}s 上限（单次生成的物理边界），已按镜头边界自动拆段：${splits.map((s) => `第 ${s.sceneIndex} 场 ${s.rawSum}s → ${s.parts.join('+')}s`).join('；')}。拆点未按叙事节拍裁决，请复核拆出的段缝衔接`,
+    })
+  }
+  // 剧本时长标注锚定（2026-11-03，ep45 标注 15s 产出 27s 治本）：normalizeStoryboard 按比例
+  // 对齐标注总时长。压缩/拉伸改变了镜头节奏基础，按原时长设计的台词/动作拍点可能越界，
+  // 必须让用户知道；结构不可行（镜数 × 最短时长 > 标注）时确定性层不改创作，只呈现可行动项。
+  const budgetFit = storyboard?.durationBudgetFit
+  if (budgetFit) {
+    // 两种形态：单场 { budget, from, to, shots }；多场合口 { multiScene: true, fits: [{ scene, ... }] }
+    const fits = budgetFit.multiScene ? budgetFit.fits : [budgetFit]
+    for (const f of fits) {
+      recordAlert({
+        level: 'warn',
+        source: 'durationBudgetFit',
+        episodeId,
+        message: `${f.scene ? `场「${f.scene}」` : ''}剧本标注总时长 ${f.budget} 秒，模型输出 ${f.from} 秒，已按比例${f.dir === 'down' ? '压缩' : '拉伸'}对齐到 ${f.to} 秒：${f.shots.map((c) => `${c.shotNumber} ${c.from}s→${c.to}s`).join('、')}。按原时长设计的台词/动作拍点可能越出镜头，请复核`,
+      })
+    }
+  }
+  const budgetViolations = storyboard?.durationBudgetViolations
+  if (budgetViolations?.length) {
+    for (const v of budgetViolations) {
+      recordAlert({
+        level: 'warn',
+        source: 'durationBudgetViolation',
+        episodeId,
+        message: v.message || `${v.scene ? `场「${v.scene}」` : ''}时长目标 ${v.budget}s 与当前 ${v.total}s 冲突，内容最低需要 ${v.minRequired}s；请调整时间安排或重规划`,
+      })
+    }
+  }
+}
+
+// 整本导入分集开场衔接（continuous 紧接上场 / gap 隔了一段时间）：
+// continuous 读取上一集最后一个分镜的收尾画面/收尾状态组装交接单；缺上集末镜时记录可见告警不静默。
+// gap 明确告知跨集时间间隔：不照搬上集末镜即时动作与站位，重新交代开场时空，但保持身份/基础服装/持续伤势一致。
+export function buildOpeningCarryNote(episode) {
+  const mode = episode?.opening_mode
+  if (!episode || !episode.project_id || (mode !== 'continuous' && mode !== 'gap')) return ''
+  const prevEp = queryOne(
+    'SELECT id, episode_number FROM episodes WHERE project_id = ? AND episode_number < ? ORDER BY episode_number DESC LIMIT 1',
+    [episode.project_id, episode.episode_number]
+  )
+  if (!prevEp) {
+    if (mode === 'continuous') {
+      recordAlert({
+        episodeId: episode.id, source: 'openingCarry', level: 'warn',
+        message: `本集开场设为「紧接上场（连戏）」，但项目中找不到上一集，连戏承接未生效，已按普通开场处理`,
+      })
+    }
+    return ''
+  }
+  const lastShot = queryOne(
+    `SELECT s.shot_number, s.final_frame, s.world_state_out
+     FROM shots s JOIN storyboard_scenes ss ON ss.id = s.storyboard_scene_id
+     WHERE ss.episode_id = ? ORDER BY ss.scene_number DESC, s.id DESC LIMIT 1`,
+    [prevEp.id]
+  )
+  const hasTailState = Boolean(lastShot && (String(lastShot.final_frame || '').trim() || String(lastShot.world_state_out || '').trim()))
+  if (mode === 'gap') {
+    const lines = [
+      `\n\n【跨集时间间隔提示】本集与上一集（第 ${prevEp.episode_number} 集）之间隔了一段时间（非紧接）。`,
+    ]
+    if (hasTailState) {
+      lines.push(`上一集末镜收尾前情参考（仅供了解前情，不得当作本集开场画面照搬）：${String(lastShot.final_frame || '').trim() || String(lastShot.world_state_out || '').trim()}`)
+    }
+    lines.push('请在本场开场重新交代人物当前位置、姿态与现场时空状态（不得无说明沿用上一集末镜的即时动作或站位）；同时保持角色身份、基础服装特征与持续伤势等长期状态一致（本场剧本明确写出变化时以本场剧本为准）。')
+    return lines.join('\n')
+  }
+  if (!hasTailState) {
+    recordAlert({
+      episodeId: episode.id, source: 'openingCarry', level: 'warn',
+      message: `本集开场设为「紧接上场（连戏）」，但上一集（第 ${prevEp.episode_number} 集）尚未生成分镜或末镜状态为空，本场连戏承接未生效，请核对`,
+    })
+    return ''
+  }
+  return [
+    `\n\n【跨集连戏交接参考】本集与上一集（第 ${prevEp.episode_number} 集）紧接同一时间连续表演。`,
+    `上一集末镜（${lastShot.shot_number}）收尾画面：${String(lastShot.final_frame || '').trim() || '（未标注）'}`,
+    `上一集末镜收尾人物状态：${String(lastShot.world_state_out || '').trim() || '（未标注）'}`,
+    '请在本场第 1 段调度卡【人物初始位】与首镜调度中承接上述人物的位置/姿态/持物/衣着状态（本场剧本明确写了新动作或变化时以本场剧本为准），不得让人物无交代跳位或无故换装。',
+  ].join('\n')
 }
 
 // 项目题材（projects.theme）：作为"题材定位"注入剧本生成与改稿，让同一套主流程服务任何剧本。
@@ -41,6 +198,9 @@ function projectGenreOf(episodeId) {
     return String(queryOne('SELECT theme FROM projects WHERE id = ?', [ep.project_id])?.theme || '').trim()
   } catch { return '' }
 }
+
+// §3.6 世界锚卡 / 因果与关系表 / L6 分集规划三件套已于 2026-10-23 整体下线
+//（零使用 + 机检零命中）。取数与注入函数全部移除，generate/rewrite 不再接收这些 options。
 
 const SB_TASK = {
   GENERATE: 'storyboard',
@@ -72,19 +232,6 @@ async function buildAssetContextForPrompt(prompt, episodeId, characterIds = null
 
 fs.mkdirSync(uploadsDir, { recursive: true })
 
-const runningFullTasks = new Set()
-
-function updateTask(taskId, updates) {
-  const fields = []
-  const values = []
-  for (const [key, value] of Object.entries(updates)) {
-    fields.push(`${key} = ?`)
-    values.push(typeof value === 'object' ? JSON.stringify(value) : value)
-  }
-  values.push(taskId)
-  execute(`UPDATE tasks SET ${fields.join(', ')}, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, values)
-}
-
 router.post('/ip-route', async (req, res) => {
   const { prompt, projectId, characterIds } = req.body
   if (!prompt || !String(prompt).trim()) {
@@ -110,234 +257,19 @@ router.post('/ip-route', async (req, res) => {
   }
 })
 
-router.post('/full', async (req, res) => {
-  const { episodeId, prompt, options = {} } = req.body
-  if (!episodeId || !prompt) {
-    return res.status(400).json({ error: 'episodeId 和 prompt 必填' })
-  }
-
-  if (runningFullTasks.has(String(episodeId))) {
-    return res.status(400).json({ error: '该集已有进行中的一键生成任务' })
-  }
-  runningFullTasks.add(String(episodeId))
-
-  const taskId = randomUUID()
-  execute(
-    'INSERT INTO tasks (id, episode_id, type, status, progress, message) VALUES (?, ?, ?, ?, ?, ?)',
-    [taskId, episodeId, 'full', 'pending', 0, '任务已创建']
-  )
-
-  res.json({ taskId, message: '任务已提交，正在后台执行' })
-
-  runFullPipeline(taskId, episodeId, prompt, options)
-    .catch((err) => {
-      console.error('[Full Pipeline Error]', err)
-      updateTask(taskId, { status: 'failed', error: err.message, message: '生成失败' })
-    })
-    .finally(() => {
-      runningFullTasks.delete(String(episodeId))
-    })
-})
-
-async function runFullPipeline(taskId, episodeId, prompt, options) {  const { generateImages = true } = options
-
-  const assetContext = await buildAssetContextForPrompt(prompt, episodeId, options.characterIds)
-
-  updateTask(taskId, { status: 'running', progress: 5, message: '正在生成剧本...' })
-  const rawScript = await generateScript(prompt, '', assetContext, { genre: projectGenreOf(episodeId) })
-  const { text: script } = await ensureStandardScript(rawScript, { episodeId })
-  execute('UPDATE episodes SET script_content = ?, script_confirmed = 1 WHERE id = ?', [script, episodeId])
-  updateTask(taskId, { progress: 20, message: '剧本生成完成' })
-
-  updateTask(taskId, { progress: 25, message: '正在提取角色/场景/道具...' })
-  const episodeForStyle = queryOne('SELECT project_id FROM episodes WHERE id = ?', [episodeId])
-  const projectForStyle = episodeForStyle ? queryOne('SELECT art_style FROM projects WHERE id = ?', [episodeForStyle.project_id]) : null
-  const artStyle = projectForStyle?.art_style || ''
-  const assets = await extractAssets(script, artStyle)
-  // 统一落库（assetPipeline）：归一化 → 快照 → 三表写入 → 场景引用重挂 → 指纹回写
-  const persisted = await persistAssets(episodeId, assets, {
-    trigger: 'pipeline',
-    recordAlerts: true,
-  })
-  updateTask(taskId, { progress: 35, message: '资产提取完成' })
-
-  updateTask(taskId, { progress: 40, message: '正在生成分镜脚本...' })
-  const episode = queryOne('SELECT * FROM episodes WHERE id = ?', [episodeId])
-  const project = queryOne('SELECT * FROM projects WHERE id = ?', [episode.project_id])
-  const savedCharMap = new Map((persisted.saved.characters || []).map((c) => [c.name, c]))
-  assets.characters = (assets.characters || []).map((c) => {
-    const name = typeof c === 'string' ? c : (c.name || '')
-    const saved = savedCharMap.get(name) || {}
-    const imageUrl = saved.image_url || ''
-    const description = saved.description || (typeof c === 'string' ? '' : c.description) || ''
-    const nameEn = saved.name_en || (typeof c === 'string' ? '' : (c.nameEn || c.name_en)) || ''
-    const descriptionEn = saved.description_en || (typeof c === 'string' ? '' : (c.descriptionEn || c.description_en)) || ''
-    return typeof c === 'string'
-      ? { name: c, description, name_en: nameEn, description_en: descriptionEn, image_url: imageUrl }
-      : { ...c, description, name_en: nameEn, description_en: descriptionEn, image_url: imageUrl }
-  })
-  const finalSceneMap = new Map((persisted.saved.scenes || []).map((s) => [s.title, s]))
-  assets.scenes = (assets.scenes || []).map((s) => {
-    const name = typeof s === 'string' ? s : (s.name || '')
-    const old = finalSceneMap.get(name) || {}
-    const titleEn = old.title_en || (typeof s === 'string' ? '' : (s.titleEn || s.title_en)) || ''
-    const summaryEn = old.summary_en || (typeof s === 'string' ? '' : (s.summaryEn || s.summary_en)) || ''
-    const lightingEn = old.lighting_en || (typeof s === 'string' ? '' : (s.lightingEn || s.lighting_en)) || ''
-    const spaceType = old.space_type || old.spaceType || (typeof s === 'string' ? '' : (s.spaceType || s.space_type)) || ''
-    const spaceEvidence = old.space_evidence || old.spaceEvidence || (typeof s === 'string' ? '' : (s.spaceEvidence || s.space_evidence)) || ''
-    return typeof s === 'string'
-      ? { name: s, title_en: titleEn, summary_en: summaryEn, lighting_en: lightingEn, space_type: spaceType, space_evidence: spaceEvidence, image_url: old.image_url || '' }
-      : { ...s, title_en: titleEn, summary_en: summaryEn, lighting_en: lightingEn, space_type: spaceType, space_evidence: spaceEvidence, image_url: old.image_url || '' }
-  })
-  const finalPropMap = new Map((persisted.saved.props || []).map((p) => [p.name, p]))
-  assets.props = (assets.props || []).map((p) => {
-    const name = typeof p === 'string' ? p : (p.name || '')
-    const old = finalPropMap.get(name) || {}
-    const nameEn = old.name_en || (typeof p === 'string' ? '' : (p.nameEn || p.name_en)) || ''
-    const descriptionEn = old.description_en || (typeof p === 'string' ? '' : (p.descriptionEn || p.description_en)) || ''
-    const owner = old.owner || (typeof p === 'string' ? '' : p.owner) || ''
-    return typeof p === 'string'
-      ? { name: p, name_en: nameEn, description_en: descriptionEn, owner, image_url: old.image_url || '' }
-      : { ...p, name_en: nameEn, description_en: descriptionEn, owner, image_url: old.image_url || '' }
-  })
-  const storyboard = await generateStoryboard(script, project?.art_style || config.defaultArtStyle, assets, {
-    targetDuration: options.targetDuration,
-    onProgress: makeReporter(episodeId, SB_TASK.GENERATE),
-    styleCategory: styleCategoryOf(project?.art_style || config.defaultArtStyle),
-  })
-
-  backfillStoryboardAssets(storyboard, assets)
-  // 场景空间约束属于已登记资产事实；一键生成也必须把它确定性继承到镜头，
-  // 否则同一套场景资产在保存/出片门禁处会被判定为空间字段缺失。
-  backfillStoryboardSpace(storyboard, assets.scenes)
-
-  const storyboardValidation = validateStoryboardImport(storyboard, {
-    characters: assets.characters,
-    scenes: assets.scenes,
-    props: assets.props,
-    requireReferenceImages: true,
-    // 综合描述尚未补全；画风声明由 enrichShotIntegrated 在最终 IMD 落库前确定性注入。
-    requireStyleDeclaration: false,
-    targetDuration: options.targetDuration,
-  })
-  if (!storyboardValidation.ok) {
-    throw new Error(`生成的分镜未通过 H3 契约校验：${formatStoryboardValidationError(storyboardValidation)}`)
-  }
-
-  execute('UPDATE episodes SET storyboard_confirmed = 0 WHERE id = ?', [episodeId])
-  execute('UPDATE episodes SET storyboard_script_fp = ? WHERE id = ?', [scriptHash(script), episodeId])
-
-  const shotIds = transaction(() => {
-    const oldScenes = query('SELECT id FROM storyboard_scenes WHERE episode_id = ?', [episodeId])
-    const removedShotIds = []
-    for (const s of oldScenes) {
-      const ids = query('SELECT id FROM shots WHERE storyboard_scene_id = ?', [s.id]).map((r) => r.id)
-      removedShotIds.push(...ids)
-      execute('DELETE FROM shots WHERE storyboard_scene_id = ?', [s.id])
-    }
-    cancelJobsForShots(removedShotIds)
-    clearAlertsByRef('shot', removedShotIds)
-    execute('DELETE FROM storyboard_scenes WHERE episode_id = ?', [episodeId])
-    clearAlertsByRef('scene', oldScenes.map((s) => s.id))
-
-    const ids = []
-    for (let si = 0; si < (storyboard.scenes || []).length; si++) {
-      const s = storyboard.scenes[si]
-      const sceneResult = execute(
-        'INSERT INTO storyboard_scenes (episode_id, scene_number, title) VALUES (?, ?, ?)',
-        [episodeId, si + 1, s.title || `场次${si + 1}`]
-      )
-      const sceneId = sceneResult.lastInsertRowid
-
-      for (let shi = 0; shi < (s.shots || []).length; shi++) {
-        const shot = s.shots[shi]
-        const shotResult = execute(
-          `INSERT INTO shots (storyboard_scene_id, shot_number, duration, description, characters, scene_assets, prop_assets, shot_type, start_time, end_time, action_note, sound_effects, dialogue, camera_movement, overall_soundscape, non_diegetic_music, integrated_multimodal_description, final_frame, is_combat, camera_angle, purpose, goal, emotion_tone, info_points, world_state_out, world_state_out_en)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            sceneId,
-            `${si + 1}-${shi + 1}`,
-            shot.duration || config.storyboard?.defaultDuration || 8,
-            shot.description || '',
-            JSON.stringify(shot.characters || []),
-            JSON.stringify(shot.sceneAssets || []),
-            JSON.stringify(shot.propAssets || []),
-            shot.shotType || '',
-            shot.startTime || 0,
-            shot.endTime || shot.duration || 0,
-            shot.actionNote || '',
-            shot.soundEffects || '',
-            serializeDialogue(shot.dialogue),
-            shot.cameraMovement || '',
-            shot.overallSoundscape || '',
-            shot.nonDiegeticMusic || '',
-            shot.integratedMultimodalDescription || '',
-            shot.finalFrame || '',
-            shot.isCombat === true || shot.isCombat === false
-              ? (shot.isCombat ? 1 : 0)
-              : (classifyShotCombat(shot) ? 1 : 0),
-            shot.camera_angle || shot.cameraAngle || '',
-            // /full 为 DELETE 后全新建，无旧值，叙事层字段直接写值（与 episodes.js 的 narrativeFields 同口径）
-            shot.purpose || null,
-            shot.goal || null,
-            shot.emotionTone || shot.emotion_tone || null,
-            shot.infoPoints?.length ? JSON.stringify(shot.infoPoints)
-              : (shot.info_points?.length ? JSON.stringify(shot.info_points) : null),
-            shot.worldStateOut || shot.world_state_out || null,
-            shot.worldStateOutEn || shot.world_state_out_en || null,
-          ]
-        )
-        // Skill 新字段（lens/colorLighting/cameraElevation）不在上方固定 INSERT 列内，
-        // 生成侧产出后经此 UPDATE 落库（与 model.js buildStructuralFieldsForInput 同口径）
-        const skillExtraLens = shot.lens || ''
-        const skillExtraColor = shot.colorLighting || shot.color_lighting || ''
-        const skillExtraElevation = shot.cameraElevation || shot.camera_elevation || ''
-        const skillExtraSpace = shot.spaceType || shot.space_type || ''
-        const skillExtraSpaceEvidence = shot.spaceEvidence || shot.space_evidence || ''
-        if (skillExtraLens || skillExtraColor || skillExtraElevation || skillExtraSpace || skillExtraSpaceEvidence) {
-          execute(
-            'UPDATE shots SET lens = COALESCE(NULLIF(?, \'\'), lens), color_lighting = COALESCE(NULLIF(?, \'\'), color_lighting), camera_elevation = COALESCE(NULLIF(?, \'\'), camera_elevation), space_type = COALESCE(NULLIF(?, \'\'), space_type), space_evidence = COALESCE(NULLIF(?, \'\'), space_evidence) WHERE id = ?',
-            [skillExtraLens, skillExtraColor, skillExtraElevation, skillExtraSpace, skillExtraSpaceEvidence, shotResult.lastInsertRowid]
-          )
-        }
-        ids.push(shotResult.lastInsertRowid)
-      }
-    }
-    return ids
-  })
-  updateTask(taskId, { progress: 50, message: '分镜脚本生成完成' })
-
-  const failedImageCount = 0
-  const attemptedImages = generateImages ? shotIds.length : 0
-  const allImageFailed = attemptedImages > 0 && failedImageCount >= attemptedImages
-  const parts = []
-  if (failedImageCount > 0) parts.push(`故事板图片失败 ${failedImageCount}/${attemptedImages}`)
-  const failSummary = parts.length ? `（${parts.join('，')}）` : ''
-  if (allImageFailed) {
-    updateTask(taskId, {
-      status: 'failed',
-      progress: 100,
-      message: `全流程生成失败：所有镜头的图片均生成失败${failSummary}`,
-      result: { episodeId, shotCount: shotIds.length, failedImageCount },
-    })
-  } else {
-    updateTask(taskId, {
-      status: 'completed',
-      progress: 100,
-      message: `全流程生成完成${failSummary}`,
-      result: { episodeId, shotCount: shotIds.length, failedImageCount },
-    })
-  }
-}
-
 router.post('/script-rewrite', async (req, res) => {
   const { instruction, selectedText, context = '', episodeId } = req.body
   if (!instruction || !String(instruction).trim()) return res.status(400).json({ error: '改写要求必填' })
   if (!selectedText || !String(selectedText).trim()) return res.status(400).json({ error: '请先选中要改写的段落' })
 
   try {
+    // 段落改写=编辑语义（2026-11-03 覆盖语义修正）：按该集当前格式轨道传 track，
+    // 让改写后的段落保持原格式（红果集改出红果段、平台集改出平台段），保存时不跨轨道。
+    const current = queryOne('SELECT script_format FROM episodes WHERE id = ?', [episodeId])
+    const segmentTrack = (!current?.script_format || current.script_format === 'redfruit') ? 'redfruit' : 'platform'
     const rewrittenText = await rewriteScriptSegment(String(selectedText), String(instruction), String(context), {
       genre: projectGenreOf(episodeId),
+      track: segmentTrack,
     })
     if (!rewrittenText) throw new Error('大模型返回空内容')
     res.json({ success: true, rewrittenText })
@@ -350,7 +282,12 @@ router.post('/script', async (req, res) => {  const { episodeId, prompt, context
   if (!episodeId || !prompt) return res.status(400).json({ error: 'episodeId 和 prompt 必填' })
 
   try {
-    const current = queryOne('SELECT script_content FROM episodes WHERE id = ?', [episodeId])
+    const current = queryOne('SELECT script_content, script_format FROM episodes WHERE id = ?', [episodeId])
+    // 覆盖语义（2026-11-03 修正）：AI 生成/整本重写（含 revise 降级转整本重写）产出的是
+    // 全新剧本，落库走 syncScriptDocument(source='generated') 一律转红果——提示词直接
+    // 要求红果格式，避免「提示平台格式→落库再转红果」的绕路丢信息（概括场标题会被丢弃）。
+    // 段落级定点修改（revise 的 edits 路径）不动正文格式，无轨道诉求。
+    const track = 'redfruit'
 
     let script
     let outMode = mode === 'revise' || mode === 'rewrite' || mode === 'generate' ? mode : 'auto'
@@ -378,7 +315,7 @@ router.post('/script', async (req, res) => {  const { episodeId, prompt, context
         const r = await runRevise(prompt)
         if (r.fullRewrite) {
           console.warn('[script] 定点修改无法表达该要求，转整本整理:', r.reason)
-          script = await rewriteFullScript(baseText, prompt)
+          script = await rewriteFullScript(baseText, prompt, { track })
           outMode = 'rewrite'
         } else {
           script = r.script
@@ -391,7 +328,7 @@ router.post('/script', async (req, res) => {  const { episodeId, prompt, context
           )
           if (r.fullRewrite) {
             console.warn('[script] 定点修改无法表达该要求，转整本整理:', r.reason)
-            script = await rewriteFullScript(baseText, prompt)
+            script = await rewriteFullScript(baseText, prompt, { track })
             outMode = 'rewrite'
           } else {
             script = r.script
@@ -413,32 +350,44 @@ router.post('/script', async (req, res) => {  const { episodeId, prompt, context
       if (!baseText.trim()) {
         return res.status(400).json({ error: '当前正文为空，无法整本整理' })
       }
-      script = await rewriteFullScript(baseText, prompt)
+      // §3.6+L6 三件表已下线，rewrite 不再注入约束块。
+      script = await rewriteFullScript(baseText, prompt, { track })
     } else {
       const assetContext = await buildAssetContextForPrompt(prompt, episodeId, req.body.characterIds)
-      const rawScript = await generateScript(prompt, context, assetContext, { genre: projectGenreOf(episodeId) })
-      const { text } = await ensureStandardScript(rawScript, { episodeId })
-      script = text
+      script = await generateScript(prompt, context, assetContext, {
+        genre: projectGenreOf(episodeId),
+        track,
+      })
     }
 
     if (outMode === 'revise') {
       return res.json({ success: true, script, mode: outMode, changed: script !== String(context || '') })
     }
 
-    const scriptChanged = script !== current?.script_content
-    execute(
-      'UPDATE episodes SET script_content = ?, script_confirmed = CASE WHEN ? THEN 0 ELSE script_confirmed END, storyboard_confirmed = CASE WHEN ? THEN 0 ELSE storyboard_confirmed END WHERE id = ?',
-      [script, scriptChanged ? 1 : 0, scriptChanged ? 1 : 0, episodeId]
-    )
-    res.json({ success: true, script, mode: outMode, changed: script !== String(context || '') })
+    const outline = syncScriptDocument({
+      episodeId,
+      text: script,
+      source: 'generated',
+      rawText: script,
+    })
+    res.json({
+      success: true,
+      script: outline.scriptContent,
+      mode: outMode,
+      changed: outline.scriptContent !== String(context || ''),
+      outline,
+    })
   } catch (err) {
-    console.error('[script] 处理失败:', err.message)
-    res.status(500).json({ error: err.message })
+    const status = err.status || 500
+    if (status >= 500) console.error('[script] 处理失败:', err.message)
+    res.status(status).json({ error: err.message, code: err.code || '', issues: err.issues || undefined })
   }
 })
 
 router.post('/assets', async (req, res) => {
-  const { episodeId, style, decision = '', mergeStrategy = 'preserve' } = req.body
+  const { episodeId, style, decision = '', mergeStrategy: rawMerge = 'preserve' } = req.body
+  // accept = 用户拍板「接受新值」，语义就是覆盖；preserve 只补空会导致 accept 白拍板（主档旧值不更新）
+  const mergeStrategy = decision === 'accept' ? 'overwrite' : rawMerge
   if (!episodeId) return res.status(400).json({ error: 'episodeId 必填' })
 
   try {
@@ -449,6 +398,8 @@ router.post('/assets', async (req, res) => {
 
   const episode = queryOne('SELECT * FROM episodes WHERE id = ?', [episodeId])
   if (!episode?.script_content) return res.status(400).json({ error: '请先生成剧本' })
+  const scriptScenes = loadScriptSceneRows(episodeId)
+  if (!scriptScenes.length) return res.status(409).json({ error: '当前剧本缺少结构化分场，请先保存并确认分场大纲' })
 
   let artStyle = style
   if (!artStyle) {
@@ -460,10 +411,47 @@ router.post('/assets', async (req, res) => {
     // 决策重试（risk 拍板后的二次调用）：优先消费服务端暂存的上次提取结果，不重复调用模型
     let assets = decision ? takeStagedAssets(episodeId) : null
     if (!assets) {
-      assets = await extractAssets(episode.script_content, artStyle)
+      const masterContext = buildMasterContextForExtraction(episode.project_id)
+      const crossEpisodeEvidence = buildCrossEpisodeCharacterEvidence(episode.project_id, episodeId, {
+        scriptScenes,
+        scriptContent: episode.script_content,
+      })
+      assets = await extractAssets(episode.script_content, artStyle, { scenes: scriptScenes, masterContext, crossEpisodeEvidence })
       normalizeExtractedAssets(assets)
+      // 提取后立即对账（2026-11-04）：把"漏提"从落库后告警提前到落库前补提。
+      // auditExtractVsScript 用剧本对白说话人和场次标题核销三清单——漏了角色/场景，
+      // 在 persist 之前就发现并补提一次，不等到出片期"角色无参考图"才倒查。
+      try {
+        const preAudit = auditExtractVsScript({
+          scriptContent: episode.script_content,
+          characters: assets.characters || [],
+          scenes: assets.scenes || [],
+        })
+        if (!preAudit.ok) {
+          const missChars = preAudit.missingCharacters.map((c) => `${c.name}(${c.count}句台词)`).join('、')
+          const missScenes = preAudit.unmatchedSceneTitles.join('、')
+          const parts = []
+          if (missChars) parts.push(`遗漏角色：${missChars}`)
+          if (missScenes) parts.push(`遗漏场景：${missScenes}`)
+          const retryNote = `\n\n【补提重试】上一次提取遗漏了以下实体，请确保它们出现在对应数组中（同时补提它们的关联场景/道具）：\n${parts.join('\n')}\n已提取的角色（不要重复）：${(assets.characters || []).map((c) => c.name).join('、')}\n已提取的场景（不要重复）：${(assets.scenes || []).map((s) => s.name).join('、')}`
+          console.log(`[/generate/assets] 对账发现漏提（${parts.join('；')}），发起补提重试`)
+          const supplement = await extractAssets(episode.script_content, artStyle, { scenes: scriptScenes, retryNote, masterContext, crossEpisodeEvidence })
+          try {
+            normalizeExtractedAssets(supplement)
+            // 补提结果与已有合并：保留已有条目，追加补提中新出现的
+            assets = mergeAssetSets(assets, supplement)
+            normalizeExtractedAssets(assets)
+            console.log(`[/generate/assets] 补提后资产数：角色 ${(assets.characters || []).length}、场景 ${(assets.scenes || []).length}、道具 ${(assets.props || []).length}`)
+          } catch {
+            console.warn('[/generate/assets] 补提结果为空或无效，保留首次提取结果')
+          }
+        }
+      } catch (e) {
+        console.warn('[/generate/assets] 提取对账失败（不影响本次提取结果）:', e.message)
+      }
       if (!decision) stageAssets(episodeId, assets)
     }
+    const productionBreakdown = normalizeProductionBreakdown(extractBreakdownList(assets), scriptScenes)
     // 统一落库：有风险未拍板 → 整体不写并返回三表合并报告；拍板/无风险 → 写入并回写指纹
     const persisted = await persistAssets(episodeId, assets, {
       guard: true,
@@ -475,177 +463,75 @@ router.post('/assets', async (req, res) => {
       return res.json({ success: true, risk: persisted.reports, assets })
     }
     clearStagedAssets(episodeId)
+    persistSceneBreakdown(episodeId, productionBreakdown)
+    attachAssetSourceScenes(persisted.saved, scriptScenes)
+    // 指纹门控回报（2026-10-25）：某类本版产出为空而库内仍有旧行时，persistAssets
+    // 已跳过该类重建并保留旧指纹（过期守卫继续生效）。此处把「为什么守卫没解除」
+    // 说给人听——历史上这是零告警的静默态，用户下次操作撞 409 时无从对因。
+    const fpHeldCategories = persisted.fpHeldCategories || []
+    if (fpHeldCategories.length) {
+      const TYPE_ZH_FP = { character: '角色', prop: '道具', scene: '场景' }
+      const heldLabel = fpHeldCategories.map((k) => TYPE_ZH_FP[k] || k).join('、')
+      recordAlert({
+        level: 'warn', source: 'extract-fp-held', episodeId,
+        message: `本次提取未返回${heldLabel}，库内仍有旧${heldLabel}记录：已跳过该类重建，资产过期守卫保持生效（剧本再改动仍会要求重新提取）。请重新提取一次；若确认剧本确实没有该类资产，请先在「设定」页清空对应类别后再提取。`,
+      })
+    }
+    // 剧本↔清单对账（2026-10-25）：用剧本的结构性信号（高频对白说话人/场次标题）
+    // 核销三清单，把「LLM 漏提」从出片期倒查提前到提取当场。道具无结构性标记，不参与。
+    let audit = null
+    try {
+      audit = auditExtractVsScript({
+        scriptContent: episode.script_content,
+        characters: persisted.saved?.characters || [],
+        scenes: persisted.saved?.scenes || [],
+      })
+      if (!audit.ok) {
+        const missChar = audit.missingCharacters.slice(0, 5)
+          .map((c) => `「${c.name}」(${c.count} 句台词)`).join('、')
+        const missScene = audit.unmatchedSceneTitles.slice(0, 5)
+          .map((t) => `「${t}」`).join('、')
+        const parts = []
+        if (missChar) parts.push(`说话人 ${missChar}${audit.missingCharacters.length > 5 ? ' 等' : ''}不在角色清单`)
+        if (missScene) parts.push(`场次标题 ${missScene}${audit.unmatchedSceneTitles.length > 5 ? ' 等' : ''}无对应场景资产`)
+        recordAlert({
+          level: 'warn', source: 'extract-audit', episodeId,
+          message: `资产提取对账发现疑似漏提：${parts.join('；')}。请到「设定」页核对——确属剧中实体就补建资产，是误报（别名/群像）可忽略。`,
+        })
+      }
+    } catch (e) {
+      console.warn('[/generate/assets] 提取对账失败（不影响本次提取结果）:', e.message)
+    }
+    // 旧行有图但未被本次提取继承（典型=改名）：管线只负责检测，告警在此落地——
+    // 历史上这步静默发生（改名丢图事故的根源），2026-10-25 把断在最后一米的可见化接通
+    const orphanImages = persisted.orphanImages || []
+    if (orphanImages.length) {
+      const TYPE_ZH = { character: '角色', prop: '道具', scene: '场景' }
+      const MAX_DETAIL = 5
+      const shown = orphanImages.slice(0, MAX_DETAIL)
+        .map((o) => `${o.oldName}（${TYPE_ZH[o.type] || o.type}）`).join('、')
+      const more = orphanImages.length > MAX_DETAIL ? ` 等共 ${orphanImages.length} 项` : ''
+      recordAlert({
+        level: 'warn',
+        source: 'extract-orphan-image',
+        episodeId,
+        message: `资产提取后 ${orphanImages.length} 项旧资产的图片未被继承（多为改名/删除）：${shown}${more}。旧图仍在覆盖前快照里，可在资产的「还原快照」找回后手动迁移。`,
+      })
+    }
     res.json({
       success: true,
       persisted: true,
       assets: persisted.saved,
       staleAssets: persisted.staleAssets,
       scriptFp: persisted.scriptFp,
+      orphanImages,
+      fpHeldCategories,
+      audit,
+      productionBreakdown,
     })
   } catch (err) {
     res.status(500).json({ error: err.message })
   }
-})
-
-router.post('/enrich-storyboard', async (req, res) => {
-  const { episodeId, onlyMissing = false } = req.body
-  if (!episodeId) return res.status(400).json({ error: 'episodeId 必填' })
-
-  try {
-    assertScriptConfirmed(episodeId)
-    assertAssetsExist(episodeId)
-  } catch (err) {
-    return res.status(err.status || 400).json({ error: err.message })
-  }
-
-  const episode = queryOne('SELECT * FROM episodes WHERE id = ?', [episodeId])
-  if (!episode) return res.status(404).json({ error: '集不存在' })
-  const project = queryOne('SELECT art_style FROM projects WHERE id = ?', [episode.project_id])
-
-  const characters = mergeMasterIntoEpisodeCharacters(
-    query('SELECT name, name_en, description, description_en, image_url, project_character_id FROM characters WHERE episode_id = ?', [episodeId])
-  )
-  const scenes = query('SELECT title AS name, title_en, summary AS description, summary_en, image_url, prop_names, lighting_en, space_type, space_evidence FROM scenes WHERE episode_id = ?', [episodeId]).map((s) => {
-    let propNames = []
-    try { propNames = JSON.parse(s.prop_names || '[]') } catch { propNames = [] }
-    return { ...s, props: propNames }
-  })
-  const props = query('SELECT name, name_en, description, description_en, image_url, owner FROM props WHERE episode_id = ?', [episodeId])
-  const assets = { characters, scenes, props }
-
-  // 既有镜头的空间字段只从场景资产继承；补全 IMD 前先完成确定性回填，
-  // 这样补全后的统一契约校验不会因为历史镜头缺字段而误报。
-  execute(
-    `UPDATE shots SET
-       space_type = COALESCE(NULLIF(space_type, ''), NULLIF((SELECT sc.space_type FROM scenes sc JOIN storyboard_scenes ss2 ON ss2.episode_id = sc.episode_id AND ss2.scene_number = sc.scene_number WHERE ss2.id = shots.storyboard_scene_id LIMIT 1), '')),
-       space_evidence = COALESCE(NULLIF(space_evidence, ''), NULLIF((SELECT sc.space_evidence FROM scenes sc JOIN storyboard_scenes ss2 ON ss2.episode_id = sc.episode_id AND ss2.scene_number = sc.scene_number WHERE ss2.id = shots.storyboard_scene_id LIMIT 1), ''))
-     WHERE storyboard_scene_id IN (SELECT id FROM storyboard_scenes WHERE episode_id = ?)`,
-    [episodeId]
-  )
-
-  const shots = query(
-    `SELECT s.* FROM shots s JOIN storyboard_scenes ss ON s.storyboard_scene_id = ss.id
-     WHERE ss.episode_id = ? ORDER BY s.id`,
-    [episodeId]
-  )
-
-  let enriched = 0
-  let failed = 0
-  let skipped = 0
-  const errors = []
-  const ENRICH_CONCURRENCY = config.storyboard?.enrichConcurrency || 4
-  let enrichDone = 0
-  reportProgress(episodeId, SB_TASK.ENRICH, {
-    phase: PHASE.ENRICH,
-    done: 0,
-    total: shots.length,
-    message: shots.length ? `正在补全镜头提示词：0/${shots.length}` : '没有需要补全的镜头',
-  })
-  let cursor = 0
-  async function enrichWorker() {
-    while (cursor < shots.length) {
-      const shot = shots[cursor++]
-      const tick = () => {
-        enrichDone++
-        reportProgress(episodeId, SB_TASK.ENRICH, {
-          phase: PHASE.ENRICH,
-          done: enrichDone,
-          total: shots.length,
-          currentLabel: shot.shot_number || String(shot.id),
-          message: `正在补全镜头提示词：${enrichDone}/${shots.length}`,
-        })
-      }
-      // 契约编译已退役（2026-10-01）：英文版是分镜数据列，由保存同步（scheduleEnglishSync）
-      // 与出片自愈（compileShotEnglish）负责，enrich 只补 IMD（图像提示词），跳过条件只看 IMD。
-      if (onlyMissing && (shot.integrated_multimodal_description || '').trim()) {
-        skipped++
-        tick()
-        continue
-      }
-      const shotForAI = {
-        description: shot.description || '',
-        duration: shot.duration || config.storyboard?.defaultDuration || 8,
-        shotType: shot.shot_type || config.storyboard?.defaultShotType || '中景',
-        characters: JSON.parse(shot.characters || '[]'),
-        sceneAssets: JSON.parse(shot.scene_assets || '[]'),
-        propAssets: JSON.parse(shot.prop_assets || '[]'),
-        dialogue: (() => {
-          const lines = parseDialogue(shot.dialogue)
-          return lines.length ? lines : null
-        })(),
-        actionNote: shot.action_note || '',
-        worldStateIn: shot.world_state_in || '',
-        worldStateOut: shot.world_state_out || '',
-      }
-      let lastErr = null
-      for (let attempt = 0; attempt < 3; attempt++) {
-        try {
-          if (attempt > 0) {
-            await new Promise(r => setTimeout(r, 3000 * attempt))
-          }
-          const integrated = await enrichShotIntegrated(shotForAI, assets, project?.art_style || config.defaultArtStyle, { styleCategory: styleCategoryOf(project?.art_style || config.defaultArtStyle) })
-          if (integrated) {
-            const finalFrame = extractFinalFrameFromIntegrated(integrated, assets)
-            // 末帧校验与出片门禁同一口径：@角色名引用（角色名保留原文）合法，
-            // 只拦"空末帧 / 未声明主体的中文叙述"（2026-10-01 与 shotEnglish 对齐）
-            if (!finalFrame || finalFrameHasUndeclaredChinese(finalFrame, shot)) {
-              throw new Error('模型未产出可用末帧（末帧为空或含未声明主体的中文），本镜不落库')
-            }
-            execute(
-              `UPDATE shots SET integrated_multimodal_description = ?, final_frame = COALESCE(NULLIF(?, ''), final_frame) WHERE id = ?`,
-              [integrated, finalFrame, shot.id]
-            )
-            enriched++
-            lastErr = null
-            break
-          }
-        } catch (e) {
-          lastErr = e
-          console.warn(`[enrich] 镜头 ${shot.shot_number || shot.id} 补全失败(第${attempt + 1}次):`, e.message)
-        }
-      }
-      if (lastErr) {
-        failed++
-        errors.push({ shot: shot.shot_number || shot.id, error: lastErr.message })
-      }
-      tick()
-    }
-  }
-  await Promise.all(Array.from({ length: Math.min(ENRICH_CONCURRENCY, shots.length || 1) }, () => enrichWorker()))
-  console.log(`[enrich] 并行补全完成（并发 ${ENRICH_CONCURRENCY}）：${enriched} 成功 / ${failed} 失败 / ${skipped} 跳过`)
-  reportProgress(episodeId, SB_TASK.ENRICH, {
-    phase: PHASE.AXIS,
-    done: shots.length,
-    total: shots.length,
-    message: '补全完成，正在做结构检查…',
-  })
-
-  // 越轴是否成立取决于 Skill 的镜头设计和实际调度。补全接口只补齐缺失的
-  // 图像提示词，不再调用另一个模型改写已定稿镜头或自动落越轴告警。
-  let axisFixed = 0
-  let axisFailed = 0
-  let axisUnresolved = []
-  const postEnrichRows = query(
-    `SELECT s.*, ss.scene_number, ss.title AS scene_title
-     FROM shots s JOIN storyboard_scenes ss ON ss.id = s.storyboard_scene_id
-     WHERE ss.episode_id = ? ORDER BY ss.scene_number, s.start_time, s.id`,
-    [episodeId]
-  )
-  const postEnrichValidation = validateStoryboardImport({ scenes: [{ shots: postEnrichRows }] }, {
-    characters: query('SELECT name, image_url FROM characters WHERE episode_id = ?', [episodeId]),
-    scenes: query('SELECT title, image_url FROM scenes WHERE episode_id = ?', [episodeId]),
-    props: query('SELECT name, image_url FROM props WHERE episode_id = ?', [episodeId]),
-    requireReferenceImages: true,
-    requireStyleDeclaration: true,
-  })
-  const enrichSuccess = failed === 0 && postEnrichValidation.ok
-  res.status(enrichSuccess ? 200 : 422).json({ success: enrichSuccess, enriched, failed, skipped, total: shots.length, axisFixed, axisFailed, errors: errors.length ? errors : undefined, validation: postEnrichValidation })
-  finishProgress(episodeId, SB_TASK.ENRICH, {
-    phase: PHASE.DONE,
-    done: shots.length,
-    total: shots.length,
-    message: `补全完成：${enriched} 成功${failed ? ` / ${failed} 失败` : ''}${skipped ? ` / ${skipped} 跳过` : ''}`,
-  })
 })
 
 router.get('/storyboard-progress', (req, res) => {
@@ -665,13 +551,15 @@ router.get('/storyboard-progress-all', (req, res) => {
 })
 
 router.post('/storyboard', async (req, res) => {
-  const { episodeId, targetDuration } = req.body
+  // L2（2026-10-10）：targetDuration 死参删除——前端从未传过该值（全仓零命中），
+  // 时长目标 prompt 分支/按场分配/漂移警告全是走不到的死代码，已整体移除。
+  const { episodeId, allowMissingProps = false, runId } = req.body
   if (!episodeId) return res.status(400).json({ error: 'episodeId 必填' })
 
   try {
     assertScriptConfirmed(episodeId)
     assertNotStale(episodeId, 'assets')
-    assertAssetsExist(episodeId)
+    assertAssetsExist(episodeId, { allowMissingProps })
   } catch (err) {
     return res.status(err.status || 400).json({ error: err.message })
   }
@@ -682,36 +570,92 @@ router.post('/storyboard', async (req, res) => {
   const project = queryOne('SELECT * FROM projects WHERE id = ?', [episode.project_id])
 
   const characters = mergeMasterIntoEpisodeCharacters(
-    query('SELECT name, name_en, description, description_en, image_url, project_character_id FROM characters WHERE episode_id = ?', [episodeId])
+    // performance_profile（角色表演档案）必须进 SELECT：mergeMasterIntoEpisodeCharacters
+    // 只在列存在时才有值可合并，漏了就是"字段在库里、提示词里永远为空"。
+    query('SELECT name, name_en, description, appearance, description_en, description_en_source_fp, image_url, project_character_id, performance_profile FROM characters WHERE episode_id = ?', [episodeId])
   )
-  const props = query('SELECT name, name_en, description, description_en, image_url, owner FROM props WHERE episode_id = ?', [episodeId])
-  const scenes = query('SELECT title AS name, title_en, summary AS description, summary_en, image_url, prop_names, lighting_en, space_type, space_evidence FROM scenes WHERE episode_id = ?', [episodeId]).map((s) => {
+  const props = attachPropStates(query('SELECT name, name_en, description, description_en, image_url, owner FROM props WHERE episode_id = ?', [episodeId]))
+  // 分镜计划的位置引用使用资产 ID，指纹还要与保存/出片侧读取的场景空间信息一致。
+  const scenes = query('SELECT id, title AS name, title_en, summary AS description, summary_en, image_url, prop_names, lighting_en, spatial_context, space_type, space_evidence FROM scenes WHERE episode_id = ?', [episodeId]).map((s) => {
     let propNames = []
     try { propNames = JSON.parse(s.prop_names || '[]') } catch { propNames = [] }
     return { ...s, props: propNames }
   })
-  const assets = { characters, props, scenes }
+  const assets = { characters, props, scenes, styleLabelEn: styleLabelEnOf(project?.art_style || config.defaultArtStyle) }
 
-  reportProgress(episodeId, SB_TASK.GENERATE, { phase: PHASE.START, done: 0, total: 0, message: '正在准备分镜生成…' })
+  // 新一轮提取开始即归档上一轮的运行级失败告警（2026-11-09 C 端体验）：用户开始重试
+  // = 旧失败已过时，不再挂在当前分镜版本上（历史失败被当「现在还在失败」的体验问题）。
+  archivePreviousRunAlerts(episodeId)
+  reportProgress(episodeId, SB_TASK.GENERATE, { phase: PHASE.START, done: 0, total: 0,
+    message: '正在准备分镜生成…', restart: true, runId: typeof runId === 'string' ? runId : undefined })
   let ok = false
+  let failureMessage = ''
+  let pendingAlerts = []
+  let alertCutoff = 0
+  try { alertCutoff = Number(queryOne('SELECT MAX(id) AS n FROM system_alerts')?.n) || 0 } catch { }
   try {
-    const storyboard = await generateStoryboard(episode.script_content, project?.art_style || config.defaultArtStyle, assets, {
-      targetDuration,
+    const generated = await withBufferedAlerts(() => generateStoryboard(episode.script_content, project?.art_style || config.defaultArtStyle, assets, {
       onProgress: makeReporter(episodeId, SB_TASK.GENERATE),
       styleCategory: styleCategoryOf(project?.art_style || config.defaultArtStyle),
-    })
+      // 生成路径的校验上下文（画幅/剧本/角色描述）——缺它 F4/C1/C5 在生成路径静默跳过。
+      episodeId,
+      openingCarryNote: buildOpeningCarryNote(episode),
+      // 项目命名别名（计划层资产归一用；缺省不查库）：把剧本称谓/别名对回清单主名，
+      // 避免计划层把可归一的名字当成清单外名字裁掉。
+      assetAliases: (() => {
+        const rules = loadAssetAliasRules(episode.project_id)
+        return {
+          character: buildAliasMapFromRules(rules.filter((r) => r.asset_type === 'character')),
+          prop: buildAliasMapFromRules(rules.filter((r) => r.asset_type === 'prop')),
+          scene: buildAliasMapFromRules(rules.filter((r) => r.asset_type === 'scene')),
+        }
+      })(),
+      scriptScenes: loadScriptSceneRows(episodeId),
+      // 剧本合同化（批次2b）：本场结构化拍点按 stableKey 分组传入——计划层从「自由引用
+      // 原文」升级为「选择拍点」，单镜层注入锁定事实。无拍点（存量未重新保存剧本）时
+      // 各场为空数组，全链路回退现行为。
+      scriptBeats: (() => {
+        const map = {}
+        const persisted = loadEpisodeBeats(episodeId).beats
+        for (const scene of loadScriptSceneRows(episodeId)) {
+          map[scene.stableKey] = currentBeatsForSource(scene.sourceText,
+            persisted.filter((beat) => beat.stableKey === scene.stableKey), scene.stableKey)
+        }
+        return map
+      })(),
+    }))
+    const storyboard = generated.value
+    pendingAlerts = generated.alerts
     backfillStoryboardAssets(storyboard, assets)
     backfillStoryboardSpace(storyboard, scenes)
     const validation = validateStoryboardImport(storyboard, {
+      script: episode.script_content,
       characters,
       scenes,
       props,
-      targetDuration,
+      // 场景空间分组：跨空间挂载判据的事实源，与出片侧同源（详见 loadSceneSpatialGroups）。
+      sceneGroups: loadSceneSpatialGroups(episodeId),
       requireReferenceImages: true,
-      // 原始分镜阶段没有最终 IMD，画风门禁在补全后执行。
-      requireStyleDeclaration: false,
     })
+    // 文件导入是忠实提取，不要求模型补造不存在的调度卡/导演字段；但原文已经
+    // 给出的四段表演行等结构化导演信息必须完整，否则以警告交给用户修，不静默放行。
+    for (const scene of storyboard.scenes || []) {
+      for (const shot of scene.shots || []) {
+        for (const issue of directorShotIssues(shot, { requireGoal: false, requireCamera: false })) {
+          validation.warnings.push({
+            ...issue,
+            shotNumber: shot.shotNumber || shot.shot_number || '',
+            level: 'warn',
+          })
+        }
+      }
+    }
     if (!validation.ok) {
+      writeBufferedAlerts(pendingAlerts, episodeId)
+      pendingAlerts = []
+      // Fix2：整集已生成完但被校验拒绝——续传检查点使命结束（下次全新生成，避免
+      // 复读被拒内容造成"重跑还是失败"的死循环）。
+      clearSceneCheckpoints(episodeId)
       return res.status(422).json({
         error: formatStoryboardValidationError(validation),
         code: 'STORYBOARD_CONTRACT_INVALID',
@@ -720,28 +664,101 @@ router.post('/storyboard', async (req, res) => {
         storyboard,
       })
     }
-    res.json({ success: true, storyboard, unmatched: storyboard.unmatched || [], validation })
+    const durationBatch = await withBufferedAlerts(async () => { alertDurationClamps(episodeId, storyboard) })
+    pendingAlerts.push(...durationBatch.alerts)
+    // 服务端直接落库（2026-10-11 治本）：生成与保存收口在同一请求内——此前由前端拿结果
+    // 再调保存，生成中途刷新/断网会让结果无人落库（实测用户刷新丢整集分镜）。
+    // 落库失败不丢结果：saved=false 交回前端走原保存路径兜底。
+    let saved = false
+    try {
+      const r = saveStoryboardDocument(episodeId, {
+        storyboardScenes: storyboard.scenes,
+        storyboard_confirmed: false,
+        storyboard_source: 'generated',
+      })
+      saved = !r.error
+      if (r.error) console.warn('[storyboard] 生成后落库失败，交由前端保存兜底:', r.body)
+    } catch (saveErr) {
+      console.warn('[storyboard] 生成后落库异常，交由前端保存兜底:', saveErr.message)
+    }
+    // 只有新版分镜落库成功才替换旧版提醒；随后按新镜号绑定本轮生成期告警。
+    // Fix2：完整落库 → 检查点使命结束并清除——下次「重新提取」全新生成（用户重新
+    // 提取=想要新内容），只有中途炸掉未落库的运行才会被续传。
+    if (saved) {
+      clearStoryboardVersionAlerts(episodeId, alertCutoff)
+      clearSceneCheckpoints(episodeId)
+    }
+    writeBufferedAlerts(pendingAlerts, episodeId)
+    pendingAlerts = []
+    const readiness = saved ? storyboardReadiness(episodeId) : {
+      ready: false,
+      semanticPending: storyboard.scenes.flatMap((scene) => scene.shots || []).filter((shot) => shot.semanticReview?.status !== 'pass').map((shot) => shot.shotNumber),
+    }
+    res.json({ success: true, storyboard, unmatched: storyboard.unmatched || [], validation, saved, readiness })
     ok = true
   } catch (err) {
-    res.status(500).json({ error: err.message })
+    failureMessage = String(err?.message || err).slice(0, 500)
+    writeBufferedAlerts(pendingAlerts, episodeId)
+    pendingAlerts = []
+    // 部分成果兜底（2026-12-26）：生成中途失败但已有完成场时，把已完成场按未确认草稿落库，
+    // 500 不再等于零产出。仅在本集还没有分镜时落库——绝不覆盖用户已有成果；
+    // 检查点保留，重新提取仍可续传剩余场次。
+    let partialScenes = 0
+    try {
+      const completed = Array.isArray(err?.partialScenes) ? err.partialScenes : []
+      const existing = Number(queryOne('SELECT COUNT(*) AS n FROM storyboard_scenes WHERE episode_id = ?', [episodeId])?.n) || 0
+      if (completed.length && !existing) {
+        const partial = { scenes: completed }
+        backfillStoryboardAssets(partial, assets)
+        backfillStoryboardSpace(partial, scenes)
+        const r = saveStoryboardDocument(episodeId, {
+          storyboardScenes: partial.scenes,
+          storyboard_confirmed: false,
+          storyboard_source: 'generated',
+        })
+        if (!r.error) partialScenes = partial.scenes.length
+        else console.warn('[storyboard] 部分成果落库失败（不影响错误响应）:', r.body)
+      }
+    } catch (partialErr) {
+      console.warn('[storyboard] 部分成果落库异常（不影响错误响应）:', partialErr.message)
+    }
+    if (partialScenes) {
+      try {
+        recordAlert({
+          episodeId, source: 'generateStoryboard', level: 'warn',
+          message: `分镜生成中途失败，但已完成的 ${partialScenes} 场已保存为未确认草稿（可先核对/使用）；重新提取会从断点续跑剩余场次`,
+        })
+      } catch { /* 告警落库失败不阻断错误响应 */ }
+    }
+    // 生成管线异常此前只进 console（2026-10-28 两次生产事故：校验通过后静默断流，
+    // 排查无任何日志面）。落 system_alerts 让失败在 UI 可见、可回溯。
+    try {
+      recordAlert({
+        episodeId, source: 'generateStoryboard', level: 'error',
+        message: `分镜生成失败：${String(err?.message || err).slice(0, 300)}`,
+        detail: String(err?.stack || '').slice(0, 2000),
+      })
+    } catch { /* 告警落库失败不阻断错误响应 */ }
+    res.status(500).json({ error: err.message, partial: partialScenes > 0, partialScenes })
   } finally {
     finishProgress(episodeId, SB_TASK.GENERATE, {
       phase: PHASE.DONE,
       done: 1,
       total: 1,
-      message: ok ? '分镜生成完成' : '分镜生成已结束',
+      failed: !ok,
+      message: ok ? '分镜生成完成' : `分镜生成失败：${failureMessage || '请查看失败提醒'}`,
     })
   }
 })
 
 router.post('/storyboard-from-file', async (req, res) => {
-  const { episodeId, fileContent } = req.body
+  const { episodeId, fileContent, allowMissingProps = false } = req.body
   if (!episodeId) return res.status(400).json({ error: 'episodeId 必填' })
   if (!fileContent || !String(fileContent).trim()) return res.status(400).json({ error: 'fileContent 不能为空' })
 
   try {
     assertNotStale(episodeId, 'assets')
-    assertAssetsExist(episodeId)
+    assertAssetsExist(episodeId, { allowMissingProps })
   } catch (err) {
     return res.status(err.status || 400).json({ error: err.message })
   }
@@ -752,38 +769,56 @@ router.post('/storyboard-from-file', async (req, res) => {
   const project = queryOne('SELECT * FROM projects WHERE id = ?', [episode.project_id])
 
   const characters = mergeMasterIntoEpisodeCharacters(
-    query('SELECT name, name_en, description, description_en, image_url, project_character_id FROM characters WHERE episode_id = ?', [episodeId])
+    // performance_profile（角色表演档案）必须进 SELECT：mergeMasterIntoEpisodeCharacters
+    // 只在列存在时才有值可合并，漏了就是"字段在库里、提示词里永远为空"。
+    query('SELECT name, name_en, description, appearance, description_en, description_en_source_fp, image_url, project_character_id, performance_profile FROM characters WHERE episode_id = ?', [episodeId])
   )
-  const props = query('SELECT name, name_en, description, description_en, image_url, owner FROM props WHERE episode_id = ?', [episodeId])
-  const scenes = query('SELECT title AS name, title_en, summary AS description, summary_en, image_url, prop_names, lighting_en, space_type, space_evidence FROM scenes WHERE episode_id = ?', [episodeId]).map((s) => {
+  const props = attachPropStates(query('SELECT name, name_en, description, description_en, image_url, owner FROM props WHERE episode_id = ?', [episodeId]))
+  const scenes = query('SELECT id, title AS name, title_en, summary AS description, summary_en, image_url, prop_names, lighting_en, spatial_context, space_type, space_evidence FROM scenes WHERE episode_id = ?', [episodeId]).map((s) => {
     let propNames = []
     try { propNames = JSON.parse(s.prop_names || '[]') } catch { propNames = [] }
     return { ...s, props: propNames }
   })
-  const assets = { characters, props, scenes }
+  const assets = { characters, props, scenes, styleLabelEn: styleLabelEnOf(project?.art_style || config.defaultArtStyle) }
 
   const charCount = String(fileContent).replace(/\s+/g, '').length
+  archivePreviousRunAlerts(episodeId)
   reportProgress(episodeId, SB_TASK.FROM_FILE, {
     phase: PHASE.PREPARE,
     done: 0,
     total: 1,
     message: `正在准备规整（原文约 ${charCount} 字）…`,
+    restart: true,
   })
 
   let ok = false
   try {
+    const reviewContext = loadStoryboardReviewContext(episodeId)
     const storyboard = await generateStoryboardFromFile(fileContent, project?.art_style || config.defaultArtStyle, assets, {
       onProgress: makeReporter(episodeId, SB_TASK.FROM_FILE),
       styleCategory: styleCategoryOf(project?.art_style || config.defaultArtStyle),
+      episodeId,
+      script: episode.script_content,
+      reviewAssets: reviewContext.assets,
+      reviewScopes: reviewContext.scriptScenes.map((scene) => scopeForStoryboardScene(reviewContext, { scriptSceneId: scene.id, scene_number: scene.scene_number })),
     })
     backfillStoryboardAssets(storyboard, assets)
     backfillStoryboardSpace(storyboard, scenes)
     const validation = validateStoryboardImport(storyboard, {
+      script: episode.script_content,
       characters, scenes, props,
+      // 场景空间分组：跨空间挂载判据的事实源，与出片侧同源（详见 loadSceneSpatialGroups）。
+      sceneGroups: loadSceneSpatialGroups(episodeId),
       requireReferenceImages: true,
-      // 文件规整阶段只产出镜头结构；综合描述补全后才检查画风锚点。
-      requireStyleDeclaration: false,
     })
+    const scriptSceneCount = loadScriptSceneRows(episodeId).length
+    if (scriptSceneCount > 0 && storyboard.scenes.length !== scriptSceneCount) {
+      validation.errors.push({
+        code: 'SCENE_COUNT_MISMATCH',
+        message: `文件中的分镜场次数 ${storyboard.scenes.length} 与当前剧本场次数 ${scriptSceneCount} 不一致；请确认导入的是本集分镜，或先调整分场大纲`,
+      })
+      validation.ok = false
+    }
     if (!validation.ok) {
       return res.status(422).json({
         error: formatStoryboardValidationError(validation),
@@ -793,9 +828,19 @@ router.post('/storyboard-from-file', async (req, res) => {
         storyboard,
       })
     }
+    alertDurationClamps(episodeId, storyboard)
+    // 注意：本路由不落库——文件导入是「解析→预览→用户确认导入」三段式，确认前保存会让
+    // 取消键失效。落库仍由前端确认后走 POST /:id/storyboard。
     res.json({ success: true, storyboard, unmatched: storyboard.unmatched || [], validation })
     ok = true
   } catch (err) {
+    try {
+      recordAlert({
+        episodeId, source: 'generateStoryboardFromFile', level: 'error',
+        message: `分镜规整失败：${String(err?.message || err).slice(0, 300)}`,
+        detail: String(err?.stack || '').slice(0, 2000),
+      })
+    } catch { /* 告警落库失败不阻断错误响应 */ }
     res.status(500).json({ error: err.message })
   } finally {
     finishProgress(episodeId, SB_TASK.FROM_FILE, {

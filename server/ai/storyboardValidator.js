@@ -5,7 +5,6 @@
 // 删除原因：误报率高，且 error 级硬校验会触发「整场重跑 / 定点重写」，反过来拉低 Skill 分镜质量。
 //
 // 保留的是生成链路仍在生产调用的纯工具函数——它们不做「检测→判定→改写/重跑」，只是被调用的能力：
-//   · 越轴修复：hasExplicitReposition / extractScreenSides / buildAliasMap
 //   · 画风毒词词典：STYLE_POISON_ZH / STYLE_POISON_EN / STYLE_EXEMPT_BY_CATEGORY / styleExemptWords
 //     （storyboardRules.styleLockRule 引用它把禁用词写进提示词规则——事前约束，不是事后检测）
 //   · 光位线索提取：extractLightCues（光线对齐用）
@@ -19,81 +18,6 @@ import {
   findH3MusicMoodWords,
 } from '../storyboard/providers/h3.js'
 
-const SIDE_PATTERNS = [
-  [/\bat frame left\b/i, 'left'],
-  [/\bat frame right\b/i, 'right'],
-  [/\bat center frame\b|\bat the center of the frame\b|\bcenter frame\b/i, 'center'],
-  [/\bframe[- ]left\b|\bleft side of the frame\b|\bscreen left\b/i, 'left'],
-  [/\bframe[- ]right\b|\bright side of the frame\b|\bscreen right\b/i, 'right'],
-]
-
-export function hasExplicitReposition(text, side) {
-  if (!text || !side) return false
-  return new RegExp(
-    `(walks?|runs?|moves?|crosses?|steps?|circles?|drifts?|shifts?|sidesteps?|repositions?)[^@\\.]{0,60}frame ${side}`,
-    'i'
-  ).test(text)
-}
-
-function buildNameForms(name, extraAliases = []) {
-  const forms = new Set()
-  const push = (s) => {
-    const v = String(s || '').trim()
-    if (v) forms.add(v)
-  }
-  push(name)
-  for (const part of String(name || '').split('/')) push(part)
-  for (const a of extraAliases) {
-    for (const part of String(a || '').split(',')) push(part)
-  }
-  return [...forms].filter(Boolean).sort((a, b) => b.length - a.length) 
-}
-
-export function extractScreenSides(text, charNames, aliasMap = null) {
-  const sides = new Map()
-  if (!text || !charNames) return sides
-  for (const name of charNames) {
-    const aliases = aliasMap?.get?.(name) || []
-    const forms = buildNameForms(name, aliases)
-    let matched = false
-    for (const form of forms) {
-      if (matched) break
-      const re = new RegExp(`@?${escapeRegExp(form)}(?![\\w\\u4e00-\\u9fa5])`, 'gi')
-      let m
-      while ((m = re.exec(text))) {
-        const start = m.index
-        const window = text.slice(start, start + form.length + 120)
-        let best = null
-        for (const [pat, side] of SIDE_PATTERNS) {
-          const sm = window.match(pat)
-          if (sm && (best === null || sm.index < best.index)) best = { index: sm.index, side }
-        }
-        if (best) {
-          sides.set(name, best.side)
-          matched = true
-          break
-        }
-      }
-    }
-  }
-  return sides
-}
-
-export function buildAliasMap(charRows) {
-  const map = new Map()
-  for (const r of charRows || []) {
-    const name = String(r?.name || '').trim()
-    if (!name) continue
-    const aliases = [
-      ...String(r?.name_en || '').split(','),
-      ...String(r?.aliases || '').split(','),
-    ]
-      .map((s) => s.trim())
-      .filter(Boolean)
-    if (aliases.length) map.set(name, aliases)
-  }
-  return map
-}
 
 // ⚠️ 画风毒词唯一权威源：storyboardRules.styleLockRule 从这里引用，禁止各写一份。
 export const STYLE_POISON_ZH = ['写实CGI', '写实CG', '写实', 'CG定格', 'CG感', '真实感', '照片级', '电影质感', '3D', '三维', '立体渲染', '实拍']

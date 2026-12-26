@@ -30,6 +30,23 @@ function matchWithBoundary(text, alias) {
   return t.includes(a)
 }
 
+// 按角色名/别名 boundary 匹配 IP 角色（落库闸门复用，纯查询不写库）。
+// 主名命中优先于别名：同一 IP 内多角色（如一二/布布）主名精确匹配最稳，避免别名交叉误绑。
+export function findIpCharacterForName(name) {
+  const text = String(name || '')
+  if (!text.trim()) return null
+  const chars = query('SELECT * FROM ip_characters ORDER BY id')
+  for (const c of chars) {
+    if (matchWithBoundary(text, c.name)) return c
+  }
+  for (const c of chars) {
+    for (const alias of parseAliasField(c.aliases)) {
+      if (matchWithBoundary(text, alias)) return c
+    }
+  }
+  return null
+}
+
 function extractJsonObject(raw) {
   const text = String(raw || '').trim()
   const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/)

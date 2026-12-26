@@ -29,6 +29,12 @@ function validateStyleEn(en) {
   if (CJK_DIRTY_RE.test(s)) return { ok: false, reason: '含中日韩字符' }
   if (/["“”]/.test(s)) return { ok: false, reason: '含双引号（可能被当成画面文字定界符）' }
   if (/[`<>{}]/.test(s)) return { ok: false, reason: '含标签/代码符号' }
+  // 画风只描述渲染方式，不绑定具体空间。地点词 + setting / set in / located in 会与
+  // 分镜场景争环境语义（school life setting 把动物园片拉向校园，2026-10-26 实证）。
+  if (/\b(?:set in|located in|takes place in)\b/i.test(s)
+    || /\b(?:school|campus|classroom|zoo|forest|town|nursery|garden|city|village|room|street|palace|temple|beach|mountain|desert|ocean)\b[^,;]*\bsettings?\b/i.test(s)) {
+    return { ok: false, reason: '含地点设定（画风不得绑定具体场景）' }
+  }
   const words = s.split(/\s+/).filter(Boolean)
   if (words.length < MIN_WORDS) return { ok: false, reason: `词数过少（${words.length} < ${MIN_WORDS}）` }
   if (words.length > MAX_WORDS) return { ok: false, reason: `词数过多（${words.length} > ${MAX_WORDS}）` }
@@ -43,7 +49,10 @@ const SYSTEM_PROMPT = `你是影视 AI 生成管线的「画风提示词翻译�
 3. 忠实保留原文的全部风格属性：不新增原文没有的元素，也不遗漏。
 4. 原文若夹带「个别角色的外貌细节」（发型、五官、服装款式、身材等），只保留其中代表整体渲染风格的成分，不要逐条翻译角色外貌——角色外观由角色卡负责，不该占用画风段。
 5. 控制在 20-60 个英文单词，单行输出。
-6. 不得出现任何中日韩字符。`
+6. 不得出现任何中日韩字符。
+7. 画风只描述渲染方式，不绑定具体地点/空间。禁止输出 school life setting、set in、located in、
+   以及「地点词 + setting(s)」这类地点设定；原文出现地点词时，改写成不绑定空间的情绪、
+   光照或材质描述（如「校园情绪」→ youthful everyday-life mood，不写 school）。`
 
 export async function translateStylePrompt({ label = '', labelEn = '', prompt = '', model } = {}) {
   const zh = String(prompt || '').trim()

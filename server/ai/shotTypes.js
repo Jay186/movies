@@ -7,7 +7,7 @@ import { config } from '../config.js'
 // 产线归一后的档位：脚本与分镜只允许产出这些值
 export const CANONICAL_SHOT_TYPES = ['全景', '中景', '近景', '特写']
 
-// 原始档位词（Skill §3 口径，含归一档位与中间档）——表头解析与提示词枚举共用
+// 原始档位词（Skill 分镜规则·景别约束口径，含归一档位与中间档）——表头解析与提示词枚举共用
 export const SHOT_TYPE_TERMS = [
   '大远景', '远景', '大全景', '中全景', '全景', '中景', '中近景', '近景', '特写', '大特写',
 ]
@@ -15,7 +15,7 @@ export const SHOT_TYPE_TERMS = [
 // 提示词里给模型的档位枚举串（如「大远景/远景/…/大特写」）
 export const shotTypeTermsText = (sep = '/') => SHOT_TYPE_TERMS.join(sep)
 
-// 九档原始口径（Skill §3）与常见别名 → 归一档位
+// 九档原始口径（Skill 分镜规则·景别约束）与常见别名 → 归一档位
 export const SHOT_TYPE_MERGE = {
   '大远景': '全景',
   '远景': '全景',

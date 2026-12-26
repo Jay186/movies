@@ -10,8 +10,11 @@ export function isGroupLocked(group, locks) {
   return members.every((m) => isSceneLocked(m.id, locks))
 }
 
+// 图已丢失的残留锚不在组卡上提示：那只是数据库残行，说「参考图还在」会误导。
 export function matchOrphanAnchor(group, overview) {
-  const anchored = (overview?.orphanAnchors || []).filter((a) => a && String(a.group || '').trim())
+  const anchored = (overview?.orphanAnchors || []).filter(
+    (a) => a && String(a.group || '').trim() && a.available !== false
+  )
   if (!anchored.length) return null
 
   const name = String(group?.group || '').trim()
@@ -39,6 +42,17 @@ export function matchOrphanAnchor(group, overview) {
 export function countOrphanAnchors(overview) {
   const names = new Set(
     (overview?.orphanAnchors || []).map((a) => String(a?.group || '').trim()).filter(Boolean),
+  )
+  return names.size
+}
+
+// 图仍可用的孤儿锚：真正「丢了一次基准」，值得提示。
+export function countAvailableOrphanAnchors(overview) {
+  const names = new Set(
+    (overview?.orphanAnchors || [])
+      .filter((a) => a?.available !== false)
+      .map((a) => String(a?.group || '').trim())
+      .filter(Boolean),
   )
   return names.size
 }

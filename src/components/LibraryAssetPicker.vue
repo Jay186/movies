@@ -1,7 +1,7 @@
 <script setup>
 import { ref, computed, watch } from 'vue'
 import { api } from '../services/api'
-import { toastError } from '../services/dialog'
+import { confirmDialog, toastError } from '../services/dialog'
 import UploadAssetDialog from './UploadAssetDialog.vue'
 import { assetLabel } from '../constants/assetTypes'
 
@@ -26,6 +26,22 @@ const selectedId = ref(null)
 const showUploadDialog = ref(false)
 
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
+// 页码窗口：≤7 页全显；更多时显示首尾页 + 当前页前后各一页，其余折叠为省略号
+const pageItems = computed(() => {
+  const t = totalPages.value
+  const c = page.value
+  if (t <= 7) return Array.from({ length: t }, (_, i) => i + 1)
+  const mid = [c - 1, c, c + 1].filter((p) => p > 1 && p < t)
+  const sorted = [...new Set([1, ...mid, t])].sort((a, b) => a - b)
+  const out = []
+  let prev = 0
+  for (const p of sorted) {
+    if (p - prev > 1) out.push('…')
+    out.push(p)
+    prev = p
+  }
+  return out
+})
 const typeLabel = computed(() => assetLabel(activeType.value))
 
 function displayName(item) {
@@ -50,6 +66,43 @@ function cancelRename() {
   editingNameId.value = null
   renameDraft.value = ''
 }
+// 替换图片（2026-10-28）：只换「我的素材」封面本身，不级联引用方；
+// 被角色引用的旧文件会保留（引用保护），角色侧换图走资产页「本地上传/素材库」入口
+const replacingId = ref(null)
+async function replaceImage(item) {
+  const input = document.createElement('input')
+  input.type = 'file'
+  input.accept = 'image/*'
+  input.onchange = async () => {
+    const file = input.files?.[0]
+    if (!file) return
+    if (!file.type.startsWith('image/')) {
+      toastError('替换失败', { detail: '请选择图片文件' })
+      return
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      toastError('替换失败', { detail: '图片大小不能超过 10MB，请先压缩后再上传' })
+      return
+    }
+    replacingId.value = item.id
+    try {
+      const base64 = await new Promise((resolve, reject) => {
+        const reader = new FileReader()
+        reader.onload = () => resolve(reader.result)
+        reader.onerror = reject
+        reader.readAsDataURL(file)
+      })
+      await api.updateLibraryAsset(item.id, { imageBase64: base64 })
+      await fetchData()
+    } catch (e) {
+      toastError('替换图片失败', { detail: String(e.message || '未知错误') })
+    } finally {
+      replacingId.value = null
+    }
+  }
+  input.click()
+}
+
 async function saveRename(item) {
   const name = renameDraft.value.trim()
   if (!name || name === item.name) return cancelRename()
@@ -112,7 +165,14 @@ function useAsset(item) {
 }
 
 async function deleteAsset(item) {
-  if (!confirm(`确定删除「${item.name}」吗？`)) return
+  const ok = await confirmDialog({
+    title: `删除素材「${displayName(item)}」？`,
+    description: '素材将从图库移除，无法恢复；已引用过它的资产不受影响。',
+    confirmText: '删除',
+    cancelText: '取消',
+    tone: 'danger',
+  })
+  if (!ok) return
   try {
     await api.deleteLibraryAsset(item.id)
     if (isSelected(item)) selectedId.value = null
@@ -219,8 +279,9 @@ function onUploaded(asset) {
               <div class="w-full border-t border-border py-2 text-center text-xs text-text-secondary">上传</div>
             </div>
 
-            <template v-for="(item, idx) in groupedRecords" :key="item.cluster_key || item.id">
-              <div v-if="activeSource==='mine' && idx > 0 && displayName(groupedRecords[idx-1]) !== displayName(item)" class="col-span-4 mt-2 border-b border-border pb-1 text-xs text-text-muted">{{ displayName(item) }}</div>
+            <!-- MINE 源不再插名称分组隔行（2026-10-28）：每条素材 item_count=1，隔行是 col-span-4，
+                 会把单条素材独占一行、右侧留 3 列空白；名称本就显示在卡片下方，隔行零信息 -->
+            <template v-for="item in groupedRecords" :key="item.cluster_key || item.id">
               <div class="group relative overflow-hidden rounded-xl border transition" :class="isSelected(item)?'border-accent bg-accent/5':'border-border bg-bg-card hover:border-border-light'" @click="toggleSelect(item)">
                 <div class="relative aspect-[4/3] overflow-hidden bg-white">
                   <img v-if="item.cover_url" :src="item.cover_url" :alt="item.name" class="h-full w-full object-cover" loading="lazy" />
@@ -245,6 +306,10 @@ function onUploaded(asset) {
                     <button v-if="activeSource==='mine'" class="flex flex-1 items-center justify-center gap-1 rounded bg-white/10 py-1 text-[10px] text-white transition hover:bg-white/25" @click.stop="startRename(item)">
                       <svg class="h-3 w-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" /></svg>
                       重命名
+                    </button>
+                    <button v-if="activeSource==='mine'" class="flex flex-1 items-center justify-center gap-1 rounded bg-white/10 py-1 text-[10px] text-white transition hover:bg-white/25 disabled:opacity-50" :disabled="replacingId === item.id" @click.stop="replaceImage(item)">
+                      <svg class="h-3 w-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" /></svg>
+                      {{ replacingId === item.id ? '替换中…' : '替换图' }}
                     </button>
                     <button v-if="activeSource==='mine'" class="flex flex-1 items-center justify-center gap-1 rounded bg-white/10 py-1 text-[10px] text-white transition hover:bg-red-500/80" @click.stop="deleteAsset(item)">
                       <svg class="h-3 w-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" /></svg>
@@ -271,7 +336,10 @@ function onUploaded(asset) {
             <button class="flex h-8 w-8 items-center justify-center rounded-md border border-border text-text-muted transition hover:border-border-light hover:text-white disabled:opacity-30" :disabled="page<=1" @click="goPage(page-1)">
               <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7" /></svg>
             </button>
-            <button v-for="p in Math.min(7, totalPages)" :key="p" class="h-8 w-8 rounded-md border text-xs transition" :class="page===p?'border-accent bg-accent text-black':'border-border text-text-secondary hover:border-border-light hover:text-white'" @click="goPage(p)">{{ p }}</button>
+            <template v-for="(p, i) in pageItems" :key="`${p}-${i}`">
+              <span v-if="p === '…'" class="flex h-8 w-8 items-center justify-center text-xs text-text-muted">…</span>
+              <button v-else class="h-8 w-8 rounded-md border text-xs transition" :class="page===p?'border-accent bg-accent text-black':'border-border text-text-secondary hover:border-border-light hover:text-white'" @click="goPage(p)">{{ p }}</button>
+            </template>
             <button class="flex h-8 w-8 items-center justify-center rounded-md border border-border text-text-muted transition hover:border-border-light hover:text-white disabled:opacity-30" :disabled="page>=totalPages" @click="goPage(page+1)">
               <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7" /></svg>
             </button>

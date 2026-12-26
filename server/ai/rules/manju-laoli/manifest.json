@@ -1,0 +1,53 @@
+{
+  "version": "1.7.12",
+  "skillName": "manju-laoli",
+  "source": "漫剧老李 AIGC 全流程 Skill V7.4.20 套装（MIT）· 精编适配进本平台管线",
+  "syncedAt": "2026-11-19T15:20:53.779Z",
+  "notes": "九份规则均已按漫剧老李 V7.4.20 方法论精编适配（storyboard←sd-storyboard-engine；asset←sd-asset-engine；episode←sd-script-engine；dialogue←台词拟人化+七维诊断+语速自检；decision←sd-decision-engine 情境映射/锚点表/雷区；visualQuality←lighting-and-antifake；combat←sd-combat-engine 通用档；combat-xuanhuan←R3 专档；combat-real←R1 专档）。注入策略：剧本生成/重写注入 episode+dialogue；分镜生成注入 storyboard+visualQuality+decision+打戏三档（按场次题材路由）；资产注入 asset；打戏判定与出片 isCombat 同源词表（shotClassifier）。精编时保留全部数值配额与硬约束，剔除套装锁系统/投喂格式/子技能路由/机检码引用/修订沿革。规则文件被编辑后请跑 server/ai/rules/rehash-manifest.mjs manju-laoli 同步指纹。",
+  "files": {
+    "acting-rules.md": {
+      "sha256": "61bb6ca4ba9082270adc8f5488a00e70420cf54eaa27a63535b8745ded028685",
+      "bytes": 14709
+    },
+    "asset-rules.md": {
+      "sha256": "a0de0265e4b6af77d38c5ad941fbf1b2ea76a6192e05bd9ad2556625ab886ca1",
+      "bytes": 30357
+    },
+    "blocking-rules.md": {
+      "sha256": "adc5dc63850cd5a778fea03a45264d484531881178ac9ac4d85d601187f4e0b1",
+      "bytes": 12778
+    },
+    "combat-real-rules.md": {
+      "sha256": "391cd11ed069fc3b510e3a19c9a016e9c08a2f56194765fb1443908f3233516f",
+      "bytes": 31821
+    },
+    "combat-rules.md": {
+      "sha256": "fc0f49ed2c9ea4cc13b0e03ce8ba97440a587d7fa2c24b924c9c67307b87c613",
+      "bytes": 62854
+    },
+    "combat-xuanhuan-rules.md": {
+      "sha256": "645dec80adb73be1b2e7535a85b421c69364261ae8f2ce9890238a1959195461",
+      "bytes": 28062
+    },
+    "decision-rules.md": {
+      "sha256": "552c499efb61d9482cf61b7c1f4684be2434530c94bd57f52bcea168e5f4d6e6",
+      "bytes": 13795
+    },
+    "dialogue-rules.md": {
+      "sha256": "6d4d3a9a60dccc95ce74aaf8f5611db7f5634fdb81fb4762c7eba2b3aa7770cd",
+      "bytes": 19869
+    },
+    "episode-structure-rules.md": {
+      "sha256": "48fa9c9a26becd6c4d75f23bdb93a0e11d0c4b67a27f89d38e9ee6f99dfac7d4",
+      "bytes": 14176
+    },
+    "storyboard-rules.md": {
+      "sha256": "beec470e3d1f9f38afda43121fd368d227bd79a9b623850a7b985cea4fbab85e",
+      "bytes": 57271
+    },
+    "visual-quality.md": {
+      "sha256": "ab0b20013eeeb53166a89558230e7506d9272cba66ed552b625fc01765960092",
+      "bytes": 17252
+    }
+  }
+}

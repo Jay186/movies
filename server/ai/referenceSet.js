@@ -39,14 +39,26 @@ export function normalizeReferenceSet({ shotId = null, episodeId = null, images 
     if (url && seen.has(`${kind}:${url}`)) warnings.push({ code: 'REFERENCE_DUPLICATE', kind, url })
     if (url) seen.add(`${kind}:${url}`)
     if (url && !fp.versionKnown) warnings.push({ code: 'REFERENCE_VERSION_UNKNOWN', kind, url })
+    // L3①（2026-10-10）：以下英文字段会原文进 prompt（subject 定义/场景光照/道具状态/
+    // 场景时段与空气介质），必须纳入指纹——此前 normalizeMedia 只留 name+图片哈希，改资产
+    // 描述文字后快照仍命中旧值，出片用的是旧描述且零提示。字段一经加入，全部存量快照一次性
+    // 有意失配。airMediumEn/timeOfDayEn 于 2026-10-24 接入出片消费时加入。
     return {
       slot,
       kind,
       assetId: item?.assetId ?? item?.asset_id ?? null,
       name: clean(item?.label || item?.name || item?.title),
       nameSnapshot: clean(item?.label || item?.name || item?.title),
+      labelEn: clean(item?.labelEn || item?.label_en),
+      descEn: clean(item?.descEn || item?.desc_en),
+      lightingEn: clean(item?.lightingEn || item?.lighting_en),
+      stateEn: clean(item?.stateEn || item?.state_en),
+      airMediumEn: clean(item?.airMediumEn || item?.air_medium_en),
+      timeOfDayEn: clean(item?.timeOfDayEn || item?.time_of_day_en),
       url,
       source: clean(item?.source || 'shot'),
+      slotRole: clean(item?.slotRole),
+      sourceName: clean(item?.sourceName),
       revision: clean(item?.revision || fp.revision),
       contentHash: fp.contentHash,
       versionKnown: fp.versionKnown,

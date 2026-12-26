@@ -4,7 +4,17 @@
   "type": "module",
   "scripts": {
     "dev": "node --watch index.js",
-    "start": "node index.js"
+    "start": "node index.js",
+    "test": "node --test \"test/**/*.test.mjs\"",
+    "verify:wf": "node generated/verify-workflow-nodes.mjs",
+    "verify:voice": "node generated/verify-voice-attribution.mjs",
+    "verify:format": "node generated/check-server-script-format.mjs",
+    "verify:script": "node generated/check-script-convert.mjs",
+    "verify:storyboard-editors": "node scripts/verify-storyboard-editors.mjs",
+    "verify:normalize": "node scripts/verify-backfill-normalize.mjs",
+    "verify:rules": "node scripts/audit-rule-registry.mjs",
+    "verify:storyboard": "node scripts/verify-storyboard-contract.mjs",
+    "verify:storyboard-context": "node --experimental-vm-modules scripts/verify-storyboard-context.mjs"
   },
   "dependencies": {
     "better-sqlite3": "^11.10.0",

@@ -1,6 +1,7 @@
 <script setup>
 import { ref, reactive, computed, watch, nextTick, onBeforeUnmount } from 'vue'
 import { useModelConfigStore } from '../stores/modelConfig'
+import { useProjectStore } from '../stores/project'
 import ModelPicker from './ModelPicker.vue'
 import { confirmDialog, toastSuccess, toastError, toastWarn, dialogState } from '../services/dialog'
 import {
@@ -9,6 +10,7 @@ import {
   ENTRY_KINDS,
   TEXT_MODEL_SUGGESTIONS,
   VIDEO_WORKFLOW_KEYS,
+  defaultVideoWorkflowKey,
   videoWorkflowKeyLabel,
   MODEL_CONFIG_TEXT as T,
 } from '../constants/modelConfig'
@@ -45,7 +47,7 @@ const imageModelOptions = computed(() => {
   return Array.isArray(remote) ? remote : []
 })
 
-// ── 生图条目「下拉选中即添加」──
+// ── 生图条目添加（下拉选中即添加 / 手填后点「新增」）──
 // 候选 = 模型广场生图列表，剔除已添加过的 model_id，避免重复入库
 const imageAddDraft = ref('')
 const imageAddOptions = computed(() => {
@@ -57,9 +59,13 @@ const imageAddFallbackVisible = computed(
   () => !!modelConfig.availableModelsError || (!modelConfig.availableModelsLoading && !imageModelOptions.value.length)
 )
 
-async function addImageFromPlaza(model) {
-  const name = String(model?.name || '').trim()
-  if (!name) return
+// 候选点选与手填「新增」共用同一入库入口：name 即 model_id
+async function addImageByName(raw) {
+  const name = String(raw || '').trim()
+  if (!name) {
+    toastWarn(T.modelIdRequired)
+    return
+  }
   imageAddDraft.value = ''
   const dup = imageEntries.value.some((e) => String(e.model_id || '').trim().toLowerCase() === name.toLowerCase())
   if (dup) {
@@ -226,6 +232,9 @@ async function onSetDefault(entry) {
   if (entry.is_default) return
   try {
     await modelConfig.setDefault(entry.id)
+    // 「设为默认」= 用户明确表达「出图用这个」：同步全局当前选用模型。
+    // 否则页面沿用 localStorage 记住的上次选择，默认只在「未选过 / 所选失效」时才生效（2026-11-19 实锤）。
+    if (entry.kind === 'image') useProjectStore().imageModel = String(entry.id)
     toastSuccess(T.defaultSet(entry.name))
   } catch (e) {
     toastError(T.defaultSetFailed, { detail: e.message })
@@ -269,7 +278,7 @@ const modal = reactive({
   name: '',
   modelId: '',
   workflowId: '',
-  workflowKey: VIDEO_WORKFLOW_KEYS[0].value,
+  workflowKey: defaultVideoWorkflowKey(),
   saving: false,
 })
 
@@ -286,7 +295,7 @@ function openCreate(kind) {
   modal.name = ''
   modal.modelId = ''
   modal.workflowId = ''
-  modal.workflowKey = VIDEO_WORKFLOW_KEYS[0].value
+  modal.workflowKey = defaultVideoWorkflowKey()
   modal.saving = false
   modal.open = true
 }
@@ -297,7 +306,7 @@ function openEdit(kind, entry) {
   modal.name = entry.name || ''
   modal.modelId = entry.model_id || ''
   modal.workflowId = entry.workflow_id || ''
-  modal.workflowKey = entry.workflow_key || VIDEO_WORKFLOW_KEYS[0].value
+  modal.workflowKey = entry.workflow_key || defaultVideoWorkflowKey()
   modal.saving = false
   modal.open = true
 }
@@ -690,16 +699,22 @@ onBeforeUnmount(() => {
                     >{{ T.rowRemove }}</button>
                   </span>
                 </div>
-                <!-- 选中即添加：下拉候选来自模型广场，已添加的自动剔除；广场不可用时显示手动兜底 -->
-                <ModelPicker
-                  v-model="imageAddDraft"
-                  class="mt-1.5"
-                  :options="imageAddOptions"
-                  :loading="modelConfig.availableModelsLoading"
-                  :error="modelConfig.availableModelsError"
-                  :placeholder="T.imageAddPlaceholder"
-                  @pick="addImageFromPlaza"
-                />
+                <!-- 候选来自模型广场（已添加的自动剔除），选中即添加；也可自由输入模型 ID 后点「新增」 -->
+                <div class="mt-1.5 flex items-start gap-2" @keydown.enter.prevent="addImageByName(imageAddDraft)">
+                  <ModelPicker
+                    v-model="imageAddDraft"
+                    :options="imageAddOptions"
+                    :loading="modelConfig.availableModelsLoading"
+                    :error="modelConfig.availableModelsError"
+                    :placeholder="T.imageAddPlaceholder"
+                    @pick="addImageByName($event.name)"
+                  />
+                  <button
+                    class="shrink-0 rounded-control border border-transparent bg-accent px-3 py-[7px] text-[12px] font-medium text-black transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-45"
+                    :disabled="!imageAddDraft.trim()"
+                    @click="addImageByName(imageAddDraft)"
+                  >{{ T.imageAddBtn }}</button>
+                </div>
                 <button
                   v-if="imageAddFallbackVisible"
                   class="mt-1.5 w-full rounded-control border border-dashed border-border-light px-[11px] py-2 text-left text-[12px] text-text-muted transition hover:border-border-strong hover:text-text-primary"

@@ -1,10 +1,11 @@
 <script setup>
 import { ref, computed, watch } from 'vue'
 import { api } from '../services/api'
+import { TYPE_CHARACTER, TYPE_SCENE, TYPE_PROP, assetLabel } from '../constants/assetTypes'
 
 const props = defineProps({
   modelValue: { type: Boolean, default: false },
-  type: { type: String, default: 'character' }, 
+  type: { type: String, default: TYPE_CHARACTER },
   projectId: { type: [Number, String], default: null },
 })
 const emit = defineEmits(['update:modelValue', 'create', 'select'])
@@ -23,23 +24,15 @@ const form = ref({
   outfits: [{ label: '主形象', desc: '' }], 
 })
 
-const titles = {
-  character: '新建角色',
-  scene: '新建场景',
-  prop: '新建道具',
+// 标题/字段名走 constants/assetTypes 单一事实源；填写示例是随类型走的真实文案数据
+const title = computed(() => `新建${assetLabel(props.type)}`)
+const nameLabel = computed(() => `${assetLabel(props.type)}名称`)
+const namePlaceholderMap = {
+  [TYPE_CHARACTER]: '例如：角色名 / 角色名（幼年）',
+  [TYPE_SCENE]: '例如：城市天台',
+  [TYPE_PROP]: '例如：青铜钥匙',
 }
-
-const nameLabels = {
-  character: '角色名字',
-  scene: '场景名称',
-  prop: '道具名称',
-}
-
-const namePlaceholders = {
-  character: '例如：角色名 / 角色名（幼年）',
-  scene: '例如：城市天台',
-  prop: '例如：青铜钥匙',
-}
+const namePlaceholder = computed(() => namePlaceholderMap[props.type] || '')
 
 const show = computed({
   get: () => props.modelValue,
@@ -91,7 +84,7 @@ function toggleSelect(id) {
 
 function canCreate() {
   if (!form.value.name.trim()) return false
-  if (props.type === 'character') {
+  if (props.type === TYPE_CHARACTER) {
     return form.value.identity.trim() && form.value.appearance.trim()
   }
   return form.value.visualPrompt.trim()
@@ -100,12 +93,15 @@ function canCreate() {
 function handleCreate() {
   if (!canCreate()) return
   const data = { name: form.value.name.trim() }
-  if (props.type === 'character') {
+  if (props.type === TYPE_CHARACTER) {
     data.role = form.value.role
     data.description = `身份：${form.value.identity.trim()}\n外貌：${form.value.appearance.trim()}`
-    if (form.value.outfits.some(o => o.desc.trim())) {
-      data.description += '\n服饰：' + form.value.outfits.filter(o => o.desc.trim()).map(o => `${o.label}：${o.desc.trim()}`).join('；')
+    const outfitText = form.value.outfits.filter(o => o.desc.trim()).map(o => `${o.label}：${o.desc.trim()}`).join('；')
+    if (outfitText) {
+      data.description += '\n服饰：' + outfitText
     }
+    // appearance 列是 C5 资产状态偏离机检的比对源：外貌+服饰独立落列，不再只混在 description
+    data.appearance = [form.value.appearance.trim(), outfitText ? `服饰：${outfitText}` : ''].filter(Boolean).join('\n')
   } else {
     data.description = form.value.visualPrompt.trim()
   }
@@ -130,7 +126,7 @@ function close() {
     <div v-if="show" class="fixed inset-0 z-50 flex items-center justify-center bg-black/60" @click.self="close">
       <div class="flex max-h-[85vh] w-[560px] flex-col overflow-hidden rounded-2xl border border-border bg-bg-secondary shadow-2xl">
         <div class="flex items-center justify-between border-b border-border px-6 py-4">
-          <h3 class="text-base font-semibold text-white">{{ titles[type] }}</h3>
+          <h3 class="text-base font-semibold text-white">{{ title }}</h3>
           <button class="text-text-muted hover:text-white" @click="close">
             <svg class="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
@@ -159,17 +155,17 @@ function close() {
           <div v-if="tab === 'manual'" class="space-y-4">
             <div>
               <label class="mb-1.5 block text-sm text-text-secondary">
-                {{ nameLabels[type] }} <span class="text-red-500">*必填</span>
+                {{ nameLabel }} <span class="text-red-500">*必填</span>
               </label>
               <input
                 v-model="form.name"
                 type="text"
-                :placeholder="namePlaceholders[type]"
+                :placeholder="namePlaceholder"
                 class="w-full rounded-lg border border-border bg-bg-primary px-3 py-2.5 text-sm text-white placeholder-text-muted outline-none focus:border-accent/50"
               />
             </div>
 
-            <template v-if="type === 'character'">
+            <template v-if="type === TYPE_CHARACTER">
               <div>
                 <label class="mb-1.5 block text-sm text-text-secondary">
                   主体人物（性别/年龄/身份/性格） <span class="text-red-500">*必填</span>
@@ -254,7 +250,7 @@ function close() {
               加载中...
             </div>
             <div v-else-if="projectItems.length === 0" class="flex h-40 items-center justify-center text-sm text-text-muted">
-              项目中暂无可用的{{ type === 'character' ? '角色' : type === 'scene' ? '场景' : '道具' }}
+              项目中暂无可用的{{ assetLabel(type) }}
             </div>
             <div v-else class="space-y-2">
               <label
@@ -296,7 +292,7 @@ function close() {
             :disabled="!canCreate()"
             @click="handleCreate"
           >
-            创建{{ type === 'character' ? '角色' : type === 'scene' ? '场景' : '道具' }}
+            创建{{ assetLabel(type) }}
           </button>
           <button
             v-else

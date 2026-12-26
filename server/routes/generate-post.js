@@ -1,16 +1,21 @@
 import { Router } from 'express'
-import { uploadsUrl, uploadsDir } from '../paths.js'
+import { config } from '../config.js'
+import { uploadsUrl, uploadsDir, composeRelName } from '../paths.js'
 import path from 'node:path'
 import fs from 'node:fs'
-import { query, queryOne, execute } from '../db.js'
+import { query, queryOne, execute, transaction } from '../db.js'
+import { isAutoBgmCueRow } from '../ai/bgmAutoCue.js'
 
 import { extractBlockingForScene, assembleBlockingPlan } from '../ai/doubao.js'
 import { assertScriptConfirmed } from '../ai/guards.js'
-import { uploadsUrlToAbs } from '../ai/shared.js'
-import { listAlerts, countUnresolved, resolveAlert, resolveAlertsByShot, resolveAlertsByScene } from '../ai/alerts.js'
+import { uploadsUrlToAbs, segmentContentFpById } from '../ai/shared.js'
+import { segmentVideoReview } from '../ai/videoReview.js'
+import { listAlerts, countUnresolved, resolveAlert, resolveAlertsByShot, resolveAlertsByScene, recordAlert } from '../ai/alerts.js'
 import { mergeMasterIntoEpisodeCharacters } from '../characterLibrary.js'
-import { measureLoudness, loudnormFilter, normalizeFinalLoudness, PER_SHOT_TARGET, FINAL_TARGET } from '../audioLoudnorm.js'
-import { runFfmpeg } from '../ai/ffmpeg.js'
+import { measureLoudness, normalizeFinalLoudness, FINAL_TARGET } from '../audioLoudnorm.js'
+import { runFfmpeg, probeTailStillness, detectSilences, probeSpeechTailCut } from '../ai/ffmpeg.js'
+import { qcVideoFile } from '../ai/qcRender.js'
+import { decideSeamDissolve, tailHoldTrimSafe } from '../ai/postHooks.js'
 
 const router = Router()
 
@@ -26,6 +31,72 @@ router.get('/bgm-list', (req, res) => {
   } catch (err) {
     res.status(500).json({ error: err.message })
   }
+})
+
+// ── BGM Cue Sheet（2026-10-18 · Skill post-music-sound-design 落地）────────────
+// Skill 的核心纪律：音乐不要从第一秒铺满到最后一秒，静默点是设计（某段没有 cue = 静默）。
+// 平台只落九列里的可执行子集（进出点/曲目/音量/淡入淡出/备注）；音乐类型、搜索词、
+// 情绪强度属设计层文档，不入库。无 cue 的集完全沿用旧的整片单曲循环行为。
+function resolveBgmName(name) {
+  const raw = String(name || '').trim()
+  const base = path.basename(raw)
+  if (!base || base !== raw) return ''
+  if (!/\.(mp3|wav|m4a|aac|ogg|flac)$/i.test(base)) return ''
+  const abs = path.join(uploadsDir, 'bgm', base)
+  return fs.existsSync(abs) ? base : ''
+}
+
+function loadCues(episodeId) {
+  // 只认用户显式保存的 cue（UI 保存 note 恒为空）；历史机器自动写入的 cue 不再劫持合成与对话框。
+  // 用户下次保存段落音乐时 PUT 全量覆盖写会顺带把这些历史自动行从库中清掉。
+  return query(
+    'SELECT cue_no, start_sec, end_sec, file, volume, fade_in_sec, fade_out_sec, note FROM bgm_cues WHERE episode_id = ? ORDER BY cue_no',
+    [episodeId],
+  ).filter((c) => !isAutoBgmCueRow(c))
+}
+
+router.get('/bgm-cues', (req, res) => {
+  const episodeId = Number(req.query.episodeId)
+  if (!episodeId) return res.status(400).json({ error: 'episodeId 必填' })
+  res.json({ cues: loadCues(episodeId) })
+})
+
+// 全量覆盖写：cue 表是「这一版编排」，逐条 delta 会让顺序与时间轴对不上。
+router.put('/bgm-cues', (req, res) => {
+  const episodeId = Number(req.body?.episodeId)
+  const raw = Array.isArray(req.body?.cues) ? req.body.cues : []
+  if (!episodeId) return res.status(400).json({ error: 'episodeId 必填' })
+  if (raw.length > 50) return res.status(400).json({ error: '单集 cue 上限 50 条' })
+  const cues = []
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i] || {}
+    const start = Math.max(0, Number(c.startSec) || 0)
+    const end = Math.max(0, Number(c.endSec) || 0)
+    if (!(end > start)) return res.status(400).json({ error: `第 ${i + 1} 条 cue 的结束时间必须晚于开始时间` })
+    const file = resolveBgmName(c.file)
+    if (!file) return res.status(400).json({ error: `第 ${i + 1} 条 cue 的音乐文件不可用：${String(c.file || '(空)')}` })
+    const len = end - start
+    cues.push({
+      no: i + 1,
+      start,
+      end,
+      file,
+      volume: Math.min(1, Math.max(0, Number(c.volume) || 0.22)),
+      fadeIn: Math.min(len, Math.max(0, Number(c.fadeInSec) || 0)),
+      fadeOut: Math.min(len, Math.max(0, Number(c.fadeOutSec) || 0)),
+      note: String(c.note || '').slice(0, 120),
+    })
+  }
+  transaction(() => {
+    execute('DELETE FROM bgm_cues WHERE episode_id = ?', [episodeId])
+    for (const c of cues) {
+      execute(
+        'INSERT INTO bgm_cues (episode_id, cue_no, start_sec, end_sec, file, volume, fade_in_sec, fade_out_sec, note) VALUES (?,?,?,?,?,?,?,?,?)',
+        [episodeId, c.no, c.start, c.end, c.file, c.volume, c.fadeIn, c.fadeOut, c.note],
+      )
+    }
+  })
+  res.json({ success: true, cues: loadCues(episodeId) })
 })
 
 router.get('/alerts', (req, res) => {
@@ -68,14 +139,97 @@ router.get('/video/compositions', (req, res) => {
       'SELECT * FROM compose_outputs WHERE episode_id = ? ORDER BY id DESC LIMIT 50',
       [episodeId]
     )
-    res.json({ compositions: rows })
+    // 核对「这条合成片生成后，是否已有段被重出/删除」：新记录按版本快照精确比对；
+    // 无快照的历史记录用当前段成片文件落盘时间晚于合成时间做确定性判定。
+    const curSegs = query(
+      `SELECT g.id, g.video_url, g.video_content_fp,
+              ('段' || ss.scene_number || '-' || g.segment_number) AS label
+         FROM segments g JOIN storyboard_scenes ss ON ss.id = g.storyboard_scene_id
+        WHERE ss.episode_id = ?`,
+      [episodeId]
+    )
+    const curById = new Map(curSegs.map((s) => [s.id, s]))
+    const segFileMtimeMs = (s) => {
+      const abs = uploadsUrlToAbs(s.video_url, uploadsDir)
+      if (!abs) return 0
+      try { return fs.statSync(abs).mtimeMs } catch { return 0 }
+    }
+    const compositions = rows.map((row) => {
+      let params = {}
+      try { params = JSON.parse(row.params_json || '{}') || {} } catch { params = {} }
+      const items = Array.isArray(params.items) ? params.items : []
+      const hasVersionSnapshot = items.length > 0
+      const outdatedLabels = []
+      if (hasVersionSnapshot) {
+        for (const it of items) {
+          const cur = curById.get(it.segmentId)
+          if (!cur || cur.video_url !== it.videoUrl
+            || (it.videoContentFp && cur.video_content_fp && it.videoContentFp !== cur.video_content_fp)) {
+            outdatedLabels.push(cur?.label || it.label || `段ID ${it.segmentId}`)
+          }
+        }
+      } else {
+        const createdMs = Date.parse(`${String(row.created_at || '').replace(' ', 'T')}Z`)
+        if (Number.isFinite(createdMs)) {
+          for (const s of curSegs) {
+            if (!s.video_url) continue
+            if (segFileMtimeMs(s) > createdMs + 1500) outdatedLabels.push(s.label)
+          }
+        }
+      }
+      return {
+        ...row,
+        hasVersionSnapshot,
+        segmentCount: hasVersionSnapshot ? items.length : row.shot_count,
+        shotCount: Number.isFinite(Number(params.shotCount)) ? Number(params.shotCount) : null,
+        totalSegmentCount: Number(params.totalSegmentCount) || null,
+        isPartial: typeof params.isPartial === 'boolean' ? params.isPartial : null,
+        missingShotsAtCompose: Array.isArray(params.missingShots) ? params.missingShots : [],
+        outdatedLabels,
+        outdatedCount: outdatedLabels.length,
+        bgmUsed: String(params.bgm || ''),
+      }
+    })
+    res.json({ compositions })
   } catch (err) {
     res.status(500).json({ error: err.message })
   }
 })
 
+// 各段画幅一致性（2026-12-16）：画幅是项目级设置，做到一半改过项目画幅，旧段会保留旧画幅。
+// 归一化按面积最大的段定目标尺寸，其余段缩放后用黑边补齐——竖屏段混进横屏成片就是左右
+// 两条黑边，成片能出但画面铺不满，用户自己看不出原因。按探测到的真实宽高比分簇：
+// 同画幅不同清晰度的宽高比有偏差（实测 1088×1856 与标准 9:16 差 4.2%），而最接近的两种
+// 常用画幅 3:4 与 2:3 也相差 12.5%，取 8% 容差可区分两者。返回 null（一致）或
+// { main, off }：main 为段数最多的一簇，off 为画幅不同的段。
+function detectAspectMismatch(probes) {
+  const TOL = 0.08
+  const clusters = []
+  for (const p of probes) {
+    if (!p.w || !p.h) continue
+    const ratio = p.w / p.h
+    const hit = clusters.find((c) => Math.abs(ratio / c.ratio - 1) <= TOL)
+    if (hit) {
+      hit.members.push(p)
+      hit.area += p.w * p.h
+    } else {
+      clusters.push({ ratio, members: [p], area: p.w * p.h })
+    }
+  }
+  if (clusters.length < 2) return null
+  clusters.sort((a, b) => (b.members.length - a.members.length) || (b.area - a.area))
+  return { main: clusters[0], off: clusters.slice(1).flatMap((c) => c.members) }
+}
+
 router.post('/video/compose', async (req, res) => {
-  const { episodeId, fade = true, bgm = '', loudnorm = true, smoothSameScene = false } = req.body
+  // smoothSameScene 参数废弃（2026-10-08 C 端化）：同场衔接改由分镜逐镜声明的
+  // transition_in 派生（见下方 dissolvePlan），老客户端继续传该字段时不报错、不生效。
+  const {
+    episodeId, fade = true, bgm = '', loudnorm = true,
+    // 缺段/过时段/未处置质检错误默认拦截；前端确认后才显式放行。
+    allowPartial = false,
+    allowQualityIssues = false,
+  } = req.body
   if (!episodeId) return res.status(400).json({ error: 'episodeId 必填' })
 
   let bgmPath = ''
@@ -88,11 +242,25 @@ router.post('/video/compose', async (req, res) => {
     bgmPath = cand
   }
 
+  // BGM 唯一优先级规则：用户显式保存的段落配乐（bgm_cues）优先；为空则完全按请求传入的下拉
+  // bgm（空串 = 无 BGM）。绝不自动写 bgm_cues——旧逻辑曾导致选「无 BGM」仍加音乐、清空音乐
+  // 后下次合成又复活、409 拦截取消也会偷写配置（2026-12-23 隔离干跑实证）。
+
+  // 段内切（2026-10-13，任务#4）：拼接单元从【镜】改【段】——段内切点已在成片内部，
+  // 接缝只剩段边界。transition_in 取段首镜声明（接缝接续语义按段判定，与出片层同根）；
+  // shot_number 列以「段N-M」形态输出，下游报错/告警文案零改动。
   const allShots = query(
-    `SELECT s.id, s.shot_number, s.duration, s.video_url, s.seam_check, s.is_combat, ss.scene_number
-     FROM shots s JOIN storyboard_scenes ss ON s.storyboard_scene_id = ss.id
+    `SELECT g.id, ('段' || ss.scene_number || '-' || g.segment_number) AS shot_number,
+            g.duration, g.video_url, g.continuity_url, g.video_content_fp, ss.scene_number,
+            (SELECT t.transition_in FROM shots t WHERE t.segment_id = g.id ORDER BY t.start_time, t.id LIMIT 1) AS transition_in,
+            (SELECT t.action_note FROM shots t WHERE t.segment_id = g.id ORDER BY t.end_time DESC, t.id DESC LIMIT 1) AS tail_action_note,
+            (SELECT t.timing_plan_json FROM shots t WHERE t.segment_id = g.id ORDER BY t.end_time DESC, t.id DESC LIMIT 1) AS tail_timing_plan_json,
+            (SELECT t.duration FROM shots t WHERE t.segment_id = g.id ORDER BY t.end_time DESC, t.id DESC LIMIT 1) AS tail_duration,
+            (SELECT t.dialogue FROM shots t WHERE t.segment_id = g.id ORDER BY t.end_time DESC, t.id DESC LIMIT 1) AS tail_dialogue,
+            (SELECT COUNT(*) FROM shots t WHERE t.segment_id = g.id) AS cut_count
+     FROM segments g JOIN storyboard_scenes ss ON g.storyboard_scene_id = ss.id
      WHERE ss.episode_id = ?
-     ORDER BY ss.scene_number, s.start_time, s.id`,
+     ORDER BY ss.scene_number, g.segment_number, g.id`,
     [episodeId]
   )
   const withVideo = allShots.filter((s) => s.video_url && String(s.video_url).trim())
@@ -101,6 +269,97 @@ router.post('/video/compose', async (req, res) => {
     .map((s) => s.shot_number || String(s.id))
   if (!withVideo.length) {
     return res.status(400).json({ error: '还没有已生成的镜头视频，请先出片' })
+  }
+
+  // 合成门禁：缺失段会让剧情断层；内容指纹不一致的段会把旧画面混进新剧情。
+  // 这里不替用户判断“能不能导出”，但默认要求显式确认 allowPartial 才继续。
+  const staleShots = []
+  for (const s of withVideo) {
+    if (!s.video_content_fp) continue
+    const currentFp = segmentContentFpById(s.id)
+    if (currentFp && currentFp !== s.video_content_fp) staleShots.push(s.shot_number || String(s.id))
+  }
+  // 未处置质检错误：黑帧/静止、语义不一致、台词窗异常会直接影响成片可用性。
+  // 这里只取自动质检源，不把普通运营告警混进导出门禁。
+  const QUALITY_GATE_SOURCES = ['qc-render', 'semanticQc', 'audioSyncQc']
+  const qualityAlerts = query(
+    `SELECT id, level, source, shot_number, message
+       FROM system_alerts
+      WHERE episode_id = ?
+        AND IFNULL(resolved_at, '') = ''
+        AND level IN ('error', 'warn')
+        AND source IN (${QUALITY_GATE_SOURCES.map(() => '?').join(',')})
+      ORDER BY
+        CASE level WHEN 'error' THEN 0 ELSE 1 END,
+        id DESC
+      LIMIT 20`,
+    [episodeId, ...QUALITY_GATE_SOURCES]
+  ).map((r) => ({
+    id: r.id,
+    level: r.level,
+    source: r.source,
+    shotNumber: r.shot_number || '',
+    message: r.message,
+  }))
+  // ── QC 完成态检查（2026-11-04）──────────────────────────────────────────
+  // 合成门此前只看"有没有告警"——没有告警可能等于"还没查完"或"根本没跑"。
+  // 现在读 segments.qc_status：pending = 正在查；空 = 没跑过（存量兼容）。
+  // 两类都以虚拟告警条目进 qualityAlerts，用户看到后可选"确认继续合成"。
+  const qcStatusRows = query(
+    `SELECT g.id, IFNULL(g.qc_status, '') AS qc_status,
+            ('段' || ss.scene_number || '-' || g.segment_number) AS shot_number
+       FROM segments g
+       JOIN storyboard_scenes ss ON ss.id = g.storyboard_scene_id
+      WHERE ss.episode_id = ? AND g.video_generated = 1`,
+    [Number(episodeId)]
+  )
+  for (const r of qcStatusRows) {
+    if (r.qc_status === 'fail') {
+      // 角色身份门实锤（2026-11-07）：逐帧比对发现高置信漂移（新增眉毛/眼内高光/尾巴/
+      // 平涂变写实 3D）。默认硬拦，必须重出该段；如人工看片确认是视觉模型误判，
+      // 可带显式强制参数继续（与其它质检告警同一个 allowQualityIssues 口子）。
+      qualityAlerts.push({
+        id: 0, level: 'error', source: 'qc-status', shotNumber: r.shot_number,
+        message: `段 ${r.shot_number} 角色身份质检未通过（qc_status=fail）：逐帧比对发现角色与设定图不一致，请重出该段后再合成；若人工确认误判，可显式选择忽略质检结果继续`,
+      })
+    } else if (r.qc_status === 'pending') {
+      qualityAlerts.push({
+        id: 0, level: 'warn', source: 'qc-status', shotNumber: r.shot_number,
+        message: `段 ${r.shot_number} 质检尚未完成（后台仍在运行），此时合成可能未检出问题`,
+      })
+    } else if (r.qc_status === 'degraded') {
+      qualityAlerts.push({
+        id: 0, level: 'warn', source: 'qc-status', shotNumber: r.shot_number,
+        message: `段 ${r.shot_number} 质检有项目没有完成（qc_status=degraded），无法确认是否通过；具体原因见该集的质检提醒`,
+      })
+    } else if (r.qc_status === '' || r.qc_status === 'error') {
+      qualityAlerts.push({
+        id: 0, level: 'warn', source: 'qc-status', shotNumber: r.shot_number,
+        message: r.qc_status === 'error'
+          ? `段 ${r.shot_number} 质检管线异常，无法确认是否通过`
+          : `段 ${r.shot_number} 质检未运行（旧数据或非标准路径），无法确认是否通过`,
+      })
+    }
+  }
+  for (const segment of withVideo) {
+    const review = segmentVideoReview(Number(episodeId), segment.id)
+    if (review?.status !== 'accepted') qualityAlerts.push({ id: 0, level: 'warn', source: 'video-review', shotNumber: `段${segment.scene_number}-${segment.segment_number}`,
+      message: review?.status === 'needs_review' ? '已接受视频的输入发生变化，需要重新看片核对' : review?.status === 'rejected' ? '此视频已标记需要修复，请处理后接受当前版本' : '此视频尚未由用户看片接受；正式合成默认使用已接受版本，检查版可显式继续',
+    })
+  }
+  const hasQualityGate = qualityAlerts.length > 0
+  const hasPartialGate = missingShots.length > 0 || staleShots.length > 0
+  if ((!allowPartial && hasPartialGate) || (!allowQualityIssues && hasQualityGate)) {
+    const reasons = []
+    if (hasPartialGate) reasons.push('缺失/过时段')
+    if (hasQualityGate) reasons.push('未处置质检告警')
+    return res.status(409).json({
+      error: `本集存在${reasons.join('、')}，请先处理或确认继续合成`,
+      canCompose: false,
+      missingShots,
+      staleShots,
+      qualityAlerts,
+    })
   }
 
   const tmpDir = path.join(uploadsDir, `.compose_tmp_${episodeId}_${Date.now()}`)
@@ -130,9 +389,18 @@ router.post('/video/compose', async (req, res) => {
     }
     const target = probes.reduce((best, p) => (p.w * p.h > best.w * best.h ? p : best), { w: 0, h: 0 })
     if (!target.w) return res.status(400).json({ error: '无法读取镜头视频信息（分辨率探测失败）' })
+    // 画幅不一致只报不拦：合成照常进行（少数派段被黑边补齐），结果在合成成功后记提醒。
+    const aspectMismatch = detectAspectMismatch(probes)
 
+    // 段末定格保护的两个旋钮（config.video，env 可覆盖）：最少保留多少秒定格、
+    // 判定"还在动"的帧差阈值。
+    const holdMin = Number(config.video?.segmentHoldMin) || 1
+    const holdMad = Number(config.video?.segmentHoldMad) || 1.2
+    const peakCeilingRaw = Number(config.video?.composeShotPeakCeiling)
+    const peakCeiling = Number.isFinite(peakCeilingRaw) ? peakCeilingRaw : -2
     const perShotLoud = { applied: 0, skipped: 0 }
     const normList = new Array(probes.length)
+    const normDurations = new Array(probes.length)
     // 归一化并行化：每镜一次独立 ffmpeg 转码，串行跑长剧要按分钟计；3 路并发兼顾速度与本机负载。
     const NORM_CONCURRENCY = 3
     let normCursor = 0
@@ -141,76 +409,138 @@ router.post('/video/compose', async (req, res) => {
         const i = normCursor++
         const p = probes[i]
         const normPath = path.join(tmpDir, `${p.s.id}.mp4`)
-        // 合成时间轴以分镜 duration 为准。H3 返回视频可能略长，若直接 concat
-        // 实际文件会把后续镜头切点整体向后漂移，破坏分镜的 start/end 关系。
+        // 合成时间轴以分镜 duration 为准；源片超长时只做两类安全延长（定格保留 / 人声尾音保护），
+        // 切点安静则严格按声明时长裁，不保留无意义长尾。
         const targetDuration = Math.max(0.1, Number(p.s.duration) || p.duration || 0.1)
+        let holdCut = targetDuration
+        const tailShot = { duration: p.s.tail_duration, timing_plan_json: p.s.tail_timing_plan_json, dialogue: p.s.tail_dialogue, action_note: p.s.tail_action_note }
+        if (tailHoldTrimSafe(tailShot) && p.duration > targetDuration + 0.01) {
+          const still = await probeTailStillness(p.absSrc, { madThreshold: holdMad })
+          if (still && still.frameCount > 0) {
+            const fps = still.frameCount / p.duration
+            const holdStart = still.startFrame / fps
+            holdCut = Math.min(p.duration, Math.max(targetDuration, holdStart + holdMin))
+          } else {
+            holdCut = p.duration // 显式定格但探测失败 → 宁可不砍，也不误伤定格
+          }
+        } else if (p.hasAudio && p.duration > targetDuration + 0.01) {
+          // 人声尾音保护：仅当声明切点落在人声活跃区时延长到第一处连续静音（防切掉最后一个字）
+          const tail = await probeSpeechTailCut(p.absSrc, targetDuration, {
+            sourceDuration: p.duration,
+            maxExtra: config.video?.composeSpeechTailMaxExtra,
+            tailPad: config.video?.composeSpeechTailPad,
+          })
+          if (tail?.holdCut > targetDuration) holdCut = Math.min(p.duration, Number(tail.holdCut))
+        }
+        holdCut = Number(holdCut.toFixed(3))
         // 无音轨镜头用 anullsrc 垫静音（输入1），保证下游 chain 的 [i:a] 引用与
         // concat 流的音频结构一致，不会因为某镜无声而炸 filter_complex。
         const audioMap = p.hasAudio
           ? ['-map', '0:v:0', '-map', '0:a:0?']
           : ['-map', '0:v:0', '-map', '1:a:0']
-        const normArgs = [
-          '-y',
-          '-i', p.absSrc,
-          '-f', 'lavfi', '-t', '600', '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100',
-          ...audioMap,
-          '-vf', `scale=${target.w}:${target.h}:flags=lanczos,setsar=1`,
-          '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-r', '24', '-pix_fmt', 'yuv420p',
-          '-c:a', 'aac', '-b:a', '128k', '-ar', '44100',
-          '-t', String(targetDuration),
-          '-shortest',
-          '-movflags', '+faststart',
-        ]
-        if (loudnorm) {
-          const lm = await measureLoudness(p.absSrc)
-          if (lm) {
-            normArgs.push('-af', loudnormFilter(lm, PER_SHOT_TARGET))
-            perShotLoud.applied++
+        // 段级音频只做真峰值上限线性衰减（不抬升安静环境音段、不强行把耳语和怒吼拉成同响度），
+        // 整片响度交给终片单次 loudnorm；段首尾加极短微淡变消除硬切边界爆音。
+        const afChain = []
+        if (loudnorm && p.hasAudio) {
+          const lm = await measureLoudness(p.absSrc, FINAL_TARGET)
+          const tp = lm ? Number(lm.tp) : NaN
+          if (Number.isFinite(tp)) {
+            const gainDb = Math.min(0, peakCeiling - tp)
+            if (gainDb < -0.05) {
+              afChain.push(`volume=${gainDb.toFixed(2)}dB`)
+              perShotLoud.applied++
+            } else {
+              perShotLoud.skipped++
+            }
           } else {
             perShotLoud.skipped++
           }
         }
+        afChain.push('afade=t=in:st=0:d=0.008')
+        afChain.push(`afade=t=out:st=${Math.max(0, holdCut - 0.04).toFixed(4)}:d=0.04`)
+        afChain.push('aresample=48000')
+        const normArgs = [
+          '-y',
+          '-i', p.absSrc,
+          '-f', 'lavfi', '-t', '600', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000',
+          ...audioMap,
+          // M4（2026-10-09）保画幅：等比缩放 + 黑边补齐，画面内容不变形。
+          '-vf', `scale=${target.w}:${target.h}:force_original_aspect_ratio=decrease:flags=lanczos,pad=${target.w}:${target.h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1`,
+          // 逐镜归一化是硬切路径唯一一次视频重编码（拼接时视频流 -c copy），crf 20 保画质。
+          '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-r', '24', '-pix_fmt', 'yuv420p',
+          // 统一 48000Hz 立体声 AAC，消除不同段单/双声道不一致导致的下游拼接异常。
+          '-c:a', 'aac', '-b:a', '160k', '-ar', '48000', '-ac', '2',
+          '-t', String(holdCut),
+          '-shortest',
+          '-af', afChain.join(','),
+          '-movflags', '+faststart',
+        ]
         await runFfmpeg([...normArgs, normPath])
         normList[i] = normPath
+        normDurations[i] = (await probeMedia(normPath)).duration || holdCut
       }
     }
     await Promise.all(Array.from({ length: Math.min(NORM_CONCURRENCY, probes.length) }, normalizeOne))
 
-    const outName = `compose_${episodeId}_${Date.now()}.mp4`
+    const outName = composeRelName(episodeId)
     const outPath = path.join(uploadsDir, outName)
+    fs.mkdirSync(path.dirname(outPath), { recursive: true })
     const DEFAULT_FADE = 0.5
-    // 同场切镜短 dissolve（smoothSameScene 开启时生效，2026-09-26 落地）：
-    // 相邻镜案例：luma 跳变已从 9.1 改善到 2.9 但视觉仍闪（景别/姿态跳变），
-    // 0.3s 软接续能平滑掉所有同场硬切的视觉跳变（亮度/构图/景别/姿态）。
-    // 默认关，避免影响需要硬切效果的成片。
+    // 同场切镜短叠化时长（transition_in 声明承接/匹配时生效，见下方 dissolvePlan）：
+    // 0.3s 软接续能平滑掉同场硬切的视觉跳变（亮度/构图/景别/姿态）。
     const SAME_SCENE_FADE = 0.3
 
     // dissolvePlan：每个拼接处决定是否软接续 + 接续时长。
-    // smart 模式：跨场且非武戏 → 0.5s 交叉淡化；同场硬切仅在 smoothSameScene 开启时
-    // 用 0.3s 短 dissolve 平滑（见 SAME_SCENE_FADE 注释）。
+    // C 端化改造（2026-10-08）：同场衔接不再依赖用户全局开关（C 端用户无法评估
+    // "景别/姿态跳变 vs 硬切爆发力"这种导演级权衡），改由分镜逐镜声明的 transition_in
+    // 派生——与尾帧接力（compileShot）同一判定源 shouldCarryContinuityToNextShot：
+    //   承接/匹配类声明（同场或跨场）→ 0.3s 短叠化，平滑 AI 视频亮度/构图/景别/姿态跳变；
+    //   硬切（含设计突变）与空值（契约：空值不得推断承接）→ 硬切，保住叙事爆发力。
+    // 跨场同规则（S1，2026-10-10）：跨场是否承接也由声明决定，不再按场界+武戏标记另裁。
+    // M1（2026-10-09）缺镜重配对：probes 已剔除未出片的镜，probes[i-1] 是"上一个有片的镜"，
+    // 不一定是时间轴上紧邻的上一镜。transition_in 声明的是与紧邻上一镜的承接，
+    // 拿去跨缺镜配对 = 给两个本不连续的画面做叠化（穿帮形态：鬼影/双重曝光错位）。
+    // 缺镜处的接缝一律降级硬切（即使强制 fade='all' 也不跨缺镜叠化），并显式提示。
+    const withVideoIds = new Set(withVideo.map((s) => s.id))
+    const timelinePos = new Map(allShots.map((s, idx) => [s.id, idx]))
+    const gapCuts = []
+    const unanchoredCuts = []
     const dissolvePlan = []
     for (let i = 1; i < probes.length; i++) {
-      const prev = probes[i - 1].s
       const cur = probes[i].s
-      let dis
-      let fadeSec = DEFAULT_FADE
-      if (fade === false) dis = false
-      else if (fade === 'all') dis = true
-      else {
-        const crossScene = Number(prev.scene_number) !== Number(cur.scene_number)
-        const hasCombat = Number(prev.is_combat) === 1 || Number(cur.is_combat) === 1
-        dis = crossScene && !hasCombat
-        if (!dis && smoothSameScene) {
-          dis = true
-          fadeSec = SAME_SCENE_FADE
-        }
-      }
-      dissolvePlan.push({ dissolve: dis, fade: fadeSec })
+      const curPos = timelinePos.get(cur.id)
+      const prevTimelineShot = curPos > 0 ? allShots[curPos - 1] : null
+      const seamAcrossGap = !prevTimelineShot || !withVideoIds.has(prevTimelineShot.id)
+      // S1（2026-10-10）跨场尊重声明 + M1 缺镜不跨接 + L22 声明≠实际（锚状态双查）：
+      // 决策收敛到 postHooks.decideSeamDissolve 单一事实源（与出片层 compileShot 的
+      // 挂锚判定同根——shouldCarryContinuityToNextShot），此处只收集降级原因。
+      const decision = decideSeamDissolve(cur, { fade, seamAcrossGap, defaultFade: DEFAULT_FADE, sameSceneFade: SAME_SCENE_FADE })
+      if (decision.degraded === 'gap') gapCuts.push(cur.shot_number || String(cur.id))
+      if (decision.degraded === 'unanchored') unanchoredCuts.push(cur.shot_number || String(cur.id))
+      dissolvePlan.push({ dissolve: decision.dissolve, fade: decision.fadeSec })
+    }
+    if (gapCuts.length) {
+      recordAlert({
+        episodeId: Number(episodeId), shotId: null, shotNumber: '',
+        source: 'compose', level: 'warn',
+        message: `本集有 ${missingShots.length} 个镜头未出片（${missingShots.join('、')}），${gapCuts.length} 处接缝（镜 ${gapCuts.join('、')} 前）已降级为硬切——承接叠化不会跨缺镜错配；补出所缺镜头后重新合成即可恢复`,
+      })
+    }
+    if (unanchoredCuts.length) {
+      recordAlert({
+        episodeId: Number(episodeId), shotId: null, shotNumber: '',
+        source: 'compose', level: 'warn',
+        message: `${unanchoredCuts.length} 处声明承接的接缝（镜 ${unanchoredCuts.join('、')} 前）其成片实际未使用尾帧锚（出片时上一镜未就绪或旧版出片），已按硬切拼接——对无连续性的两段画面叠化会产生鬼影；重出对应镜头后重新合成即可恢复软接续`,
+      })
     }
     const dissolveCount = dissolvePlan.filter((p) => p.dissolve).length
     const cutCount = dissolvePlan.length - dissolveCount
     const useChain = dissolveCount > 0
     let finalSeconds = 0
+    // 每段在**成片实际时间轴**上的起点（秒）。存在原因：叠化会让两段重叠 fadeDur 秒，
+    // 成片总时长比"分镜时长之和"短；cue 若直接按分镜时间轴 adelay，音乐进点会随叠化次数
+    // 累积提前（3 处叠化 = 早 0.9s）。concat（无叠化）时不填，等价于分镜轴。
+    const actualStarts = []
 
     if (useChain) {
       const durations = []
@@ -224,16 +554,21 @@ router.post('/video/compose', async (req, res) => {
       let vLast = '[vi0]'
       let aLast = '[ai0]'
       let acc = durations[0] || 0
+      actualStarts[0] = 0
       for (let i = 1; i < normList.length; i++) {
         const tag = `j${i}`
         const plan = dissolvePlan[i - 1]
         if (plan.dissolve) {
           const fadeDur = plan.fade
-          const offset = Math.max(0, acc - fadeDur).toFixed(3)
-          vChain.push(`${vLast}[vi${i}]xfade=transition=fade:duration=${fadeDur}:offset=${offset}[v${tag}]`)
+          const offset = Math.max(0, acc - fadeDur)
+          // 叠化：第 i 段从 offset 起与上一段重叠，成片起点就是 offset
+          actualStarts[i] = offset
+          vChain.push(`${vLast}[vi${i}]xfade=transition=fade:duration=${fadeDur}:offset=${offset.toFixed(3)}[v${tag}]`)
           aChain.push(`${aLast}[ai${i}]acrossfade=d=${fadeDur}[a${tag}]`)
           acc = acc + durations[i] - fadeDur
         } else {
+          // 硬切：第 i 段紧接上一段，起点 = 当前累计
+          actualStarts[i] = acc
           vChain.push(`${vLast}[vi${i}]concat=n=2:v=1:a=0[v${tag}]`)
           aChain.push(`${aLast}[ai${i}]concat=n=2:v=0:a=1[a${tag}]`)
           acc = acc + durations[i]
@@ -246,21 +581,31 @@ router.post('/video/compose', async (req, res) => {
       args.push(
         '-filter_complex', [...vChain, ...aChain].join(';'),
         '-map', vLast, '-map', aLast,
-        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p',
-        '-c:a', 'aac', '-b:a', '160k',
+        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac', '-b:a', '160k', '-ar', '48000',
         '-movflags', '+faststart',
         outPath,
       )
       await runFfmpeg(args)
-      finalSeconds = acc
+      finalSeconds = (await probeMedia(outPath)).duration || acc
     } else {
+      // 硬切无叠化也填充 actualStarts：源片不足声明时长或尾音延长时，后续段的真实起点
+      // 与分镜声明轴不同，BGM cue 必须按真实起点落点（此前 else 分支漏填导致音乐错位）。
+      for (let i = 0; i < normList.length; i++) {
+        actualStarts[i] = i === 0 ? 0 : actualStarts[i - 1] + (normDurations[i - 1] || 0)
+      }
       const listPath = path.join(tmpDir, 'list.txt')
       fs.writeFileSync(listPath, normList.map((p) => `file '${p.replace(/\\/g, '/')}'`).join('\n'))
+      // 视频流 -c copy（零二次编码画质损失）；音轨按实际采样数重排时间戳后重编码 AAC，
+      // 消除逐段 AAC 帧长填充造成的接缝时间戳重叠（此前 -c copy 每个接缝都报 Non-monotonic DTS）。
       await runFfmpeg([
         '-y',
         '-f', 'concat', '-safe', '0',
         '-i', listPath,
-        '-c', 'copy',
+        '-map', '0:v:0', '-map', '0:a:0',
+        '-c:v', 'copy',
+        '-af', 'asetpts=N/SR/TB',
+        '-c:a', 'aac', '-b:a', '160k', '-ar', '48000', '-ac', '2',
         '-movflags', '+faststart',
         outPath,
       ])
@@ -268,7 +613,69 @@ router.post('/video/compose', async (req, res) => {
     }
 
     let bgmUsed = ''
-    if (bgmPath) {
+    // Cue 编排优先（Skill：音乐不要从第一秒铺满到最后一秒，无 cue 的区段就是静默）。
+    // 每条 cue 独立循环取一段、按音量/淡入淡出整形、延时到自己的起点，最后与对白轨混音。
+    // 没有任何有效 cue 时退回旧的「整片单曲循环」——旧行为完全不变。
+    const cuePlan = loadCues(Number(episodeId))
+      .map((c) => ({ ...c, abs: path.join(uploadsDir, 'bgm', c.file) }))
+      .filter((c) => {
+        if (fs.existsSync(c.abs)) return true
+        console.warn(`[/generate/video/compose] cue ${c.cue_no} 的音乐文件缺失，已跳过: ${c.file}`)
+        return false
+      })
+    if (cuePlan.length) {
+      const total = finalSeconds || 30
+      // 分镜时间轴（前端按段边界算出的 cue 坐标）→ 成片时间轴。
+      // 无叠化时两轴一致；有叠化时按每段实际起点平移，段内偏移保留。
+      // 两个坐标系必须分清：
+      //   planStarts = 分镜轴（前端写 cue 时用的坐标，按分镜时长累计）→ 只用于**定位 cue 属于哪一段**；
+      //   actualStarts = 成片实际轴（叠化扣减 + 源片不足 target 时长）→ 用于给出该段在成片里的真实起点。
+      // 混用会错位：实测 ep7 段9 分镜起点 37，但源片只有 4.4s、且前面 3 处叠化，
+      // 真实起点 36.7——按分镜轴找段、按实际轴落点是唯一正确组合。
+      const planStarts = []
+      let accPlan = 0
+      for (const p of probes) {
+        planStarts.push(accPlan)
+        accPlan += Math.max(0.1, Number(p.s.duration) || Number(p.duration) || 0.1)
+      }
+      const axisStarts = planStarts.map((v, i) => (actualStarts.length ? actualStarts[i] : v))
+      const mapToFilm = (sec) => {
+        let idx = 0
+        for (let i = 0; i < planStarts.length; i++) if (sec >= planStarts[i] - 0.01) idx = i
+        return (axisStarts[idx] ?? 0) + Math.max(0, sec - planStarts[idx])
+      }
+      const tmpMix = path.join(tmpDir, 'mix.mp4')
+      const args = ['-y', '-i', outPath]
+      const chains = []
+      const mix = ['[0:a]']
+      cuePlan.forEach((c, i) => {
+        args.push('-stream_loop', '-1', '-i', c.abs)
+        const start = Math.max(0, Math.min(mapToFilm(Number(c.start_sec) || 0), total))
+        const end = Math.max(start + 0.1, Math.min(mapToFilm(Number(c.end_sec) || 0), total))
+        const len = Math.max(0.1, end - start)
+        const gain = Math.min(1, Math.max(0, Number(c.volume) || 0.22))
+        const fi = Math.min(len, Math.max(0, Number(c.fade_in_sec) || 0))
+        const fo = Math.min(len, Math.max(0, Number(c.fade_out_sec) || 0))
+        const f = [`atrim=0:${len.toFixed(3)}`, 'asetpts=PTS-STARTPTS', `volume=${gain.toFixed(3)}`]
+        if (fi > 0) f.push(`afade=t=in:st=0:d=${fi.toFixed(3)}`)
+        if (fo > 0) f.push(`afade=t=out:st=${Math.max(0, len - fo).toFixed(3)}:d=${fo.toFixed(3)}`)
+        f.push(`adelay=${Math.round(start * 1000)}:all=1`)
+        chains.push(`[${i + 1}:a]${f.join(',')}[c${i}]`)
+        mix.push(`[c${i}]`)
+      })
+      chains.push(`${mix.join('')}amix=inputs=${mix.length}:duration=first:normalize=0[aout]`)
+      args.push(
+        '-filter_complex', chains.join(';'),
+        '-map', '0:v', '-map', '[aout]',
+        '-t', String(total),
+        '-c:v', 'copy', '-c:a', 'aac', '-b:a', '160k', '-ar', '48000',
+        '-movflags', '+faststart',
+        tmpMix,
+      )
+      await runFfmpeg(args)
+      fs.copyFileSync(tmpMix, outPath)
+      bgmUsed = [...new Set(cuePlan.map((c) => c.file))].join('、')
+    } else if (bgmPath) {
       const total = finalSeconds || 30
       const tmpMix = path.join(tmpDir, 'mix.mp4')
       await runFfmpeg([
@@ -280,7 +687,7 @@ router.post('/video/compose', async (req, res) => {
         `[0:a][bg]amix=inputs=2:duration=first:normalize=0[aout]`,
         '-map', '0:v', '-map', '[aout]',
         '-t', String(total),
-        '-c:v', 'copy', '-c:a', 'aac', '-b:a', '160k',
+        '-c:v', 'copy', '-c:a', 'aac', '-b:a', '160k', '-ar', '48000',
         '-movflags', '+faststart',
         tmpMix,
       ])
@@ -290,21 +697,111 @@ router.post('/video/compose', async (req, res) => {
 
     let loudFinal = { applied: false, reason: 'off' }
     if (loudnorm) {
-      loudFinal = await normalizeFinalLoudness(outPath, tmpDir)
+      loudFinal = await normalizeFinalLoudness(outPath, tmpDir, {
+        target: FINAL_TARGET,
+        lra: Number(config.video?.finalLoudnormLra) || 20,
+      })
     }
+
+    // 新成片已完整产出：把上一轮合成验收/静音提醒归档为过期（#previous-run，不冒充用户手动处置），
+    // 避免修好重出后仍挂着旧成片的「最终成片黑帧/静音」提醒。仅归档 compose-qc / silentGap——
+    // 本轮更早写入的 compose 接缝提醒不在此列，避免把本轮刚记的提醒抹掉。
+    execute(
+      `UPDATE system_alerts SET resolved_at = ?
+       WHERE episode_id = ? AND (resolved_at IS NULL OR resolved_at = '') AND source IN ('compose-qc', 'silentGap')`,
+      [`${new Date().toISOString()} #previous-run`, Number(episodeId)],
+    )
+
+    // 死寂检测（2026-10-19 ep32 实测）：H3 源视频在段末定格时会连带停掉声音
+    //（seg177/178/179 的静音全落在定格区，最长 1.46s），而本平台 BGM 需用户手工编排
+    //（全库 bgm_cues 0 条）——没配就是纯死寂。平台改不了 H3 音轨，至少让它在合成结果里被看见：
+    // 落一条告警 + 把区间回给前端，用户才能知道"该去配音乐了"。检测点在 BGM 混音之后，
+    // 配了音乐的集不会误报。
+    const longSilences = (await detectSilences(outPath, { minDur: 0.8 })).filter((s) => s.dur >= 0.8)
+    if (longSilences.length) {
+      const desc = longSilences.map((s) => `${s.start.toFixed(1)}~${s.end.toFixed(1)}s(${s.dur.toFixed(1)}s)`).join('、')
+      recordAlert({
+        episodeId: Number(episodeId),
+        level: 'warn',
+        source: 'silentGap',
+        message: `成片有 ${longSilences.length} 处超过 0.8s 的无声音区间：${desc}。H3 在段末定格时会连带停掉声音，而本集未编排背景音乐导致无垫底——请到合成页配置 BGM，或缩短段末定格时长`,
+        detail: JSON.stringify(longSilences).slice(0, 1000),
+      })
+    }
+
+    // ── 最终文件验收（2026-11-04）──────────────────────────────────────────
+    // 段级 QC 在出片后跑，但合成还会经过裁时/转码/叠化/混音/重编码——这些步骤可能引入
+    // 新问题（叠化鬼影、时长漂移、音轨丢失、编码损坏）。合成后再跑一次技术验收。
+    const finalProbe = await probeMedia(outPath)
+    const finalQcResult = await qcVideoFile(outPath)
+    const finalQcAlertCount = finalQcResult.alerts.length
+    // 实际时长 vs 计划时长（叠化会扣减、源片不足会缩短——超 1s 偏差值得关注）
+    if (finalProbe.duration > 0 && Math.abs(finalProbe.duration - finalSeconds) > 1) {
+      const drift = (finalProbe.duration - finalSeconds).toFixed(1)
+      recordAlert({
+        episodeId: Number(episodeId), level: 'warn', source: 'compose-qc',
+        message: `最终成片时长 ${finalProbe.duration.toFixed(1)}s 与计划 ${finalSeconds.toFixed(1)}s 偏差 ${drift}s（可能由叠化扣减/源片时长不足导致）`,
+      })
+      finalQcResult.alerts.push({ level: 'warn', message: `时长偏差 ${drift}s` })
+    }
+    // 最终文件的黑帧/冻结/音量告警落库
+    for (const a of finalQcResult.alerts) {
+      recordAlert({
+        episodeId: Number(episodeId), level: a.level || 'warn', source: 'compose-qc',
+        message: `最终成片验收：${a.message}`,
+        detail: finalQcResult.detail.slice(0, 2000),
+      })
+    }
+    // 无音频轨
+    if (!finalProbe.hasAudio) {
+      recordAlert({
+        episodeId: Number(episodeId), level: 'warn', source: 'compose-qc',
+        message: '最终成片无音频轨（混音/重编码可能丢失了音轨）',
+      })
+    }
+    // 各段画幅不一致（检测见 detectAspectMismatch）
+    if (aspectMismatch) {
+      const label = (p) => `${p.s.shot_number || p.s.id}（${p.w}×${p.h}）`
+      recordAlert({
+        episodeId: Number(episodeId), level: 'warn', source: 'compose-qc',
+        detail: 'code=COMPOSE_ASPECT_MISMATCH',
+        message: `成片各段画幅不一致：${aspectMismatch.off.map(label).join('、')} 这 ${aspectMismatch.off.length} 段的画幅与其余 ${aspectMismatch.main.members.length} 段不同，拼接后画面不会铺满、会出现黑边。请把项目画幅统一后重新生成这几段，再重新合成`,
+      })
+    }
+
+    // 段版本快照：记录本次合成实际拼入的每一条段成片地址与内容指纹，供历史记录核对「含旧版段」。
+    const composeItems = probes.map((p, i) => ({
+      segmentId: p.s.id,
+      label: p.s.shot_number,
+      videoUrl: p.s.video_url,
+      videoContentFp: p.s.video_content_fp || '',
+      duration: Math.round((normDurations[i] || 0) * 100) / 100,
+      startSec: Math.round((actualStarts[i] ?? 0) * 1000) / 1000,
+      cuts: Math.max(1, Number(p.s.cut_count) || 1),
+    }))
+    const shotCutCount = composeItems.reduce((n, it) => n + it.cuts, 0)
+    const isPartial = missingShots.length > 0
 
     const composeRow = execute(
       `INSERT INTO compose_outputs (episode_id, url, shot_count, total_seconds, params_json)
        VALUES (?, ?, ?, ?, ?)`,
-      [Number(episodeId), `${uploadsUrl(outName)}`, normList.length, Math.round(finalSeconds * 10) / 10,
-        JSON.stringify({ fade, bgm: bgmUsed, loudnorm, smoothSameScene })]
+      [Number(episodeId), `${uploadsUrl(outName)}`, shotCutCount, Math.round(finalSeconds * 10) / 10,
+        JSON.stringify({
+          fade, bgm: bgmUsed, cues: cuePlan.length, loudnorm,
+          segmentCount: normList.length, shotCount: shotCutCount,
+          totalSegmentCount: allShots.length, isPartial, missingShots,
+          items: composeItems,
+        })]
     )
 
     res.json({
       success: true,
       url: `${uploadsUrl(outName)}`,
       composeId: Number(composeRow.lastInsertRowid),
-      shotCount: normList.length,
+      shotCount: shotCutCount,
+      segmentCount: normList.length,
+      totalSegmentCount: allShots.length,
+      isPartial,
       totalSeconds: Math.round(finalSeconds * 10) / 10,
       fade: dissolveCount > 0,
       transitions: {
@@ -314,15 +811,37 @@ router.post('/video/compose', async (req, res) => {
         dissolveSeconds: dissolvePlan.filter((p) => p.dissolve).map((p) => p.fade),
       },
       bgmUsed,
+      silences: longSilences,
+      cues: cuePlan.length,
       loudnorm: loudnorm ? {
-        perShotTarget: PER_SHOT_TARGET,
+        perShotMode: 'peak-ceiling',
+        perShotPeakCeilingDb: peakCeiling,
         finalTarget: FINAL_TARGET,
+        finalLra: Number(config.video?.finalLoudnormLra) || 20,
         perShot: perShotLoud,
         final: loudFinal,
       } : null,
       resolution: `${target.w}x${target.h}`,
+      canCompose: true,
       missingShots,
-      totalShots: allShots.length,
+      staleShots,
+      qualityAlerts,
+      gapCuts,
+      totalShots: shotCutCount,
+      // 最终文件验收（2026-11-04）：合成后技术检查结果
+      finalQc: {
+        actualDuration: Math.round((finalProbe.duration || 0) * 10) / 10,
+        plannedDuration: Math.round(finalSeconds * 10) / 10,
+        resolution: finalProbe.w && finalProbe.h ? `${finalProbe.w}x${finalProbe.h}` : '',
+        hasAudio: finalProbe.hasAudio,
+        // 画幅不一致与「无音频轨」同样逐条落库（source=compose-qc），计数口径保持一致。
+        alerts: finalQcResult.alerts.length + (finalProbe.hasAudio ? 0 : 1) + (aspectMismatch ? 1 : 0),
+        messages: [
+          ...finalQcResult.alerts.slice(0, 5).map((a) => a.message),
+          ...(!finalProbe.hasAudio ? ['最终成片无音频轨'] : []),
+          ...(aspectMismatch ? ['部分段画幅与主画幅不一致（已加黑边补齐）'] : []),
+        ],
+      },
     })
   } catch (err) {
     console.error('[/generate/video/compose] error:', err.message)

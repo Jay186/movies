@@ -44,12 +44,14 @@ const emit = defineEmits(['card-click', 'generate', 'edit', 'upload', 'delete', 
       >
         <svg v-if="selected" class="h-3.5 w-3.5 text-black" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="3" d="M5 13l4 4L19 7" /></svg>
       </div>
-      <div v-if="generating" class="absolute inset-0 flex flex-col items-center justify-center gap-1.5 bg-black/60 backdrop-blur-sm">
+      <!-- 遮罩要 pointer-events-auto：锁定态根元素是 pointer-events-none，
+           不恢复的话遮罩里的「取消 / 就用这张当参考图」按钮会被一起吞掉点不了 -->
+      <div v-if="generating" class="pointer-events-auto absolute inset-0 flex flex-col items-center justify-center gap-1.5 bg-black/60 backdrop-blur-sm">
         <svg class="h-6 w-6 animate-spin text-info" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" /></svg>
         <span class="text-micro text-info">生成中 · 照参考图画</span>
         <button class="rounded bg-white/15 px-2 py-0.5 text-micro text-white transition hover:bg-danger" @click.stop="emit('cancel-generate')">取消</button>
       </div>
-      <div v-else-if="locked" class="absolute inset-0 flex flex-col items-center justify-center gap-1 bg-bg-primary/35">
+      <div v-else-if="locked" class="pointer-events-auto absolute inset-0 flex flex-col items-center justify-center gap-1 bg-bg-primary/35">
         <svg class="h-4 w-4 text-text-secondary" fill="none" stroke="currentColor" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V7a4 4 0 018 0v4" /></svg>
         <span class="rounded-pill bg-black/70 px-2 py-0.5 text-micro text-text-secondary">先定参考图</span>
         <button v-if="scene.imageUrl" class="mt-1 rounded bg-accent px-2.5 py-1 text-micro font-medium text-black transition hover:bg-accent-hover" title="把这张图直接设为这组的参考图，不用重画代表场景" @click.stop="emit('set-baseline')">

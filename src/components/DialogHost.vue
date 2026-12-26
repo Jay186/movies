@@ -104,7 +104,7 @@ onBeforeUnmount(() => {
 <template>
   <div
     v-if="current"
-    class="fixed inset-0 z-[100] flex items-center justify-center p-5"
+    class="fixed inset-0 z-[400] flex items-center justify-center p-5"
     @click.self="current.dismissOnBackdrop && settle(false)"
   >
     <div class="absolute inset-0 bg-black/65 backdrop-blur-[2px]"></div>
@@ -209,7 +209,7 @@ onBeforeUnmount(() => {
   </div>
 
   <div
-    class="pointer-events-none fixed bottom-5 right-5 z-[95] flex w-[360px] max-w-[calc(100vw-2.5rem)] flex-col gap-2"
+    class="pointer-events-none fixed bottom-5 right-5 z-[390] flex w-[360px] max-w-[calc(100vw-2.5rem)] flex-col gap-2"
     aria-live="polite"
     aria-atomic="false"
   >

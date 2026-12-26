@@ -56,9 +56,22 @@ export function parseElementList(raw, maxLen = 24) {
   return out
 }
 
-// 以下常量与函数在 src/services/promptBuilder.js 有一份逐字相同的副本（前端拼提示词时使用），
-// 两份的 TAG 文案是跨端幂等去重协议的依据（generate-image.js 用 includes(TAG) 防重复追加），
-// 修改任何一边必须同步另一边。
+// 句末截断：超长时回退到窗口内最后一个句末标点，避免把
+// 「…更深处为整片高草丛与围栏」这类纵深事实拦腰砍成「更深处为」残句
+// （组图同源出图 ep41 实证：90 字硬截断把两场描述的远端/纵深句全部切掉）。
+export function sliceSentence(text, maxLen = 200) {
+  const s = String(text ?? '').replace(/\s+/g, ' ').trim()
+  if (s.length <= maxLen) return s
+  const window = s.slice(0, maxLen)
+  const complete = window.match(/^(?:[^。！？；…]*[。！？；…])+/)
+  if (complete) return complete[0].trim()
+  const softCut = Math.max(window.lastIndexOf('，'), window.lastIndexOf('、'))
+  if (softCut >= Math.floor(maxLen * 0.6)) return window.slice(0, softCut + 1).trim()
+  return window
+}
+
+// 前端（src/services/promptBuilder.js）直接 import 本文件的这些导出，无第二份副本；
+// TAG 文案是跨端幂等去重协议的依据（generate-image.js 用 includes(TAG) 防重复追加）。
 export const ELEMENT_WEIGHT = 1.35
 
 export const ELEMENT_NOTE_TAG = '【本场必须可见的要素】'
@@ -76,6 +89,57 @@ export function buildSharedEnvNote(sharedEnv) {
   return `${SHARED_ENV_NOTE_TAG}(本场景与同空间的其它场景共享以下环境特征，必须一致：${list.join('、')}：${ELEMENT_WEIGHT})。`
 }
 
+
+
+// —— 机位事实源（单点）——
+// 历史坑：定场默认句「固定正面全景微俯视15-25°」、空镜硬约束「严禁俯瞰」与本场机位（spatial_role）
+// 三套指令并存且互相矛盾（崖边俯瞰类场景实证），模型折中产出平庸构图。
+// 规则：role 明确要求高机位时以 role 为准，15-25° 只是默认兜底。
+const HIGH_CAMERA_RE = /俯瞰|俯拍|鸟瞰|高空|俯望|顶视/
+
+export function sceneRoleNeedsHighCamera(spatialRole) {
+  return HIGH_CAMERA_RE.test(String(spatialRole || ''))
+}
+
+export function buildSceneFramingNote(spatialRole) {
+  return sceneRoleNeedsHighCamera(spatialRole)
+    ? '场景定场空镜采用【本场机位】指定的高机位俯瞰视角（从高处向下观察，整个空间布局一次看全）'
+    : '场景定场空镜固定采用正面全景微俯视视角（观察者位于场景正前方，视角微俯约15-25度，整个空间一次看全）'
+}
+
+// 空镜硬约束中的机位句（默认低机位 / 高机位让位两个版本），generate-image.js 按 role 选用
+export const SCENE_CAMERA_LOW_CLAUSE =
+  '机位高度一律取观察者站立高度（约1.5至2米）的低机位，微俯视的俯角不得超过30度，' +
+  '严禁拔高为航拍、俯瞰或高空全景视角；'
+export const SCENE_CAMERA_HIGH_CLAUSE =
+  '本场机位明确要求高机位俯瞰，机位高度与俯角以【本场机位】描述为准，允许从高处向下取景；'
+
+// 取景构图硬条款（2026-10-29）：把描述里的站位句式翻译成构图约束。
+// 历史坑（ep41 实证）：描述写「站在铁门内往里看」，模型把身后的门画进前景两侧；
+// 「草地中段立着一道半开的铁门」被画成贴脸近景。这里只做正向构图指令——
+// 负向列举可视特征会被模型直接画出来（提取契约 antiDrift 同款教训），不用「禁止出现」句式。
+export function sceneFramingClause(summary = '') {
+  const s = String(summary || '')
+  if (!s) return ''
+  if (/站在[^，。；]*?(门内|门后|窗内|墙内|院内|殿内|屋内)[^，。；]*?(往|向|朝)[^，。；]*?看/.test(s)) {
+    return '构图：观察者已站在入口内侧，入口的门体与门框位于观察者身后，画面主体是门内的空间纵深，入口结构至多在画面最边缘露出一线。'
+  }
+  if (/(门|入口|大门)[^。；]{0,12}(中景|中段)|(中景|中段)[^。；]{0,12}(立|设|是)[^。；]{0,8}(门|入口)/.test(s)) {
+    return '构图：入口的门位于画面中景距离，近景保留完整的地面与植被细节，门不放大为前景主体。'
+  }
+  return ''
+}
+
+// —— 空间关系硬事实注记 ——
+// 地标清单只有名词没有物体间关系（断桥挂错侧实证）：关系由场景分析产出为短句，
+// 经本注记注入布局图与场景图提示词。TAG 同样是跨端幂等去重协议的依据。
+export const RELATION_NOTE_TAG = '【空间关系硬事实】'
+
+export function buildRelationNote(relations) {
+  const list = (Array.isArray(relations) ? relations : []).map((x) => String(x || '').trim()).filter(Boolean)
+  if (!list.length) return ''
+  return `${RELATION_NOTE_TAG}(以下物体间的位置与朝向关系必须在画面中成立，不得画反、不得遗漏：${list.join('；')}：${ELEMENT_WEIGHT})。`
+}
 
 
 export const LAYOUT_ANCHOR_HINT =

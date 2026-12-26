@@ -2,502 +2,821 @@
 import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
 import { useProjectStore } from '../stores/project'
-import { useModelConfigStore } from '../stores/modelConfig'
 import { api } from '../services/api'
-import { confirmDialog, toastInfo } from '../services/dialog'
-import { MODEL_CONFIG_TEXT } from '../constants/modelConfig'
-import ShotRow from '../components/ShotRow.vue'
+import { confirmDialog, toastInfo, toastWarn, toastError } from '../services/dialog'
+import { alertSourceLabel } from '../data/alertSources'
+import '../components/storyboard/workbench.css'
+
 import ImportStoryboardDialog from '../components/ImportStoryboardDialog.vue'
-import StyleBadge from '../components/StyleBadge.vue'
 import SbProgressBar from '../components/SbProgressBar.vue'
-import { ASPECT_RATIO_OPTIONS, DELAYS } from '../constants/app'
+import ShotTimingDialog from '../components/ShotTimingDialog.vue'
+import ShotStateDialog from '../components/ShotStateDialog.vue'
+import SegmentVideoReviewDialog from '../components/SegmentVideoReviewDialog.vue'
+
+import StoryboardToolbar from '../components/storyboard/StoryboardToolbar.vue'
+import StoryboardLeftRail from '../components/storyboard/StoryboardLeftRail.vue'
+import StoryboardStage from '../components/storyboard/StoryboardStage.vue'
+import StoryboardShotList from '../components/storyboard/StoryboardShotList.vue'
+import StoryboardPromptPanel from '../components/storyboard/StoryboardPromptPanel.vue'
+import RefLightboxModal from '../components/storyboard/RefLightboxModal.vue'
+import StoryboardQcDialog from '../components/storyboard/StoryboardQcDialog.vue'
+import ConfirmFailDialog from '../components/storyboard/ConfirmFailDialog.vue'
+import ShotEditDialog from '../components/storyboard/ShotEditDialog.vue'
+import ShotDurationDialog from '../components/storyboard/ShotDurationDialog.vue'
+import ShotPositionDialog from '../components/storyboard/ShotPositionDialog.vue'
+import ShotRegenDialog from '../components/storyboard/ShotRegenDialog.vue'
+import ShotVersionsDialog from '../components/storyboard/ShotVersionsDialog.vue'
+import SegmentSoundDialog from '../components/storyboard/SegmentSoundDialog.vue'
+import ScriptCompareDialog from '../components/storyboard/ScriptCompareDialog.vue'
+
+import { useStoryboardQc } from '../composables/useStoryboardQc'
+import { createAssetMentionTokenizer, hasTimingPlan as shotHasTimingPlan } from '../utils/storyboardWorkbench'
 
 const store = useProjectStore()
-const modelConfigStore = useModelConfigStore()
 const router = useRouter()
-const showImportDialog = ref(false)
 
-// 生图模型下拉数据源：来自「AI 模型配置」的已启用的生图条目
-const imageModelOptions = computed(() => modelConfigStore.enabledImageEntries)
-// 未加载完 / 一条都没启用，两种占位文案，保证下拉任何时候都不留白
-const imageModelHint = computed(() => (
-  modelConfigStore.loaded ? MODEL_CONFIG_TEXT.imageSelectEmpty : MODEL_CONFIG_TEXT.imageSelectPlaceholder
-))
+// 工作台出片任务列表（声明须早于 flatSegments，避免 immediate watch 触发 TDZ）
+const videoJobs = ref([])
 
-async function handleStoryboardImported() {
-  const result = await store.loadEpisode(store.currentEpisodeId)
-  if (!result?.success) {
-    toastInfo('分镜已保存，但页面刷新失败', {
-      detail: result?.error || '请稍后重新进入本页查看最新方案。',
-      duration: 0,
+// ── 段（分镜）展平视图：完全派生自 Pinia store.storyboardScenes，不建第二份 shots 副本 ──
+function round3(n) { return Math.round((Number(n) || 0) * 1000) / 1000 }
+
+const flatSegments = computed(() => {
+  void store.storyboardRev // 就地 Object.assign 合并时靠 storyboardRev 触发重算
+  const out = []
+  for (const scene of store.storyboardScenes || []) {
+    const segById = new Map((scene.segments || []).map((g) => [g.id, g]))
+    const groups = []
+    let cur = null
+    for (const shot of (scene.shots || [])) {
+      const segId = shot.segmentId ?? null
+      // 孤儿镜（segmentId 为空）每镜单独虚拟分组，不合并、不静默丢镜
+      if (segId == null || !cur || cur.segId !== segId) {
+        cur = { segId, shots: [] }
+        groups.push(cur)
+      }
+      cur.shots.push(shot)
+    }
+    groups.forEach((g, gi) => {
+      const segRow = g.segId != null ? segById.get(g.segId) : null
+      const segmentNumber = segRow?.segmentNumber ?? (g.segId != null ? gi + 1 : null)
+      const key = g.segId != null ? `seg:${g.segId}` : `orphan:${g.shots[0]?.id}`
+      let acc = 0
+      const shots = g.shots.map((s, i) => {
+        const dur = Number(s.duration) || 0
+        const relStart = round3(acc)
+        acc = round3(acc + dur)
+        return { ...s, indexInSeg: i + 1, relStart, relEnd: acc }
+      })
+      const head = shots[0] || null
+      const activeJobs = videoJobs.value.filter((j) =>
+        (j.status === 'queued' || j.status === 'running') && (g.segId != null && j.segmentId === g.segId || (j.segmentId == null && shots.some((s) => s.id === j.shotId))),
+      )
+      out.push({
+        key,
+        segId: g.segId,
+        segmentNumber,
+        code: segmentNumber != null ? `${scene.sceneNumber}-${segmentNumber}` : `${scene.sceneNumber}-—`,
+        scene,
+        segRow,
+        headShot: g.shots[0] || null,
+        shots,
+        durationSum: round3(acc),
+        videoUrl: segRow?.videoUrl || head?.videoUrl || '',
+        videoStale: head?.videoStale ?? false,
+        videoReviewStatus: head?.videoReviewStatus || 'no_artifact',
+        isGenerating: shots.some((s) => store.generatingVideoIds.includes(s.id)) || activeJobs.length > 0,
+      })
     })
-    return
   }
-  toastInfo('分镜导入完成，已加载最新分镜方案')
-}
-const enriching = ref(false)
-const enrichResult = ref('')
-
-const scrollRef = ref(null)
-const highlightedShot = ref('')
-const highlightSceneIds = ref([]) 
-let highlightTimer = null
-async function locateShot(shotNumber) {
-  const key = String(shotNumber || '')
-  if (!key) return
-  collapsedScenes.value = []
-  highlightSceneIds.value = []
-  highlightedShot.value = ''
-  await nextTick()
-  const root = scrollRef.value
-  const el = root?.querySelector?.(`[data-shot-number="${CSS.escape(key)}"]`)
-  if (!el) return
-  el.scrollIntoView({ behavior: 'smooth', block: 'center' })
-  highlightedShot.value = key
-  if (highlightTimer) clearTimeout(highlightTimer)
-  highlightTimer = setTimeout(() => { highlightedShot.value = '' }, 2200)
-}
-onBeforeUnmount(() => { if (highlightTimer) clearTimeout(highlightTimer) })
-
-const moreOpen = ref(false)
-const menuRef = ref(null)
-function onDocClick(e) {
-  if (!moreOpen.value) return
-  if (menuRef.value && !menuRef.value.contains(e.target)) moreOpen.value = false
-}
-function onEsc(e) {
-  if (e.key === 'Escape') moreOpen.value = false
-}
-onMounted(() => {
-  document.addEventListener('click', onDocClick)
-  document.addEventListener('keydown', onEsc)
-})
-onBeforeUnmount(() => {
-  document.removeEventListener('click', onDocClick)
-  document.removeEventListener('keydown', onEsc)
-})
-function menuAction(name) {
-  moreOpen.value = false
-  handleStoryboardAction(name)
-}
-
-function sceneDuration(scene) {
-  return (scene.shots || []).reduce((n, sh) => n + (Number(sh.duration) || 0), 0)
-}
-
-const ratioShort = computed(() => {
-  const opt = ASPECT_RATIO_OPTIONS.find((o) => o.value === store.aspectRatio)
-  return opt ? opt.label : '16:9'
+  return out
 })
 
-const missingPromptCount = computed(() =>
-  store.storyboardScenes.reduce(
-    (n, s) => n + s.shots.filter(sh => !(sh.integratedMultimodalDescription || '').trim()).length,
-    0
-  )
+const sceneCount = computed(() => store.storyboardScenes.length)
+const segmentCount = computed(() => flatSegments.value.length)
+const totalShotCount = computed(() => store.storyboardScenes.reduce((n, s) => n + (s.shots?.length || 0), 0))
+const totalDurationSum = computed(() => flatSegments.value.reduce((n, s) => n + s.durationSum, 0))
+
+const selectedKey = ref('')
+const selectedItem = computed(() =>
+  flatSegments.value.find((x) => x.key === selectedKey.value) || flatSegments.value[0] || null,
 )
 
-async function enrichPrompts() {
-  if (!store.currentEpisodeId || enriching.value) return
-  if (!missingPromptCount.value) {
-    toastInfo('所有镜头都已有 AI 提示词，无需补全')
+function selectSegment(segId, opts = {}) {
+  const target = flatSegments.value.find((x) => x.segId === segId || x.key === segId)
+  if (!target) return
+  if (opts.manual !== false && playingAll.value) playingAll.value = false
+  stageRef.value?.stopForSwitch?.()
+  selectedKey.value = target.key
+  viewingJobId.value = null
+  selectedShotId.value = target.shots[0]?.id ?? null
+}
+const selectedShotId = ref(null)
+const viewingJobId = ref(null)
+
+watch(selectedItem, (item) => {
+  if (!item) { selectedShotId.value = null; return }
+  if (!item.shots.some((s) => s.id === selectedShotId.value)) selectedShotId.value = item.shots[0]?.id ?? null
+})
+
+watch(flatSegments, (list) => {
+  if (!list.length) { selectedKey.value = ''; return }
+  if (!list.some((x) => x.key === selectedKey.value)) {
+    selectedKey.value = list[0].key
+    selectedShotId.value = list[0].shots[0]?.id ?? null
+    viewingJobId.value = null
+  }
+}, { immediate: true })
+
+// ── 工作台只读扩展数据（参考包/中文六段/本场剧本原文）与生成历史任务 ──
+const stageContext = ref({ segments: {}, sceneScripts: {}, engine: null })
+const stageLoading = ref(false)
+const stageError = ref('')
+const curSegCtx = computed(() => {
+  const id = selectedItem.value?.segId
+  return id != null ? stageContext.value.segments?.[id] || null : null
+})
+
+async function loadStageContext() {
+  const epId = store.currentEpisodeId
+  if (!epId || !(store.storyboardScenes || []).length) { stageContext.value = { segments: {}, sceneScripts: {}, engine: null }; return }
+  stageLoading.value = true
+  stageError.value = ''
+  try {
+    const r = await api.getStoryboardStageContext(epId, store.videoModel || '')
+    if (store.currentEpisodeId !== epId) return
+    stageContext.value = { segments: r.segments || {}, sceneScripts: r.sceneScripts || {}, engine: r.engine || null }
+  } catch (e) {
+    if (store.currentEpisodeId === epId) stageError.value = e.message || '工作台数据读取失败'
+  } finally {
+    if (store.currentEpisodeId === epId) stageLoading.value = false
+  }
+}
+
+let lastActiveJobIds = new Set()
+
+async function loadVideoJobs() {
+  const epId = store.currentEpisodeId
+  if (!epId) { videoJobs.value = []; return }
+  try {
+    const r = await api.getStoryboardVideoJobs(epId)
+    if (store.currentEpisodeId !== epId) return
+    const prevActive = lastActiveJobIds
+    const nextJobs = r.jobs || []
+    videoJobs.value = nextJobs
+    const nextActive = new Set(nextJobs.filter((j) => j.status === 'queued' || j.status === 'running').map((j) => j.id))
+    // 有任务从在途转为结束 → 同步镜头行里的成片 URL / 过时标记
+    const anyFinished = [...prevActive].some((id) => !nextActive.has(id))
+    lastActiveJobIds = nextActive
+    if (anyFinished) {
+      await store.refreshStoryboardShots()
+      loadStageContext()
+    }
+  } catch (e) {
+    console.warn('[StoryboardView] 生成历史读取失败:', e.message)
+  }
+}
+
+const curSegJobs = computed(() => {
+  const item = selectedItem.value
+  if (!item) return []
+  const ids = new Set(item.shots.map((s) => s.id))
+  return videoJobs.value.filter((j) => (item.segId != null && j.segmentId === item.segId) || (j.segmentId == null && ids.has(j.shotId)))
+})
+const jobsBySegSummary = computed(() => {
+  const map = {}
+  for (const item of flatSegments.value) {
+    const ids = new Set(item.shots.map((s) => s.id))
+    const list = videoJobs.value.filter((j) => (item.segId != null && j.segmentId === item.segId) || (j.segmentId == null && ids.has(j.shotId)))
+    map[item.segId] = {
+      okCount: list.filter((j) => j.status === 'succeeded').length,
+      failCount: list.filter((j) => j.status !== 'succeeded').length,
+    }
+  }
+  return map
+})
+
+const curOkJobs = computed(() => curSegJobs.value.filter((j) => j.status === 'succeeded'))
+const curCurrentJob = computed(() => {
+  const item = selectedItem.value
+  if (!item) return null
+  return curOkJobs.value.find((j) => j.resultUrl && j.resultUrl === item.videoUrl) || (item.videoUrl ? curOkJobs.value[0] : null)
+})
+const curViewingJob = computed(() => curOkJobs.value.find((j) => String(j.id) === String(viewingJobId.value)) || null)
+
+const producedSegmentCount = computed(() => flatSegments.value.filter((x) => !!x.videoUrl).length)
+const playingAll = ref(false)
+function togglePlayAll() {
+  if (playingAll.value) {
+    playingAll.value = false
+    stageRef.value?.pause?.()
     return
   }
-  enriching.value = true
-  enrichResult.value = ''
-  store.startSbProgressPolling(store.currentEpisodeId)
-  try {
-    const res = await api.enrichStoryboard(store.currentEpisodeId, { onlyMissing: true })
-    const errMsg = res?.errors?.length
-      ? res.errors.map(e => `镜头${e.shot}：${e.error?.slice(0, 60)}`).join('；')
-      : ''
-    enrichResult.value = res?.failed > 0
-      ? `补全：${res.enriched} 条成功 / ${res.failed} 条失败${errMsg ? '（' + errMsg + '）' : ''}`
-      : `补全完成：${res?.enriched || missingPromptCount.value} 条`
-    await store.loadEpisode(store.currentEpisodeId)
-  } catch (e) {
-    enrichResult.value = '补全失败：' + (e.message || '未知错误')
-  } finally {
-    enriching.value = false
-    store.stopSbProgressPolling()
-    store.settleSbProgress('提示词补全完成')
-    setTimeout(() => { enrichResult.value = '' }, DELAYS.RESULT_BANNER_MS)
-    store.clearSbProgressAfter()
+  const firstWithVideo = flatSegments.value.find((x) => x.videoUrl)
+  if (!firstWithVideo) { toastWarn('本集还没有已出片的视频可连播'); return }
+  playingAll.value = true
+  if (selectedItem.value?.videoUrl) {
+    // 当前段已有片：从当前段开始播（若正在回看历史版，先切回当前版）
+    viewingJobId.value = null
+    nextTick(() => stageRef.value?.play?.())
+  } else {
+    selectSegment(firstWithVideo.segId, { manual: false })
   }
 }
 
-const collapsedScenes = ref([])
-function toggleScene(sceneId) {
-  const next = [...collapsedScenes.value]
-  const i = next.indexOf(sceneId)
-  if (i >= 0) next.splice(i, 1)
-  else next.push(sceneId)
-  collapsedScenes.value = next
-}
-function isCollapsed(sceneId) {
-  return collapsedScenes.value.includes(sceneId)
-}
-const allCollapsed = computed(() => {
-  const total = store.storyboardScenes.length
-  return total > 0 && collapsedScenes.value.length >= total
+// 有活动出片任务时每 8s 轮询一次任务列表，无任务不空转
+let jobPollTimer = null
+const hasActiveVideoJobs = computed(() => videoJobs.value.some((j) => j.status === 'queued' || j.status === 'running'))
+watch(hasActiveVideoJobs, (active) => {
+  if (jobPollTimer) { clearInterval(jobPollTimer); jobPollTimer = null }
+  if (active) jobPollTimer = setInterval(loadVideoJobs, 8000)
+}, { immediate: true })
+
+const tokenizer = computed(() => createAssetMentionTokenizer({
+  characters: (store.characters || []).map((c) => c.name).filter(Boolean),
+  scenes: (store.assetScenes || []).map((s) => s.name).filter(Boolean),
+  props: (store.props || []).map((p) => p.name).filter(Boolean),
+}))
+
+// ── 质检逻辑（composable 保留跨刷新与防抖） ──
+const qc = useStoryboardQc({ onLocateShot: (shotId) => locateShotById(shotId) })
+const errorsByShot = computed(() => {
+  const map = {}
+  for (const e of qc.contractScan.value.userErrors || []) {
+    const id = qc.resolveShotId(e)
+    if (id != null) (map[id] || (map[id] = [])).push(e)
+  }
+  return map
 })
-function toggleAllScenes() {
-  if (allCollapsed.value) collapsedScenes.value = []
-  else collapsedScenes.value = store.storyboardScenes.map((s) => s.id)
+const warningsByShot = computed(() => {
+  const map = {}
+  for (const w of qc.contractScan.value.userWarnings || []) {
+    const id = qc.resolveShotId(w)
+    if (id != null) (map[id] || (map[id] = [])).push(w)
+  }
+  return map
+})
+
+// ── 引用组件与定位 ──
+const pageRef = ref(null)
+const stageRef = ref(null)
+const shotListRef = ref(null)
+const promptPanelRef = ref(null)
+
+async function locateShotById(shotId) {
+  if (shotId == null) return
+  const target = flatSegments.value.find((it) => it.shots.some((s) => s.id === Number(shotId) || s.id === shotId))
+  if (!target) return
+  activeModal.value = null
+  if (target.key !== selectedKey.value) selectSegment(target.segId, { manual: true })
+  selectedShotId.value = Number(shotId) || shotId
+  const idx = target.shots.findIndex((s) => String(s.id) === String(shotId))
+  await nextTick()
+  shotListRef.value?.revealShot?.(target.shots[idx]?.id ?? shotId)
+  await nextTick()
+  const root = pageRef.value
+  const el = root?.querySelector?.(`.shot-card[data-shot-id="${CSS.escape(String(shotId))}"]`)
+  if (el) {
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    if (el.animate) el.animate([{ boxShadow: '0 0 0 2px rgba(200,245,66,0.75)' }, { boxShadow: 'none' }], { duration: 1800 })
+  }
+  promptPanelRef.value?.scrollToShotBlock?.(Math.max(0, idx))
 }
 
-async function goNext() {
-  await store.confirmStoryboard()
-  router.push('/video')
+// 键盘 ← / → 切分镜（弹窗打开或输入框聚焦时不响应）
+function onWindowKeydown(e) {
+  if (activeModal.value) return
+  const tag = e.target?.tagName
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target?.isContentEditable) return
+  if (!selectedItem.value) return
+  const idx = flatSegments.value.findIndex((x) => x.key === selectedItem.value.key)
+  if (e.key === 'ArrowLeft' && idx > 0) { e.preventDefault(); selectSegment(flatSegments.value[idx - 1].segId) }
+  else if (e.key === 'ArrowRight' && idx >= 0 && idx < flatSegments.value.length - 1) { e.preventDefault(); selectSegment(flatSegments.value[idx + 1].segId) }
 }
-function handleStoryboardAction(btn) {
-  if (btn === '重新提取分镜脚本') {
-    if (store.storyboardSource === 'imported') {
-      confirmDialog({
-        title: '重新提取分镜',
-        description: '当前分镜来自文件导入。重新提取会用剧本重新生成，并覆盖掉导入的内容。',
-        details: [{ label: '现有分镜', value: `${store.storyboardScenes.length} 场 · ${store.totalShots} 镜` }],
-        confirmText: '覆盖并重新提取',
-        cancelText: '保留导入的分镜',
-        tone: 'warn',
-      }).then((ok) => { if (ok) store.extractStoryboard() })
-      return
-    }
-    store.extractStoryboard()
-  } else if (btn === '批量分镜图') {
-    store.batchGenerateImages('frame', store.imageModel)
-  } else if (btn === '批量站位图') {
-    store.batchGenerateImages('blocking')
-  } else if (btn === '导入分镜脚本') {
-    showImportDialog.value = true
-  } else if (btn === '补全提示词') {
-    enrichPrompts()
-  } else if (btn === '清空分镜') {
-    clearStoryboard()
+
+// ── 弹窗分发（统一 activeModal 字符串，同一时间只开一个业务弹窗） ──
+const activeModal = ref(null) // edit|duration|timing|position|regen|versions|sound|state|review|compare|qc|confirmFail|lightbox|import
+const timingStartMode = ref('') // '' = 按是否有计划分流；'plan' = 从数字时长弹窗「改用时间计划」直达计划草稿
+const soundItemKey = ref('')
+const soundModalItem = computed(() => flatSegments.value.find((x) => x.key === soundItemKey.value) || selectedItem.value || null)
+const targetShotId = ref(null)
+const activeRefItem = ref(null)
+
+const allStoreShots = computed(() => store.storyboardScenes.flatMap((s) => s.shots || []))
+const targetShot = computed(() => allStoreShots.value.find((s) => String(s.id) === String(targetShotId.value)) || null)
+const targetScene = computed(() => targetShot.value
+  ? store.storyboardScenes.find((sc) => sc.id === targetShot.value.storyboardSceneId || (sc.shots || []).some((s) => s.id === targetShot.value.id)) || {}
+  : {})
+const targetItemMeta = computed(() => {
+  const item = flatSegments.value.find((it) => targetShot.value && it.shots.some((s) => s.id === targetShot.value.id))
+  return {
+    item,
+    isSegHead: item ? item.shots[0]?.id === targetShot.value?.id : false,
+    indexInSeg: item ? Math.max(1, item.shots.findIndex((s) => s.id === targetShot.value?.id) + 1) : 1,
+    prevShot: (() => {
+      const sc = targetScene.value
+      const list = sc?.shots || []
+      const i = list.findIndex((s) => s.id === targetShot.value?.id)
+      return i > 0 ? list[i - 1] : null
+    })(),
+  }
+})
+
+async function handleDurationAsk(shot) {
+  if (!shot) return
+  if (shot.locked) { toastWarn('本镜已锁定，请先解锁再改时长'); return }
+  await store.refreshStoryboardShots()
+  const fresh = allStoreShots.value.find((s) => s.id === shot.id) || shot
+  const hasConflict = (errorsByShot.value[fresh.id] || []).some((e) => e.code === 'TIMING_PLAN_CONFLICT')
+  targetShotId.value = fresh.id
+  timingStartMode.value = ''
+  activeModal.value = (shotHasTimingPlan(fresh) || hasConflict) ? 'timing' : 'duration'
+}
+
+async function openShotModal(type, shot) {
+  if (!shot) return
+  if (['edit', 'duration', 'timing', 'regen'].includes(type) && shot.locked) {
+    toastWarn('本镜已锁定', { detail: '请先在「更多 → 解锁本镜」解锁后再修改。' })
+    return
+  }
+  // 打开前同步一次服务端最新镜数据（duration / timingPlan / dialogue 可能被顺延或结构补齐改过）
+  await store.refreshStoryboardShots()
+  targetShotId.value = shot.id
+  activeModal.value = type
+}
+const curQcErrorsForTarget = computed(() => targetShot.value ? (errorsByShot.value[targetShot.value.id] || []) : [])
+const curQcWarningsForTarget = computed(() => targetShot.value ? (warningsByShot.value[targetShot.value.id] || []) : [])
+
+const lightboxRef = computed(() => activeRefItem.value)
+const showImportModel = computed({
+  get: () => activeModal.value === 'import',
+  set: (v) => { if (!v && activeModal.value === 'import') activeModal.value = null },
+})
+
+async function refreshAfterWrite() {
+  await store.refreshStoryboardShots()
+  await Promise.all([loadStageContext(), loadVideoJobs()])
+}
+function onDialogSaved() { refreshAfterWrite() }
+async function onTimingSaved() {
+  await refreshAfterWrite()
+  if (activeModal.value === 'timing') activeModal.value = null
+}
+async function onTimingSwitchDuration() {
+  await store.refreshStoryboardShots()
+  activeModal.value = 'duration'
+}
+function onSoundSaved({ hadVideo } = {}) {
+  refreshAfterWrite()
+  toastInfo(hadVideo ? '段级声音与站位已保存（旧片已标过时）' : '段级声音与站位已保存')
+}
+async function onStateSaved() {
+  await refreshAfterWrite()
+  if (activeModal.value === 'state') activeModal.value = null
+}
+
+function openPositionFor(shot) {
+  targetShotId.value = shot.id
+  activeModal.value = 'position'
+}
+function switchPositionShot(shot) {
+  const item = flatSegments.value.find((it) => it.shots.some((s) => s.id === shot.id))
+  if (item && item.key !== selectedKey.value) {
+    selectSegment(item.segId, { manual: true })
+    selectedKey.value = item.key
+  }
+  selectedShotId.value = shot.id
+  targetShotId.value = shot.id
+  activeModal.value = 'position'
+}
+function openSoundModal(item = null) {
+  const target = item || selectedItem.value
+  soundItemKey.value = target?.key || ''
+  activeModal.value = 'sound'
+}
+function openSoundForTargetShot() {
+  const item = flatSegments.value.find((it) => targetShot.value && it.shots.some((s) => s.id === targetShot.value.id))
+  openSoundModal(item || selectedItem.value)
+}
+
+// 参考图灯箱与提示词定位联动
+function openRefLightbox(refItem) {
+  activeRefItem.value = refItem
+  activeModal.value = 'lightbox'
+}
+function locateInPromptFromModal(tag) {
+  activeModal.value = null
+  nextTick(() => promptPanelRef.value?.locateTag?.(tag))
+}
+function selectShotFromCard(shot, opts = {}) {
+  selectedShotId.value = shot.id
+  const idx = (selectedItem.value?.shots || []).findIndex((s) => s.id === shot.id)
+  if (idx >= 0 && opts.seek !== false) stageRef.value?.seekToShot?.(idx, false)
+}
+
+// ── 确认分镜 / 去短片页 ──
+const confirming = ref(false)
+const confirmError = ref('')
+const confirmErrors = ref([])
+
+async function doConfirm() {
+  confirming.value = true
+  try {
+    const r = await store.confirmStoryboard()
+    if (r?.success) { toastInfo('分镜已确认'); return true }
+    confirmError.value = r?.error || '分镜确认未通过'
+    confirmErrors.value = r?.data?.errors || []
+    activeModal.value = 'confirmFail'
+    return false
+  } finally {
+    confirming.value = false
   }
 }
+async function confirmOnly() {
+  if (confirming.value || !store.totalShots) return
+  await doConfirm()
+}
+async function goVideo(segmentId = null) {
+  const segId = segmentId ?? selectedItem.value?.segId ?? null
+  if (store.storyboardConfirmed) {
+    await router.push({ path: '/video', query: segId != null ? { segmentId: segId } : {} })
+    return
+  }
+  if (confirming.value || !store.totalShots) return
+  const ok = await doConfirm()
+  if (ok) await router.push({ path: '/video', query: segId != null ? { segmentId: segId } : {} })
+}
 
+// ── 顶部「更多」三项与导入 ──
 const clearing = ref(false)
-async function clearStoryboard() {
+function reextract() {
+  if (store.storyboardSource === 'imported') {
+    confirmDialog({
+      title: '重新提取分镜',
+      description: '当前分镜来自文件导入。重新提取会用剧本重新生成，并覆盖掉导入的内容。',
+      details: [{ label: '现有分镜', value: `${store.storyboardScenes.length} 场 · ${store.totalShots} 镜` }],
+      confirmText: '覆盖并重新提取',
+      cancelText: '保留导入的分镜',
+      tone: 'warn',
+    }).then((ok) => { if (ok) store.extractStoryboard() })
+    return
+  }
+  store.extractStoryboard()
+}
+async function clearStoryboardAction() {
   if (!store.storyboardScenes.length) {
-    toastInfo('分镜已为空，无需清空', {
-      detail: '如需生成分镜，可点击「重新提取分镜脚本」或「导入分镜脚本」。',
-    })
+    toastInfo('分镜已为空，无需清空', { detail: '如需生成分镜，可点击「重新提取分镜」或「导入分镜脚本」。' })
     return
   }
   const withMedia = store.storyboardScenes.reduce(
-    (n, s) => n + s.shots.filter((sh) => sh.frameUrl || sh.videoUrl || sh.blockingUrl || sh.keyframeUrl).length,
-    0
+    (n, s) => n + s.shots.filter((sh) => sh.frameUrl || sh.videoUrl || sh.blockingUrl || sh.keyframeUrl).length, 0,
   )
   const ok = await confirmDialog({
     title: '清空当前分镜',
     description: '清空后从头再来，且无法撤销。',
     details: [
       { label: '现有分镜', value: `${store.storyboardScenes.length} 场 · ${store.totalShots} 镜` },
-      {
-        label: '将丢失的产出',
-        value: withMedia ? `${withMedia} 个镜头的图片 / 视频关联会被一并删除` : '暂无已生成的图片或视频',
-        ...(withMedia ? { tone: 'danger' } : {}),
-      },
+      { label: '将丢失的产出', value: withMedia ? `${withMedia} 个镜头的图片 / 视频关联会被一并删除` : '暂无已生成的图片或视频', ...(withMedia ? { tone: 'danger' } : {}) },
     ],
-    confirmText: '清空分镜',
-    cancelText: '保留',
-    tone: 'danger',
+    confirmText: '清空分镜', cancelText: '保留', tone: 'danger',
   })
   if (!ok) return
   clearing.value = true
   try {
-    await store.clearStoryboard()
-    toastInfo('分镜已清空', {
-      detail: '可重新提取分镜脚本，或导入已有的分镜文件。',
-    })
-  } catch {
+    const r = await store.clearStoryboard()
+    if (r && r.success === false) { toastError('清空分镜失败', { detail: String(r.error || '未知原因') }); return }
+    selectedKey.value = ''
+    viewingJobId.value = null
+    toastInfo('分镜已清空', { detail: '可重新提取分镜脚本，或导入已有的分镜文件。' })
+  } catch (e) {
+    toastError('清空分镜失败', { detail: String(e?.message || '未知原因') })
   } finally {
     clearing.value = false
   }
 }
+async function handleStoryboardImported() {
+  const result = await store.loadEpisode(store.currentEpisodeId)
+  if (!result?.success) {
+    toastInfo('分镜已保存，但页面刷新失败', { detail: result?.error || '请稍后重新进入本页查看最新方案。', duration: 0 })
+    return
+  }
+  activeModal.value = null
+  await refreshAfterWrite()
+  selectedKey.value = flatSegments.value[0]?.key || ''
+  selectedShotId.value = flatSegments.value[0]?.shots[0]?.id || null
+  qc.resetForEpisode(store.currentEpisodeId)
+  toastInfo('分镜导入完成，已加载最新分镜方案')
+}
+
+// ── 分镜衍生提醒与进度恢复 ──
+const storyboardAlerts = computed(() => store.alertsStoryboard())
+const storyboardAlertLabels = computed(() => [...new Set(storyboardAlerts.value.map((a) => alertSourceLabel(a.source)))].join(' / '))
+const alertsOpen = ref(false)
+async function dismissStoryboardAlert(a) { await store.resolveAlerts({ id: a.id }) }
+
+async function resumeSbProgressIfActive() {
+  const id = store.currentEpisodeId
+  if (!id) return
+  try {
+    const p = await api.getStoryboardProgress(id)
+    if (p?.active) store.startSbProgressPolling(id)
+    else if (p?.interrupted && id === store.currentEpisodeId) store.sbProgress = p
+  } catch { /* 进度恢复失败不影响页面 */ }
+}
+
+function resetWorkbenchForEpisode() {
+  playingAll.value = false
+  viewingJobId.value = null
+  selectedKey.value = ''
+  selectedShotId.value = null
+  stageContext.value = { segments: {}, sceneScripts: {}, engine: null }
+  videoJobs.value = []
+  lastActiveJobIds = new Set()
+  activeModal.value = null
+  alertsOpen.value = false
+  loadStageContext()
+  loadVideoJobs()
+}
+
+watch(() => store.currentEpisodeId, (id) => {
+  resetWorkbenchForEpisode()
+  store.loadAlerts()
+  qc.resetForEpisode(id)
+  resumeSbProgressIfActive()
+})
+
+onMounted(() => {
+  document.addEventListener('keydown', onWindowKeydown)
+  store.loadAlerts()
+  qc.loadFixRemaining(store.currentEpisodeId)
+  qc.runContractScan()
+  resumeSbProgressIfActive()
+  loadStageContext()
+  loadVideoJobs()
+})
+onBeforeUnmount(() => {
+  document.removeEventListener('keydown', onWindowKeydown)
+  if (jobPollTimer) clearInterval(jobPollTimer)
+})
+
+// 当前分镜剧本原文（按 storyboardSceneId 精确取 stageContext.sceneScripts）
+const currentScriptText = computed(() => {
+  const scId = selectedItem.value?.scene?.id
+  if (scId == null) return ''
+  return stageContext.value.sceneScripts?.[scId] || ''
+})
 </script>
 
 <template>
-  <div class="flex h-full w-full flex-col bg-bg-primary">
-    <div class="shrink-0 border-b border-border bg-bg-primary">
-      <div class="flex flex-wrap items-center justify-between gap-x-6 gap-y-3 px-6 py-3.5">
-        <div class="flex min-w-0 items-center gap-4">
-          <h2 class="text-[15px] font-medium text-text-primary">分镜脚本</h2>
-        </div>
-
-        <div class="flex flex-wrap items-center gap-2">
-          <div class="flex items-center overflow-hidden rounded-btn border border-border bg-bg-secondary/60">
-            <button
-              class="flex items-center gap-1.5 px-2.5 py-1.5 text-[12px] text-text-secondary transition hover:bg-bg-hover hover:text-text-primary"
-              :title="allCollapsed ? '展开全部场次' : '折叠全部场次'"
-              @click="toggleAllScenes"
-            >
-              <svg class="h-3.5 w-3.5 text-text-muted" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h7" /></svg>
-              {{ allCollapsed ? '展开全部' : '折叠全部' }}
-            </button>
-
-            <span class="h-4 w-px shrink-0 bg-border"></span>
-            <span class="flex items-center px-2.5 py-1.5">
-              <StyleBadge />
-            </span>
-
-            <span class="h-4 w-px shrink-0 bg-border"></span>
-            <label class="flex cursor-pointer items-center gap-1.5 px-2.5 py-1.5 text-[12px]" title="分镜图与站位图使用的生图模型，可在顶部齿轮的「AI 模型配置」里增删">
-              <span class="text-text-muted">模型</span>
-              <select
-                v-model="store.imageModel"
-                :disabled="!imageModelOptions.length"
-                class="cursor-pointer bg-transparent text-[12px] text-text-primary outline-none disabled:cursor-not-allowed disabled:opacity-60"
-              >
-                <option v-if="!imageModelOptions.length" :value="store.imageModel">
-                  {{ imageModelHint }}
-                </option>
-                <option
-                  v-for="entry in imageModelOptions"
-                  :key="entry.id"
-                  :value="entry.id"
-                  :title="entry.model_id"
-                >{{ entry.name }}</option>
-              </select>
-            </label>
-
-            <span class="h-4 w-px shrink-0 bg-border"></span>
-            <span
-              class="flex items-center px-2.5 py-1.5 font-mono text-[12px] text-text-secondary"
-              :title="`项目级设置（在剧集页顶部修改）：分镜图与出片统一 ${ratioShort}`"
-            >{{ ratioShort }}</span>
-          </div>
-
-          <button
-            v-if="missingPromptCount > 0"
-            class="flex items-center gap-1.5 rounded-btn border border-warn/40 bg-warn/10 px-3 py-1.5 text-[12px] font-medium text-warn transition hover:border-warn/60 hover:bg-warn/15 disabled:cursor-not-allowed disabled:opacity-50"
-            :disabled="enriching || store.aiLoading"
-            :title="`有 ${missingPromptCount} 个镜头缺少 AI 提示词，点击为它们调用 LLM 补全`"
-            @click="enrichPrompts"
-          >
-            <svg v-if="!enriching" class="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 3v4M3 5h4M6 17v4m-2-2h4m5-16l2.286 6.857L21 12l-5.714 2.143L13 21l-2.286-6.857L5 12l5.714-2.143L13 3z" /></svg>
-            <svg v-else class="h-3.5 w-3.5 animate-spin" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path></svg>
-            {{ enriching ? '补全中...' : `补全提示词 (${missingPromptCount})` }}
-          </button>
-
-          <div ref="menuRef" class="relative">
-            <button
-              class="flex h-[30px] w-[30px] items-center justify-center rounded-btn border border-border bg-bg-secondary/60 text-text-secondary transition hover:border-border-light hover:bg-bg-hover hover:text-text-primary"
-              title="更多操作"
-              @click="moreOpen = !moreOpen"
-            >
-              <svg class="h-4 w-4" fill="currentColor" viewBox="0 0 24 24"><circle cx="12" cy="5" r="1.6" /><circle cx="12" cy="12" r="1.6" /><circle cx="12" cy="19" r="1.6" /></svg>
-            </button>
-            <div
-              v-if="moreOpen"
-              class="absolute right-0 top-[calc(100%+6px)] z-40 w-56 overflow-hidden rounded-card border border-border bg-bg-card py-1 shadow-pop animate-fade-up"
-            >
-              <button
-                class="flex w-full items-center gap-2.5 px-3 py-2 text-left text-[12px] text-text-secondary transition hover:bg-bg-hover hover:text-text-primary"
-                :disabled="store.aiLoading"
-                @click="menuAction('重新提取分镜脚本')"
-              >
-                <svg class="h-3.5 w-3.5 shrink-0 text-text-muted" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" /></svg>
-                <span class="flex-1">{{ store.storyboardSource === 'imported' ? '重新提取（覆盖导入）' : '重新提取分镜' }}</span>
-              </button>
-              <button
-                class="flex w-full items-center gap-2.5 px-3 py-2 text-left text-[12px] text-text-secondary transition hover:bg-bg-hover hover:text-text-primary"
-                @click="menuAction('导入分镜脚本')"
-              >
-                <svg class="h-3.5 w-3.5 shrink-0 text-text-muted" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" /></svg>
-                <span class="flex-1">导入分镜脚本</span>
-              </button>
-              <button
-                class="flex w-full items-center gap-2.5 px-3 py-2 text-left text-[12px] text-text-secondary transition hover:bg-bg-hover hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent"
-                :disabled="store.batchStoryboardGenerating"
-                :title="`为所有尚无分镜图的镜头批量出图（当前模型：${store.imageModel}）`"
-                @click="menuAction('批量分镜图')"
-              >
-                <svg class="h-3.5 w-3.5 shrink-0 text-text-muted" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2H6a2 2 0 01-2-2V6zM14 6a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2h-2a2 2 0 01-2-2V6zM4 16a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2H6a2 2 0 01-2-2v-2zM14 16a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2h-2a2 2 0 01-2-2v-2z" /></svg>
-                <span class="flex-1">{{ store.batchStoryboardGenerating ? '分镜图生成中…' : '批量分镜图' }}</span>
-              </button>
-              <button
-                class="flex w-full items-center gap-2.5 px-3 py-2 text-left text-[12px] text-text-secondary transition hover:bg-bg-hover hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent"
-                :disabled="store.batchBlockingGenerating"
-                title="为所有尚无站位图的镜头批量出图（俯视图，标角色走位）"
-                @click="menuAction('批量站位图')"
-              >
-                <svg class="h-3.5 w-3.5 shrink-0 text-text-muted" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 20l-5.447-2.724A1 1 0 013 16.382V5.618a1 1 0 011.447-.894L9 7m0 13l6-3m-6 3V7m6 10l4.553 2.276A1 1 0 0021 18.382V7.618a1 1 0 00-.553-.894L15 4m0 13V4m0 0L9 7" /></svg>
-                <span class="flex-1">{{ store.batchBlockingGenerating ? '站位图生成中…' : '批量站位图' }}</span>
-              </button>
-              <div class="my-1 h-px bg-border"></div>
-              <button
-                class="flex w-full items-center gap-2.5 px-3 py-2 text-left text-[12px] text-danger transition hover:bg-danger/10"
-                :disabled="clearing"
-                @click="menuAction('清空分镜')"
-              >
-                <svg class="h-3.5 w-3.5 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" /></svg>
-                <span class="flex-1">{{ clearing ? '清空中...' : '清空分镜' }}</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <div class="mt-2.5 space-y-2 px-6 pb-1">
-        <div
-          v-if="enrichResult"
-          class="flex items-center gap-2 rounded-panel border px-3.5 py-2.5 text-[12px] animate-fade-up"
-          :class="enrichResult.includes('失败') && !enrichResult.includes('成功')
-            ? 'border-danger/30 bg-danger/10 text-danger'
-            : 'border-ok/30 bg-ok/10 text-ok'"
-        >
-          <svg class="h-3.5 w-3.5 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>
-          {{ enrichResult }}
-        </div>
-
-        <SbProgressBar v-if="store.sbProgress" :progress="store.sbProgress" />
-        <div
-          v-else-if="store.aiLoading && store.aiProgressMessage"
-          class="flex items-center gap-2.5 rounded-panel border border-info/30 bg-info/10 px-3.5 py-2.5 text-[12px] text-info animate-fade-up"
-        >
-          <svg class="h-3.5 w-3.5 shrink-0 animate-spin" viewBox="0 0 24 24" fill="none">
-            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
-            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"></path>
-          </svg>
-          <span>{{ store.aiProgressMessage }}</span>
-        </div>
-
-        <div v-if="store.storyboardStale" class="flex items-center justify-between gap-4 rounded-panel border border-warn/40 bg-warn/10 px-3.5 py-3 animate-fade-up">
-          <div class="flex items-center gap-2 text-[12px] leading-relaxed text-warn">
-            <svg class="h-4 w-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" /></svg>
-            <span>剧本已修改，当前分镜基于旧剧本生成，镜头内容可能与新剧本不符</span>
-          </div>
-          <button
-            class="shrink-0 rounded-btn bg-warn px-3 py-1.5 text-[12px] font-medium text-black transition hover:bg-warn/85 disabled:cursor-not-allowed disabled:opacity-50"
-            :disabled="store.aiLoading"
-            @click="handleStoryboardAction('重新提取分镜脚本')"
-          >
-            {{ store.aiLoading ? '生成中...' : '重新生成分镜' }}
-          </button>
-        </div>
-
-      </div>
-    </div>
-
-    <div ref="scrollRef" class="flex-1 overflow-y-auto px-6 py-4">
-      <div v-if="!store.storyboardScenes.length" class="flex h-full flex-col items-center justify-center gap-4">
-        <div class="flex h-16 w-16 items-center justify-center rounded-full border border-dashed border-border">
-          <svg class="h-7 w-7 text-text-muted" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M4 5a1 1 0 011-1h14a1 1 0 011 1v2a1 1 0 01-1 1H5a1 1 0 01-1-1V5zM4 13a1 1 0 011-1h6a1 1 0 011 1v6a1 1 0 01-1 1H5a1 1 0 01-1-1v-6zM14 13a1 1 0 011-1h5a1 1 0 011 1v6a1 1 0 01-1 1h-5a1 1 0 01-1-1v-6z" />
-          </svg>
-        </div>
-        <div class="text-center">
-          <p class="text-[13px] text-text-secondary">还没有分镜脚本</p>
-          <p class="mt-1 text-[12px] text-text-muted">从剧本自动提取，或导入已有的分镜文件</p>
-        </div>
-        <div class="flex items-center gap-2">
-          <button
-            class="rounded-btn bg-accent px-4 py-2 text-[12px] font-medium text-black transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
-            :disabled="store.aiLoading"
-            @click="handleStoryboardAction('重新提取分镜脚本')"
-          >
-            {{ store.aiLoading ? '提取中...' : '从剧本提取分镜' }}
-          </button>
-          <button
-            class="rounded-btn border border-border px-4 py-2 text-[12px] text-text-secondary transition hover:border-border-light hover:text-text-primary"
-            @click="handleStoryboardAction('导入分镜脚本')"
-          >
-            导入分镜脚本
-          </button>
-        </div>
-      </div>
-
-      <div
-        v-for="scene in store.storyboardScenes"
-        :key="scene.id"
-        class="mb-5 overflow-hidden rounded-card border border-border/50 bg-bg-card shadow-card transition-all duration-200 hover:border-border/80 hover:shadow-card-hover"
-      >
-        <div class="sticky top-0 z-20 flex items-center justify-between gap-3 border-b border-border/40 bg-bg-card/95 px-4 py-3 backdrop-blur">
-          <button
-            class="group flex min-w-0 flex-1 items-center gap-3 text-left"
-            :title="isCollapsed(scene.id) ? '点击展开该场次' : '点击折叠该场次'"
-            @click="toggleScene(scene.id)"
-          >
-            <span class="flex h-6 w-6 shrink-0 items-center justify-center rounded-btn text-text-muted transition group-hover:bg-bg-hover group-hover:text-accent">
-              <svg
-                class="h-3.5 w-3.5 transition-transform duration-200"
-                :class="isCollapsed(scene.id) ? '' : 'rotate-90'"
-                fill="none" stroke="currentColor" viewBox="0 0 24 24"
-              ><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M9 5l7 7-7 7" /></svg>
-            </span>
-            <span class="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-accent text-[12px] font-bold text-black">
-              {{ scene.sceneNumber || scene.id }}
-            </span>
-            <span class="truncate text-[14px] font-medium text-text-primary" :title="scene.title">{{ scene.title }}</span>
-            <span class="shrink-0 rounded-full border border-border bg-bg-primary/60 px-2.5 py-0.5 text-micro text-text-secondary">
-              {{ scene.shots.length }} 镜
-            </span>
-            <span class="shrink-0 font-mono text-micro text-text-muted">{{ sceneDuration(scene) }}s</span>
-          </button>
-          <div class="flex shrink-0 items-center gap-1.5">
-            <span v-if="isCollapsed(scene.id)" class="text-micro text-text-muted">已折叠</span>
-            <button
-              class="flex items-center gap-1.5 rounded-btn px-2.5 py-1 text-micro text-text-muted transition hover:bg-bg-hover hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-50"
-              :disabled="store.aiLoading"
-              title="从当前剧本重新提取全部分镜"
-              @click="handleStoryboardAction('重新提取分镜脚本')"
-            >
-              <svg class="h-3 w-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" /></svg>
-              重新提取
-            </button>
-          </div>
-        </div>
-
-        <template v-if="!isCollapsed(scene.id)">
-          <div class="sticky top-[53px] z-10 mx-4 mb-1 mt-2 overflow-hidden rounded-panel border border-border/40 bg-bg-secondary/95 shadow-inset backdrop-blur">
-            <div class="grid grid-cols-[52px_200px_minmax(280px,1fr)_156px_156px_156px_56px] items-center gap-3 px-4 py-2.5 text-micro font-medium text-text-muted">
-            <span>镜头</span>
-            <span>美术资产</span>
-            <span>画面描述 / AI 提示词</span>
-            <span class="text-center">分镜图</span>
-            <span class="text-center" title="本镜结束画面（由 final_frame 出图），供下一镜对齐接缝">尾帧锚</span>
-            <span class="text-center">站位图</span>
-            <span class="text-center">时长</span>
-            </div>
-          </div>
-
-          <ShotRow
-            v-for="(shot, idx) in scene.shots"
-            :key="shot.id"
-            :shot="shot"
-            :index="idx"
-            :show-video="false"
-            :highlighted="highlightedShot === String(shot.shotNumber || '')"
-          />
-        </template>
-      </div>
-    </div>
-
-    <ImportStoryboardDialog
-      v-model="showImportDialog"
-      :episode-id="store.currentEpisodeId"
-      @imported="handleStoryboardImported"
+  <div ref="pageRef" class="sb-workbench sb-page">
+    <StoryboardToolbar
+      :issue-count="qc.issueCount.value"
+      :scanning="qc.contractScanning.value"
+      :has-shots="store.totalShots > 0"
+      :scene-count="sceneCount"
+      :segment-count="segmentCount"
+      :shot-count="totalShotCount"
+      :duration-sum="totalDurationSum"
+      :produced-count="producedSegmentCount"
+      :playing-all="playingAll"
+      :confirming="confirming"
+      :clearing="clearing"
+      @open-qc="activeModal = 'qc'"
+      @toggle-play-all="togglePlayAll"
+      @reextract="reextract"
+      @import="activeModal = 'import'"
+      @clear="clearStoryboardAction"
+      @confirm-only="confirmOnly"
+      @confirm-enter="goVideo()"
+      @go-video="goVideo()"
     />
 
-    <div class="shrink-0 px-6 py-4">
-      <div class="flex items-center justify-between gap-4 rounded-panel border border-border/50 bg-bg-secondary px-5 py-3 shadow-card">
-        <div class="flex min-w-0 items-center gap-2 text-[12px] text-text-muted">
-          <svg class="h-3.5 w-3.5 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>
-          <span class="truncate">分镜确认后将作为短片合成的输入，镜头顺序与时长将影响最终成片</span>
-        </div>
-        <button
-          :disabled="store.aiLoading || !store.totalShots"
-          class="group flex shrink-0 items-center gap-2 rounded-btn bg-accent px-5 py-2 text-[13px] font-medium text-black transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-40"
-          @click="goNext"
-        >
-          <span>{{ store.aiLoading ? '分镜生成中...' : (store.storyboardConfirmed ? '进入短片创作' : '确认分镜并进入短片创作') }}</span>
-          <svg class="h-4 w-4 transition group-hover:translate-x-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M13 7l5 5m0 0l-5 5m5-5H6" />
-          </svg>
+    <!-- 条件细横幅（默认单行 28px；提醒列表点击展开为浮层，不吃工作区高度） -->
+    <div v-if="store.storyboardStale || storyboardAlerts.length" class="alert-strip">
+      <template v-if="store.storyboardStale">
+        <span>⚠ 剧本已修改，当前分镜基于旧剧本生成，镜头内容可能与新剧本不符。</span>
+        <button type="button" class="btn btn-primary btn-xs" style="height:20px;padding:0 8px;font-size:10.5px" :disabled="store.aiLoading" @click="reextract">{{ store.aiLoading ? '生成中…' : '重新生成分镜' }}</button>
+      </template>
+      <template v-if="storyboardAlerts.length">
+        <button type="button" class="link" @click="alertsOpen = !alertsOpen">
+          分镜有 {{ storyboardAlerts.length }} 条提醒{{ storyboardAlertLabels ? `（${storyboardAlertLabels}）` : '' }} {{ alertsOpen ? '▴ 收起' : '▾ 查看与处置' }}
         </button>
+        <span style="color:var(--text-3);font-size:10.5px">「处置」只表示已知悉，不会改动分镜</span>
+      </template>
+
+      <div v-if="alertsOpen && storyboardAlerts.length" class="alert-pop">
+        <ul>
+          <li v-for="a in storyboardAlerts" :key="a.id">
+            <span class="stag" style="flex-shrink:0">{{ alertSourceLabel(a.source) }}<template v-if="Number(a.occurrences) > 1"> ×{{ a.occurrences }}</template></span>
+            <span style="flex:1;min-width:0">{{ a.message }}</span>
+            <button type="button" class="mini-btn" style="height:22px;flex-shrink:0" @click="dismissStoryboardAlert(a)">处置</button>
+          </li>
+        </ul>
       </div>
     </div>
+    <div v-if="store.sbProgress || (store.aiLoading && store.aiProgressMessage)" class="shrink-0 px-3 pt-1.5">
+      <SbProgressBar v-if="store.sbProgress" :progress="store.sbProgress" />
+      <div v-else class="text-xs text-info">{{ store.aiProgressMessage }}</div>
+    </div>
+    <div v-if="stageError" class="alert-strip" style="background:rgba(240,101,95,0.08);border-color:rgba(240,101,95,0.25);color:#FF9B95">
+      <span>参考包/中文稿数据加载失败：{{ stageError }}</span>
+      <button type="button" class="link" @click="loadStageContext">重试</button>
+    </div>
+
+    <!-- 三栏工作区 -->
+    <div class="workspace">
+      <StoryboardLeftRail
+        :items="flatSegments"
+        :selected-segment-id="selectedItem?.segId ?? null"
+        :jobs-by-seg="jobsBySegSummary"
+        :stage-segments="stageContext.segments"
+        @select="(segId) => selectSegment(segId, { manual: true })"
+      />
+
+      <!-- 中栏 -->
+      <main class="center-stage">
+        <template v-if="selectedItem">
+          <StoryboardStage
+            ref="stageRef"
+            :item="selectedItem"
+            :all-items="flatSegments"
+            :jobs="curSegJobs"
+            :seg-ctx="curSegCtx"
+            :viewing-job-id="viewingJobId"
+            :selected-shot-id="selectedShotId"
+            :playing-all="playingAll"
+            @update:viewing-job-id="(id) => { viewingJobId = id }"
+            @update:selected-shot-id="(id) => { selectedShotId = id }"
+            @select-segment="(segId, opts) => selectSegment(segId, { manual: !opts?.autoPlay })"
+            @toggle-play-all="togglePlayAll"
+            @go-video="goVideo()"
+            @open-sound="openSoundModal()"
+            @open-review="activeModal = 'review'"
+            @seek-prompt-shot="(idx) => promptPanelRef?.scrollToShotBlock?.(idx)"
+          />
+
+          <StoryboardShotList
+            ref="shotListRef"
+            :item="selectedItem"
+            :seg-ctx="curSegCtx"
+            :selected-shot-id="selectedShotId"
+            :tokenizer="tokenizer"
+            :errors-by-shot="errorsByShot"
+            :warnings-by-shot="warningsByShot"
+            @select-shot="selectShotFromCard"
+            @open-duration="handleDurationAsk"
+            @open-timing="(sh) => openShotModal('timing', sh)"
+            @open-edit="(sh) => openShotModal('edit', sh)"
+            @open-position="openPositionFor"
+            @open-regen="(sh) => openShotModal('regen', sh)"
+            @open-versions="(sh) => openShotModal('versions', sh)"
+            @open-ref="openRefLightbox"
+            @locate-tag="(t) => promptPanelRef?.locateTag?.(t)"
+            @open-sound="openSoundModal()"
+            @saved="refreshAfterWrite"
+          />
+        </template>
+
+        <!-- 空分镜态 -->
+        <div v-else class="flex flex-1 flex-col items-center justify-center gap-4" style="background:var(--bg-center)">
+          <div style="font-size:15px;color:var(--text-2);font-weight:500">还没有分镜脚本</div>
+          <div style="font-size:12px;color:var(--text-3)">从剧本自动提取，或导入已有的分镜文件</div>
+          <div style="display:flex;gap:8px">
+            <button type="button" class="btn btn-primary" :disabled="store.aiLoading" @click="reextract">{{ store.aiLoading ? '提取中…' : '从剧本提取分镜' }}</button>
+            <button type="button" class="btn btn-line" @click="activeModal = 'import'">导入分镜脚本</button>
+          </div>
+        </div>
+      </main>
+
+      <StoryboardPromptPanel
+        ref="promptPanelRef"
+        :item="selectedItem"
+        :seg-ctx="curSegCtx"
+        :viewing-job="curViewingJob"
+        :current-job="curCurrentJob"
+        :viewing-job-id="viewingJobId"
+        :selected-shot-id="selectedShotId"
+        @select-shot-index="(idx) => { const sh = selectedItem?.shots?.[idx]; if (sh) { selectedShotId = sh.id; stageRef?.seekToShot?.(idx, false) } }"
+        @open-compare="activeModal = 'compare'"
+      />
+    </div>
+
+    <!-- 导入弹窗（v-model 兼容） -->
+    <ImportStoryboardDialog v-model="showImportModel" :episode-id="store.currentEpisodeId" @imported="handleStoryboardImported" />
+
+    <!-- 单镜业务弹窗 -->
+    <ShotEditDialog
+      v-if="activeModal === 'edit' && targetShot"
+      :shot="targetShot"
+      :episode-id="store.currentEpisodeId"
+      :index-in-seg="targetItemMeta.indexInSeg"
+      @close="activeModal = null"
+      @saved="onDialogSaved"
+      @open-timing="(sh) => { timingStartMode = ''; openShotModal('timing', sh) }"
+      @open-state="(sh) => openShotModal('state', sh)"
+    />
+    <ShotDurationDialog
+      v-if="activeModal === 'duration' && targetShot"
+      :shot="targetShot"
+      :episode-id="store.currentEpisodeId"
+      :index-in-seg="targetItemMeta.indexInSeg"
+      @close="activeModal = null"
+      @saved="onDialogSaved"
+      @open-timing="(sh) => { timingStartMode = 'plan'; openShotModal('timing', sh) }"
+    />
+    <ShotTimingDialog
+      v-if="activeModal === 'timing' && targetShot"
+      :key="targetShot.id + '-' + targetShot.version + '-' + timingStartMode"
+      :shot="targetShot"
+      :episode-id="store.currentEpisodeId"
+      :start-mode="timingStartMode"
+      @close="activeModal = null"
+      @saved="onTimingSaved"
+      @switch-to-duration="onTimingSwitchDuration"
+    />
+    <ShotPositionDialog
+      v-if="activeModal === 'position' && targetShot"
+      :key="targetShot.id"
+      :shot="targetShot"
+      :episode-id="store.currentEpisodeId"
+      :index-in-seg="targetItemMeta.indexInSeg"
+      :is-seg-head="targetItemMeta.isSegHead"
+      :prev-shot="targetItemMeta.prevShot"
+      :scene="targetScene"
+      :qc-errors="curQcErrorsForTarget"
+      :qc-warnings="curQcWarningsForTarget"
+      @close="activeModal = null"
+      @saved="onDialogSaved"
+      @open-state="(sh) => openShotModal('state', sh)"
+      @open-sound="openSoundForTargetShot"
+      @switch-shot="switchPositionShot"
+      @open-timing="(sh) => { timingStartMode = ''; openShotModal('timing', sh) }"
+    />
+    <ShotRegenDialog
+      v-if="activeModal === 'regen' && targetShot"
+      :shot="targetShot"
+      :index-in-seg="targetItemMeta.indexInSeg"
+      @close="activeModal = null"
+      @saved="refreshAfterWrite"
+    />
+    <ShotVersionsDialog
+      v-if="activeModal === 'versions' && targetShot"
+      :shot="targetShot"
+      :episode-id="store.currentEpisodeId"
+      :index-in-seg="targetItemMeta.indexInSeg"
+      @close="activeModal = null"
+      @saved="refreshAfterWrite"
+    />
+    <SegmentSoundDialog
+      v-if="activeModal === 'sound' && soundModalItem"
+      :key="soundModalItem.key"
+      :item="soundModalItem"
+      :episode-id="store.currentEpisodeId"
+      @close="activeModal = null"
+      @saved="onSoundSaved"
+    />
+    <ScriptCompareDialog
+      v-if="activeModal === 'compare' && selectedItem"
+      :item="selectedItem"
+      :script-text="currentScriptText"
+      :tokenizer="tokenizer"
+      :selected-shot-id="selectedShotId"
+      @close="activeModal = null"
+      @select-shot="(sh) => { selectShotFromCard(sh, { seek: true }) }"
+    />
+    <RefLightboxModal
+      v-if="activeModal === 'lightbox' && activeRefItem"
+      :ref-item="activeRefItem"
+      :seg-shots="selectedItem?.shots || []"
+      @close="activeModal = null"
+      @locate-tag="locateInPromptFromModal"
+      @select-shot-index="(idx) => { activeModal = null; const sh = selectedItem?.shots?.[idx]; if (sh) selectShotFromCard(sh) }"
+    />
+    <StoryboardQcDialog
+      v-if="activeModal === 'qc'"
+      :qc="qc"
+      @close="activeModal = null"
+      @locate-shot="locateShotById"
+    />
+    <ConfirmFailDialog
+      v-if="activeModal === 'confirmFail'"
+      :message="confirmError"
+      :errors="confirmErrors"
+      :resolve-shot-id="qc.resolveShotId"
+      @close="activeModal = null"
+      @locate-shot="locateShotById"
+    />
+
+    <!-- 原样复用的现有弹窗（非 Teleport 组件，用高层级容器包住避免层级被工作台弹窗盖住） -->
+    <Teleport v-if="activeModal === 'state' && targetShot" to="body">
+      <div class="fixed inset-0 z-[260]">
+        <ShotStateDialog :shot="targetShot" :scene="targetScene" @close="activeModal = null" @saved="onStateSaved" />
+      </div>
+    </Teleport>
+    <Teleport v-if="activeModal === 'review' && selectedItem?.segId" to="body">
+      <div class="fixed inset-0 z-[260]">
+        <SegmentVideoReviewDialog :episode-id="store.currentEpisodeId" :segment-id="selectedItem.segId" @close="activeModal = null" @saved="async () => { await refreshAfterWrite(); activeModal = null }" />
+      </div>
+    </Teleport>
   </div>
 </template>

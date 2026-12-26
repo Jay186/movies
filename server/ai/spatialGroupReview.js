@@ -33,8 +33,10 @@ const MEMBERS_SQL = `
   WHERE sa.episode_id = ? AND sa.spatial_group = ?
   ORDER BY s.scene_number ASC, s.id ASC`
 
-const SYNC_REP_LEFT_GROUP = `(SELECT COUNT(*) FROM scene_analysis sa2 WHERE sa2.episode_id = spatial_group_review.episode_id AND sa2.spatial_group = spatial_group_review.spatial_group AND sa2.scene_id = spatial_group_review.rep_scene_id) = 0`
 const SYNC_SOLO_GROWN = `spatial_group_review.status = '${REVIEW_STATUS.SKIPPED}' AND (SELECT COUNT(*) FROM scene_analysis sa3 WHERE sa3.episode_id = spatial_group_review.episode_id AND sa3.spatial_group = spatial_group_review.spatial_group) > 1`
+// 代表场景变化（换场景/场景重建后 id 变化）不等于基准失效：基准是这个「空间组」的图，
+// 与哪一场当代表无关。此前这里会把 review 重置成 pending + 清空 baseline，却不删锚——
+// 于是界面说「没定参考图」、出图却仍在注入旧锚（ep41 实证）。只保留 solo→多成员的失效重置。
 const SYNC_DEFAULT_SQL = `
   INSERT INTO spatial_group_review (episode_id, spatial_group, rep_scene_id, rep_scene_number, status)
   VALUES (?, ?, ?, ?, '${REVIEW_STATUS.PENDING}')
@@ -42,16 +44,8 @@ const SYNC_DEFAULT_SQL = `
     rep_scene_id = excluded.rep_scene_id,
     rep_scene_number = excluded.rep_scene_number,
     status = CASE WHEN (${SYNC_SOLO_GROWN})
-                   THEN '${REVIEW_STATUS.PENDING}'
-                   WHEN spatial_group_review.status IN ('${REVIEW_STATUS.CONFIRMED}', '${REVIEW_STATUS.SKIPPED}')
-                     AND spatial_group_review.rep_scene_id != excluded.rep_scene_id
-                     AND ${SYNC_REP_LEFT_GROUP}
                    THEN '${REVIEW_STATUS.PENDING}' ELSE spatial_group_review.status END,
     baseline_image_url = CASE WHEN (${SYNC_SOLO_GROWN})
-                   THEN ''
-                   WHEN spatial_group_review.status IN ('${REVIEW_STATUS.CONFIRMED}', '${REVIEW_STATUS.SKIPPED}')
-                     AND spatial_group_review.rep_scene_id != excluded.rep_scene_id
-                     AND ${SYNC_REP_LEFT_GROUP}
                    THEN '' ELSE spatial_group_review.baseline_image_url END,
     updated_at = CURRENT_TIMESTAMP`
 
@@ -112,6 +106,7 @@ export function createSpatialGroupReview(deps) {
     getLayoutAnchor = null,
     layoutMaterialsForGroup = null,
     fingerprintOfMaterials = null,
+    reconcileAnchors = null,
   } = deps || {}
 
   // 锚点表（出图读）与 review 状态（界面读）是同一份基准的两处落点，必须同生共死。
@@ -143,6 +138,18 @@ export function createSpatialGroupReview(deps) {
       ])
     }
 
+    // 锚与分组对账：组名被重析/对账改过之后，把旧组名的基准锚迁到场景当前所属组
+    // （同类历史基准合并成一条），并保证「review 非 confirmed 的组不留锚」。
+    // 必须在统计 pending 之前跑，否则界面与出图会各说各话。
+    let anchors = { migrated: 0, dropped: 0, unconfirmed: 0 }
+    if (typeof reconcileAnchors === 'function' && groups.length > 0) {
+      try {
+        anchors = reconcileAnchors(episodeId) || anchors
+      } catch (e) {
+        console.warn('[spatialGroupReview] 锚对账失败（降级为原样）:', e.message)
+      }
+    }
+
     let cleaned = 0
     if (groups.length > 0) {
       const liveGroupNames = new Set(groups.map((g) => g.spatial_group))
@@ -170,7 +177,7 @@ export function createSpatialGroupReview(deps) {
       const r = liveMap.get(g.spatial_group)
       return !r || r.status === REVIEW_STATUS.PENDING
     }).length
-    return { total: groups.length, pending, created, cleaned }
+    return { total: groups.length, pending, created, cleaned, anchors }
   }
 
   async function getSpatialGroupReviewStatus(episodeId) {
@@ -297,7 +304,9 @@ export function createSpatialGroupReview(deps) {
       'SELECT 1 FROM scene_analysis WHERE episode_id = ? AND spatial_group = ? LIMIT 1',
       [episodeId, group]
     )
-    if (!grpRow) throw HttpError(404, 'group_not_found')
+    // 组已不存在（通常是重析改了组名）时只允许 clear：它是清理残留参考图的唯一入口。
+    // confirm/skip 没有作用对象，照旧 404。
+    if (!grpRow && action !== REVIEW_ACTION.CLEAR) throw HttpError(404, 'group_not_found')
     await syncSpatialGroupReview(episodeId)
 
     if (action === REVIEW_ACTION.CONFIRM) {
@@ -324,9 +333,11 @@ export function createSpatialGroupReview(deps) {
     if (action === REVIEW_ACTION.CLEAR) {
       atomically(() => {
         execute(ANCHOR_DELETE_SQL, [episodeId, group])
-        execute(REVIEW_CLEAR_SQL, [episodeId, group])
+        // 组已不存在时 review 行同样是残留：直接删，否则下次 sync 又留一条孤儿 pending。
+        if (grpRow) execute(REVIEW_CLEAR_SQL, [episodeId, group])
+        else execute('DELETE FROM spatial_group_review WHERE episode_id = ? AND spatial_group = ?', [episodeId, group])
       })
-      return { group, status: REVIEW_STATUS.PENDING, anchorImageUrl: null }
+      return { group, status: REVIEW_STATUS.PENDING, removed: !grpRow, anchorImageUrl: null }
     }
 
     atomically(() => {

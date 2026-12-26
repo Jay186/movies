@@ -17,7 +17,7 @@ const props = defineProps({
   layoutRoute: { type: String, default: 'on' },
   error: { type: String, default: '' },
 })
-const emit = defineEmits(['confirm', 'skip', 'regen-baseline', 'refresh-group', 'restore-version', 'toggle-lock', 'generate-layout', 'preview-layout', 'upload-baseline', 'delete-baseline', 'toggle-layout-ref', 'restore-layout', 'delete-layout', 'upload-layout'])
+const emit = defineEmits(['confirm', 'skip', 'regen-baseline', 'refresh-group', 'restore-version', 'toggle-lock', 'generate-layout', 'preview-layout', 'upload-baseline', 'delete-baseline', 'toggle-layout-ref', 'restore-layout', 'delete-layout', 'upload-layout', 'group-grid'])
 
 const collapsed = ref(false)
 function toggleCollapse() {
@@ -192,6 +192,14 @@ const pipelineStages = computed(() => {
       <template v-if="group.status === 'confirmed' && memberCount > 1 && !busy && !collapsed">
         <button
           class="flex h-7 items-center gap-1.5 rounded-control px-2.5 text-micro text-accent transition hover:bg-accent/12"
+          title="同源出图：这组所有视点合成一张多机位合集图一次生成、再裁切到各场景——适合同向机位变化；门内外、正反打等视点反转请改用各场景的「AI生成」逐场出图（图生图继承基准图更稳）。会覆盖组内现有场景图"
+          @click.stop="emit('group-grid')"
+        >
+          <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" stroke-width="1.8"/><rect x="14" y="3" width="7" height="7" stroke-width="1.8"/><rect x="3" y="14" width="7" height="7" stroke-width="1.8"/><rect x="14" y="14" width="7" height="7" stroke-width="1.8"/></svg>
+          同源出图
+        </button>
+        <button
+          class="flex h-7 items-center gap-1.5 rounded-control px-2.5 text-micro text-accent transition hover:bg-accent/12"
           title="并行出图：这组该出的场景（缺失＋过时）同时开画，快。走确认框选范围"
           @click.stop="emit('refresh-group', 'parallel')"
         >
@@ -223,10 +231,10 @@ const pipelineStages = computed(() => {
     >
       <svg class="mt-px h-3.5 w-3.5 shrink-0 text-warn" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v3.75m9-.75a9 9 0 11-18 0 9 9 0 0118 0zm-9 3.75h.008v.008H12v-.008z" /></svg>
       <div class="min-w-0 flex-1 text-micro leading-relaxed text-warn">
-        <span class="font-medium">这组的人审基准已失效：</span>
-        组锚 <span class="font-mono">«{{ orphanAnchor.group }}»</span> 已被确认过，但当前没有任何场次归属它
-        ——通常是 LLM 重析改变了分组所致。
-        <span class="text-warn/70">锁定这组的分组可防止它再次发生。</span>
+        <span class="font-medium">这组旧的参考图记录已失效：</span>
+        组锚 <span class="font-mono">«{{ orphanAnchor.group }}»</span> 曾被确认过，但当前没有任何场次归属它
+        ——通常是 LLM 重析改了组名所致。
+        <span class="text-warn/70">锁定当前分组可防止它再次发生。</span>
       </div>
       <button
         v-if="!locked"

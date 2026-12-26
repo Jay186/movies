@@ -1,6 +1,5 @@
 // 资产图（场景/道具/角色）画风文本过滤器。
-// 与 src/services/promptBuilder.js 中的同款逻辑是同一份实现的两份拷贝（前后端无法互相 import），
-// 修改任何一边必须同步另一边。
+// 前端（src/services/promptBuilder.js）直接 import 本文件的导出，无第二份副本。
 //
 // 用途：画风全文（style_presets.prompt）里混着多个维度的描述（人物外貌、镜头语言、背景空间、色彩材质），
 // 不同资产类型要的维度不同，直接整段拼进提示词会互相打架：
@@ -8,8 +7,8 @@
 //   - 角色三视图：剔除环境/镜头维度（纯白背景标准站姿，不能被镜头语言和背景空间带跑）
 // 只保留色彩/光影/材质/环境等"安全段落"与带笔触/材质锚点的句子，否定句（避免XX）保留。
 
-// 人物维度词：场景/道具图要剔除
-const CHARACTER_TERMS =
+// 人物维度词：场景/道具图要剔除（前端 buildAssetImagePrompt 的 guard 判定也直接引用本常量）
+export const CHARACTER_TERMS =
   /角色|人物|主角|配角|萌宠|宠物|动物|男孩|女孩|小孩|儿童|小人|人偶|拟人|卡通形象|表情|神态|动作|造型|服装|皮肤|肤色|发色|发型|发丝|睫毛|眉毛|腮红|瞳孔|身材|体态|眼睛|五官|头身|四肢|全身|可爱度|Q版|豆豆眼|mascot|character|person|human|animal|cute|chibi|kawaii|full.?body|face|eye/i
 
 // 环境/镜头维度词：角色三视图要剔除
@@ -18,7 +17,7 @@ const ENV_SHOT_TERMS =
 
 // 画风提示词的段落标签：长名必须排在短名之前——split 的交替捕获按顺序匹配，
 // 短名在前会把「环境关键词」截成「环境」+「关键词」，段落白名单随即失配。
-// 新增/改名只改这里（src/services/promptBuilder.js 有同款定义，需同步）。
+// 新增/改名只改这里。
 const STYLE_SECTION_LABELS = [
   '色彩关键词', '光影关键词', '材质关键词', '环境关键词', '镜头关键词', '核心描述',
   '配色', '光影', '材质', '环境', '镜头',
@@ -27,8 +26,29 @@ const STYLE_SECTION_SPLIT_RE = new RegExp(`(${STYLE_SECTION_LABELS.join('|')})[�
 
 // 场景/道具图保留的段落：色彩、光影、材质、环境
 const SCENE_SAFE_SECTIONS = ['色彩关键词', '配色', '光影关键词', '光影', '材质关键词', '材质', '环境关键词', '环境']
-// 角色图保留的段落：色彩、光影、材质、核心描述（剔除镜头与环境两段）
-const CHARACTER_SAFE_SECTIONS = ['色彩关键词', '配色', '光影关键词', '光影', '材质关键词', '材质', '核心描述']
+// 角色图保留的段落：只保留光影与核心画法描述（剔除环境、镜头、色彩配方与材质词段——
+// 色彩配方/材质词段里的「粉白/浅玫瑰粉」「柔软布料/皮革/华丽材质」会把画风固有色强加到角色服装上，
+// 违反「角色外观唯一事实源 = description」；色彩和谐由下方核心词与角色自身描述共同承担）。
+const CHARACTER_SAFE_SECTIONS = ['光影关键词', '光影', '核心描述']
+
+// 角色画风额外剔除的「服饰贵贱/服制/固定服色」维度词（仅画风文本过滤用，非业务身份判定）：
+// 画风预设里的「精致服饰、华丽材质、金红青黛」是给场景/整体氛围定的调，不能注入角色四格图去改服装。
+const CHARACTER_STYLE_DROP_TERMS =
+  /服饰|布料|面料|衣料|衣着|穿着|穿戴|华贵|华丽材质|织绣|刺绣|绣纹|纹样|补子|金红青黛|宫廷礼制|礼制|阶级秩序|权谋/i
+
+// 角色散句/核心段只放行带「画法/笔触/成像质感」锚点的句子或渲染禁项句，
+// 纯剧情气质句（如「暗涌权谋和克制表情」「贵族肖像画气质」）不进角色外观提示词。
+function filterCharacterClauses(text, splitRe) {
+  const dropRe = new RegExp(`${ENV_SHOT_TERMS.source}|${CHARACTER_TERMS.source}|${CHARACTER_STYLE_DROP_TERMS.source}`, 'i')
+  return String(text || '')
+    .split(splitRe)
+    .map((s) => s.trim().replace(/^[。；;，、]+|[。；;，、]+$/g, ''))
+    .filter((s) => {
+      if (!s || dropRe.test(s)) return false
+      return STYLE_ANCHOR_TERMS.test(s) || STYLE_NEGATIVE_CLAUSE.test(s)
+    })
+    .join('，')
+}
 
 const STYLE_AMBIENT_TERMS =
   /自然天光|天光光影|自然光|环境光|氛围|色调|色温|晨光|晨雾|黄昏|日落|日出|傍晚|夜色|夜间|白昼|光线|光照|光影|柔光|暖光|冷光|氛围感|清新|治愈|明亮|温暖|欢快|轻快|暖色|冷色|饱和|mood|atmosphere|ambient|lighting|daylight|sunset|sunrise|dusk|dawn|night|tone|warmth|coolness|saturated|vibrant|bright|warm|cheerful|pastel/i
@@ -107,7 +127,38 @@ export function extractAssetStyle(stylePrompt) {
   return extractStyleSections(stylePrompt, SCENE_SAFE_SECTIONS, CHARACTER_TERMS)
 }
 
-// 角色图：剔除环境/镜头维度
+// 角色图：只保留渲染画法（笔触/上色/光影技法），剔除环境镜头与服饰贵贱/固定服色维度。
+// 保证非空返回（兜底回风格名）：下游有 `extractCharacterStyle(s) || s` 回退，返空会把整段未过滤画风放回去。
 export function extractCharacterStyle(stylePrompt) {
-  return extractStyleSections(stylePrompt, CHARACTER_SAFE_SECTIONS, ENV_SHOT_TERMS)
+  const raw = String(stylePrompt || '').trim()
+  if (!raw) return ''
+  const fallbackLabel = raw.split(/[：:\n。]/)[0].trim().slice(0, 24) || '统一画风'
+  const src = stripMetaClauses(raw)
+  if (!src) return fallbackLabel
+  const dropRe = new RegExp(`${ENV_SHOT_TERMS.source}|${CHARACTER_TERMS.source}|${CHARACTER_STYLE_DROP_TERMS.source}`, 'i')
+  const parts = src.split(STYLE_SECTION_SPLIT_RE)
+  let joined = ''
+  if (parts.length > 1) {
+    const head = filterCharacterClauses(parts[0], /[，。；;,\n]/)
+    const kept = []
+    for (let i = 1; i < parts.length; i += 2) {
+      const label = parts[i]
+      const text = parts[i + 1] || ''
+      if (CHARACTER_SAFE_SECTIONS.includes(label)) {
+        if (label === '核心描述') {
+          // 核心描述混有题材气质句时按散句过滤；纯风格短语（如「宫斗权谋冷峻风格」）直接保留。
+          const cleanText = text.trim().replace(/[。；;]+$/, '')
+          const t = filterCharacterClauses(text, /[，。；;,\n]/) || (cleanText.length <= 24 ? cleanText : '')
+          if (t) kept.push(t)
+        } else {
+          const t = filterSectionClauses(text, dropRe)
+          if (t) kept.push(t)
+        }
+      }
+    }
+    joined = [head, ...kept].filter(Boolean).join('，')
+  } else {
+    joined = filterCharacterClauses(src, /[，。；;,\n]/)
+  }
+  return joined.trim() || fallbackLabel
 }

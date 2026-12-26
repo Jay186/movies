@@ -4,6 +4,7 @@ import path from 'path'
 import { query } from '../db.js'
 import { recordAlert } from './alerts.js'
 import { serverDir } from '../paths.js'
+import { assetNameKey } from './shared.js'
 
 const SNAPSHOT_DIR = process.env.EXTRACT_SNAPSHOT_DIR
   ? path.resolve(process.env.EXTRACT_SNAPSHOT_DIR)
@@ -13,6 +14,8 @@ const SNAPSHOT_KEEP = 10
 const TABLE_META = {
   characters: {
     key: 'name',
+    // anti_drift/design_system 已于 2026-11-05 全链路下线（与外观描述双事实源冲突），
+    // 移出保护清单——不再写、不再比对。
     protected: ['role', 'description', 'appearance', 'image_url', 'audio_url', 'color', 'name_en', 'description_en'],
   },
   props: {
@@ -138,16 +141,18 @@ export function computeExtractDiff({ table, oldRows = [], incoming = [] } = {}) 
   }
   const key = meta.key
 
+  // 键匹配用统一归一化口径（shared.assetNameKey）：名字只差空白/句读标点/大小写
+  // 视为同一资产，不再误判「删旧建新」。
   const oldByKey = new Map()
   for (const r of oldRows) {
-    const k = norm(r[key]).trim()
+    const k = assetNameKey(r[key])
     if (k) oldByKey.set(k, r)
   }
 
   const newKeys = new Set()
   const overwrites = []
   for (const row of incoming) {
-    const k = norm(row[key]).trim()
+    const k = assetNameKey(row[key])
     if (!k) continue
     newKeys.add(k)
     const old = oldByKey.get(k)
@@ -158,12 +163,12 @@ export function computeExtractDiff({ table, oldRows = [], incoming = [] } = {}) 
       const nv = normField(f, row[f])
       if (ov && ov !== nv) fields.push({ field: f, from: ov, to: nv })
     }
-    if (fields.length) overwrites.push({ name: k, fields })
+    if (fields.length) overwrites.push({ name: norm(row[key]).trim() || k, fields })
   }
 
   const deletions = []
   for (const [k, old] of oldByKey) {
-    if (!newKeys.has(k)) deletions.push({ name: k, row: old })
+    if (!newKeys.has(k)) deletions.push({ name: norm(old[key]).trim() || k, row: old })
   }
 
   return {
@@ -192,10 +197,10 @@ function llmStr(...vals) {
 }
 
 export function applyKeepForScenes(incoming = [], oldRows = []) {
-  const oldByTitle = new Map(oldRows.map((r) => [norm(r.title).trim(), r]))
+  const oldByTitle = new Map(oldRows.map((r) => [assetNameKey(r.title), r]))
   const patched = incoming.map((s) => {
     const name = norm(s.name || s.title).trim()
-    const old = oldByTitle.get(name)
+    const old = oldByTitle.get(assetNameKey(name))
     if (!old) return s 
     return {
       ...s,
@@ -210,9 +215,9 @@ export function applyKeepForScenes(incoming = [], oldRows = []) {
       spaceEvidence: old.space_evidence || s.spaceEvidence || s.space_evidence || '',
     }
   })
-  const have = new Set(incoming.map((s) => norm(s.name || s.title).trim()))
+  const have = new Set(incoming.map((s) => assetNameKey(s.name || s.title)))
   for (const old of oldRows) {
-    if (have.has(norm(old.title).trim())) continue
+    if (have.has(assetNameKey(old.title))) continue
     patched.push({
       name: old.title,
       description: old.summary || '',
@@ -231,10 +236,10 @@ export function applyKeepForScenes(incoming = [], oldRows = []) {
 }
 
 export function applyKeepForProps(incoming = [], oldRows = []) {
-  const oldByName = new Map(oldRows.map((r) => [norm(r.name).trim(), r]))
+  const oldByName = new Map(oldRows.map((r) => [assetNameKey(r.name), r]))
   const patched = incoming.map((p) => {
     const name = norm(p.name).trim()
-    const old = oldByName.get(name)
+    const old = oldByName.get(assetNameKey(name))
     if (!old) return p
     return {
       ...p,
@@ -245,9 +250,9 @@ export function applyKeepForProps(incoming = [], oldRows = []) {
       descriptionEn: old.description_en ?? p.descriptionEn ?? p.description_en ?? '',
     }
   })
-  const have = new Set(incoming.map((p) => norm(p.name).trim()))
+  const have = new Set(incoming.map((p) => assetNameKey(p.name)))
   for (const old of oldRows) {
-    if (have.has(norm(old.name).trim())) continue
+    if (have.has(assetNameKey(old.name))) continue
     patched.push({
       name: old.name,
       description: old.description || '',
@@ -262,10 +267,10 @@ export function applyKeepForProps(incoming = [], oldRows = []) {
 }
 
 export function applyKeepForCharacters(incoming = [], oldRows = []) {
-  const oldByName = new Map(oldRows.map((r) => [norm(r.name).trim(), r]))
+  const oldByName = new Map(oldRows.map((r) => [assetNameKey(r.name), r]))
   const patched = incoming.map((c) => {
-    const name = norm(c.name).trim()
-    const old = oldByName.get(name)
+    const name = typeof c === 'string' ? c : (c.name || '')
+    const old = oldByName.get(assetNameKey(name))
     if (!old) return c
     return {
       ...c,
@@ -279,9 +284,9 @@ export function applyKeepForCharacters(incoming = [], oldRows = []) {
       descriptionEn: old.description_en || c.descriptionEn || c.description_en || '',
     }
   })
-  const have = new Set(incoming.map((c) => norm(c.name).trim()))
+  const have = new Set(incoming.map((c) => assetNameKey(typeof c === 'string' ? c : (c.name || ''))))
   for (const old of oldRows) {
-    if (have.has(norm(old.name).trim())) continue
+    if (have.has(assetNameKey(old.name))) continue
     patched.push({
       name: old.name,
       role: old.role || '配角',

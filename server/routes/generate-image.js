@@ -1,29 +1,47 @@
 import { Router } from 'express'
-import { UPLOADS_URL_SLASH, uploadsUrl, uploadsDir } from '../paths.js'
+import { UPLOADS_URL_SLASH, uploadsUrl, uploadsDir, assetImageRelName, sceneNinegridRelName, isLiveRefUrl } from '../paths.js'
 import path from 'node:path'
 import fs from 'node:fs'
 import { createHash } from 'node:crypto'
 import { query, queryOne, execute } from '../db.js'
 
-import { buildSceneGridPrompt, buildShotGridPrompt, buildShotGridContentApp, allocateShotRefs, splitSceneGrid } from '../ai/directorRequest.js'
+import { buildSceneGridPrompt, splitSceneGrid, splitGridCells } from '../ai/directorRequest.js'
 import { insecureDownload } from '../ai/runninghub.js'
 import { assertScriptConfirmed, assertNotStale } from '../ai/guards.js'
-import { generateShotGridApp } from '../ai/rhShotGrid.js'
 import { recordAlert } from '../ai/alerts.js'
-import { resolvePropName } from '../ai/propNameMatch.js'
 import { buildAnchorRefsForScene, buildShotAnchorInjection, resolveSceneSpatialGroup, listSceneSpatialGroups, collectGroupLayoutMaterials, layoutMaterialsFingerprint, registerLayoutAnchor, getLayoutAnchor, getLayoutAnchorHistory, restoreLayoutAnchor, ensureSceneAnalysis, lockCurrentGrouping, unlockGrouping, describeGroupLocks, getLayoutRoute, setLayoutRoute, normalizeSceneGrouping } from '../ai/sceneAnchors.js'
 import { bareUrl } from '../ai/shared.js'
-import { swapSceneLightingNote, ANCHOR_PRIORITY_NOTE, buildLayoutImagePrompt } from '../ai/sceneAnchorPrompt.js'
+import { swapSceneLightingNote, ANCHOR_PRIORITY_NOTE, buildLayoutImagePrompt, buildGroupGridPrompt, groupGridLayout } from '../ai/sceneAnchorPrompt.js'
 import { isSpatialSeriesAnchor, LAYOUT_ANCHOR_TYPE, SPATIAL_ANCHOR_TYPE } from '../ai/anchorTypes.js'
-import { buildElementNote, buildSharedEnvNote, ELEMENT_NOTE_TAG, SHARED_ENV_NOTE_TAG } from '../ai/anchorTypes.js'
+import { buildElementNote, buildSharedEnvNote, ELEMENT_NOTE_TAG, SHARED_ENV_NOTE_TAG, parseElementList } from '../ai/anchorTypes.js'
+import { buildRelationNote, RELATION_NOTE_TAG, sceneRoleNeedsHighCamera, sceneFramingClause, SCENE_CAMERA_LOW_CLAUSE, SCENE_CAMERA_HIGH_CLAUSE } from '../ai/anchorTypes.js'
+import { CAMERA_SLOT_NAMES, cameraNote } from '../ai/sceneCameraMatrix.js'
 import { extractAssetStyle, extractCharacterStyle } from '../ai/assetStyleFilter.js'
+import { parseStyleSections, STYLE_SECTION_LABELS_V2 } from '../ai/styleLexicon.js'
 import { acquireSpatialGroupLock, releaseSpatialGroupLock } from '../ai/spatialGroupLock.js'
 import { generateImage, generateStoryboardImage } from '../ai/image.js'
+import { planStoryboardSheet, buildStoryboardSheetPrompt, describePlan, storyboardSheetFp } from '../ai/storyboardSheet.js'
 import { config } from '../config.js'
-import { ASSET_TYPES, ASSET_META, assetLabel, assetTable, assetDescField } from '../ai/assetTypes.js'
+import { ASSET_TYPES, ASSET_META, assetLabel, assetTable, assetDescField, sceneContextAfterMasterReplacement } from '../ai/assetTypes.js'
 import { mergeMasterIntoEpisodeCharacters, syncProjectCharacterToEpisodes } from '../characterLibrary.js'
+import { ensureCharactersEnglish } from '../ai/characterEnglish.js'
+import { correctCharacterDescriptionFromImage } from '../ai/characterVision.js'
+import { guardAssetBatch, shouldBlockAssetDesc, descGuardRejection } from '../ai/assetDescGuard.js'
 
 import { normalizeReferenceSet } from '../ai/referenceSet.js'
+import {
+  buildPlotDeductionGridPrompt,
+  describePlotGridMeta,
+  shouldPlotGridBeRequired,
+  plotGridContentFp,
+} from '../ai/plotDeductionGrid.js'
+import {
+  buildShotTextTopviewPrompt,
+  buildShotTextShotcardPrompt,
+  shouldShotTextCardBeRequired,
+  describeShotTextMeta,
+  shotTextContentFp,
+} from '../ai/shotTextCard.js'
 
 const router = Router()
 
@@ -48,7 +66,7 @@ function assetDescHash(text) {
 //               不豁免会把所有已确认组的代表全判过时，点一次智能补出 = 全集重出
 //   layout   —— 布局「无→有」升级或换版 → 过时；「有→无」降级（停用/全关）→ 豁免
 //   desc     —— 场景描述 hash 变了（只改描述不清快照，靠 hash 比对兜住）
-//   gen_context 为空（上传 / 换历史版本 / 功能上线前的存量图）＝ 用户拍板，一律不过时
+//   无 b/l/d 母版快照（上传 / 换历史版本 / 存量图，仅有 gm 也属于此类）＝ 用户拍板，一律不过时
 function judgeSceneOutdated(row, { curBaselineFp = '', baselineSourceSceneId = 0, curLayoutFp = '' } = {}) {
   const hasImage = String(row.image_url || '').trim() !== ''
   const staleReasons = []
@@ -59,13 +77,13 @@ function judgeSceneOutdated(row, { curBaselineFp = '', baselineSourceSceneId = 0
       const b = String(ctx.b ?? '')
       const l = String(ctx.l ?? '')
       const d = String(ctx.d ?? '')
-      if (b !== curBaselineFp && !(b !== '' && curBaselineFp === '') && Number(baselineSourceSceneId) !== Number(row.id)) {
+      if (Object.prototype.hasOwnProperty.call(ctx, 'b') && b !== curBaselineFp && !(b !== '' && curBaselineFp === '') && Number(baselineSourceSceneId) !== Number(row.id)) {
         staleReasons.push('baseline')
       }
-      if (l !== curLayoutFp && !(l !== '' && curLayoutFp === '')) {
+      if (Object.prototype.hasOwnProperty.call(ctx, 'l') && l !== curLayoutFp && !(l !== '' && curLayoutFp === '')) {
         staleReasons.push('layout')
       }
-      if (d !== assetDescHash(row.summary)) {
+      if (Object.prototype.hasOwnProperty.call(ctx, 'd') && d !== assetDescHash(row.summary)) {
         staleReasons.push('desc')
       }
     }
@@ -111,11 +129,36 @@ function loadStylePrompt(episodeId) {
 // 场景/道具剔除人物维度（空场景不该出现角色特征），
 // 角色剔除环境/镜头维度（纯白背景标准三视图不能被镜头语言与背景空间带跑）。
 // 过滤后为空时回退全文，避免画风约束整个丢失。
-function buildAssetStyleNote(episodeId, type) {
+// W2：结构化预设（八段式，styleLexicon.parseStyleSections 可解析）走「按资产类型选段」的
+// 统一声明策略——不再过旧过滤器（旧过滤器会把 54 字吉卜力削到 27 字，见 W2 排障报告）。
+const ASSET_TYPE_SECTIONS = {
+  // 角色只取渲染技法段：材质质感/色彩基调常含「华丽材质、皮革、金红配色」等服材与固定服色，会压过 description
+  character: ['渲染方式', '线条', '上色', '光影', '禁项'],
+  scene: ['渲染方式', '线条', '上色', '光影', '材质质感', '色彩基调', '氛围气质', '禁项'],
+  prop: ['渲染方式', '线条', '上色', '材质质感', '禁项'],
+}
+function resolveAssetStyleText(episodeId, type) {
   const full = String(loadStylePrompt(episodeId) || '').trim()
   if (!full) return ''
-  const stylePrompt = (type === 'character' ? extractCharacterStyle(full) : extractAssetStyle(full)) || full
-  return `【服务端画风约束】本资产必须统一采用以下项目画风：${stylePrompt}。线条、上色、光影、质感与该画风一致，不得偏离；画风只约束视觉表现，不改变资产的主体、结构、机位或场景语义。`
+  const sections = parseStyleSections(full)
+  if (sections) {
+    const want = ASSET_TYPE_SECTIONS[type] || STYLE_SECTION_LABELS_V2
+    return want.map((l) => (sections[l] ? `${l}：${sections[l]}` : '')).filter(Boolean).join('；')
+      || (type === 'character' ? extractCharacterStyle(full) : full)
+  }
+  return (type === 'character' ? extractCharacterStyle(full) : extractAssetStyle(full)) || full
+}
+function buildAssetStyleNote(episodeId, type) {
+  const stylePrompt = resolveAssetStyleText(episodeId, type)
+  if (!stylePrompt) return ''
+  return `【服务端画风约束】本资产必须统一采用以下项目画风：${stylePrompt}。线条、上色、光影、质感与该画风一致，不得偏离；全画面只允许这一种画风登记，禁止混搭其它渲染方式；画风只约束视觉表现，不改变资产的主体、结构、机位或场景语义。`
+}
+// 画风去重：前端 buildAssetImagePrompt 已把同一份画风文本（同一预设、同一选段口径）拼进提示词，
+// 服务端再追加就变成全段重复（实测同一段画风在一条提示词里出现 3 次，有效语义被稀释）。
+// 提示词已含该画风文本时跳过一次追加；缺失时才补（手工改过的提示词仍兜底）。
+function promptHasAssetStyle(prompt, episodeId, type) {
+  const inner = resolveAssetStyleText(episodeId, type)
+  return !!inner && String(prompt || '').includes(inner.slice(0, 24))
 }
 
 function loadGridAssets(episodeId, shots) {
@@ -144,7 +187,10 @@ async function persistRemoteAsset(url, filename) {
   if (!url || url.startsWith(UPLOADS_URL_SLASH)) return url
   try {
     const buf = await insecureDownload(url)
-    fs.writeFileSync(path.join(uploadsDir, filename), buf)
+    // filename 可含子目录（资产图/九宫格分目录落盘），写前建父目录
+    const abs = path.join(uploadsDir, filename)
+    fs.mkdirSync(path.dirname(abs), { recursive: true })
+    fs.writeFileSync(abs, buf)
     return `${uploadsUrl(filename)}`
   } catch (e) {
     console.warn(`[persistRemoteAsset] 落本地失败（${filename}），保留原 URL:`, e.message)
@@ -184,10 +230,22 @@ const SCENE_NO_PERSON_NOTE =
   '本图是场景环境空镜头，画面中禁止出现任何人物、人影、剪影或人物局部（手、脚、背影等）；' +
   '描述中若出现「站在」「眼前是」「望去」「俯视」「仰视」等以人物视角或第一人称口吻的表述，' +
   '一律只理解为对本图机位、视角与拍摄高度的说明，不得据此画出人物或任何人类形象；' +
-  '机位高度一律取观察者站立高度（约1.5至2米）的低机位，微俯视的俯角不得超过30度，' +
-  '严禁拔高为航拍、俯瞰或高空全景视角；' +
+  SCENE_CAMERA_LOW_CLAUSE +
   '画面下方三分之一的近景地面必须呈现描述中具名地面的具体形态、边界与走向' +
-  '（如平台、窄道、坡面、滩地等），禁止把碎石、冰雪、草地等材质无差别地平铺成无信息肌理。'
+  '（如平台、窄道、坡面、滩地等），禁止把碎石、冰雪、草地等材质无差别地平铺成无信息肌理；' +
+  '只搭建文字描述中明确提到的结构与物体，不得自行添加描述之外的关键人造结构或大型物体' +
+  '（如桥梁、栈道、吊桥、栅栏、建筑、雕像等）。'
+
+// 机位事实源与 promptBuilder 同源（anchorTypes.buildSceneFramingNote）：
+// 本场机位明确要求高机位（俯瞰/俯拍等）时，空镜硬约束里的「严禁俯瞰」句必须让位，
+// 否则三套机位指令互相矛盾，模型折中产出半高视角+大前景充数的构图（崖边俯瞰实证）。
+function sceneNoPersonNote(spatialRole, summary = '') {
+  // 取景构图条款（ep41 实证：门内视角把门画进前景、中景门被画成贴脸近景）——
+  // 按描述站位句式追加，与机位句同源注入，不满足句式时为空串。
+  return (sceneRoleNeedsHighCamera(spatialRole)
+    ? SCENE_NO_PERSON_NOTE.replace(SCENE_CAMERA_LOW_CLAUSE, SCENE_CAMERA_HIGH_CLAUSE)
+    : SCENE_NO_PERSON_NOTE) + sceneFramingClause(summary)
+}
 
 function buildAnchorNote(frontCount) {
   if (frontCount <= 0) return STYLE_ANCHOR_NOTE
@@ -197,17 +255,6 @@ function buildAnchorNote(frontCount) {
     `严禁继承其内容、构图、季节、天气、植被与整体色温倾向；` +
     `必须严格保留本段文字描述中的季节、气候与环境特征（如冰雪、寒冷、雾气等）。` +
     `画面内容、空间与光照以本段文字描述为准。）`
-}
-
-function isLiveRefUrl(u) {
-  const s = String(u).split(/[?#]/)[0]
-  if (!/^\/uploads\//i.test(s)) return true 
-  try {
-    const rel = decodeURIComponent(s).replace(/^\/uploads\//i, '')
-    const abs = path.resolve(uploadsDir, rel)
-    if (!abs.startsWith(path.resolve(uploadsDir) + path.sep)) return false
-    return fs.existsSync(abs)
-  } catch { return false }
 }
 
 const imageJobsInflight = new Map()
@@ -261,32 +308,6 @@ router.get('/image/inflight', (req, res) => {
     }
   }
   res.json({ jobs, assets })
-})
-
-const shotGridJobs = new Map() 
-const SHOT_GRID_FAILED_TTL_MS = 10 * 60 * 1000
-const SHOT_GRID_STALE_MS = 30 * 60 * 1000 
-router.get('/shot-grid/status', (req, res) => {
-  const now = Date.now()
-  const jobs = []
-  for (const [key, job] of shotGridJobs) {
-    if (job.state === 'running' && now - job.startedAt > SHOT_GRID_STALE_MS) {
-      shotGridJobs.delete(key)
-      continue
-    }
-    if (job.state === 'failed' && job.finishedAt && now - job.finishedAt > SHOT_GRID_FAILED_TTL_MS) {
-      shotGridJobs.delete(key)
-      continue
-    }
-    jobs.push({
-      shotId: job.shotId,
-      state: job.state,
-      startedAt: job.startedAt,
-      finishedAt: job.finishedAt || null,
-      error: job.error || null,
-    })
-  }
-  res.json({ jobs })
 })
 
 const IMAGE_TYPES = ['frame', 'blocking', 'keyframe']
@@ -470,6 +491,9 @@ router.post('/image', async (req, res) => {
           urls.push(val.url)
         } else {
           lastError = val?.error || '生成失败'
+          // 失败帧清掉旧图：首尾帧是成对消费的，留旧值会出现「新首帧 + 旧尾帧」跨代混搭，
+          // 下游无从得知两帧出自不同版生成（2026-10-25：部分失败可见化一并收口）。
+          execute(`UPDATE shots SET ${columnForIndex(i)} = '' WHERE id = ?`, [shotId])
         }
       }
       if (!dualKeyframe && !isKeyframe) {
@@ -502,6 +526,18 @@ router.post('/image', async (req, res) => {
             layoutUrl: anchorSnapshot.scene?.layout_url || '',
           } : null,
         }
+        // 部分失败可见化：成 N-1 帧也曾被当整体成功（失败原因只进 console），用户到出片
+        // 才发现锚缺。保留 success（已成帧已落库），但标 partial + 告警，当场可知该补哪帧。
+        if (urls.length < settled.length) {
+          result.partial = true
+          result.failedFrames = settled.length - urls.length
+          result.error = lastError
+          recordAlert({
+            episodeId: shot.episode_id, shotId, shotNumber: shot.shot_number ?? null,
+            source: 'imagePartial', level: 'warn',
+            message: `镜 ${shot.shot_number ?? shotId} 首尾帧出图部分失败：成功 ${urls.length}/${settled.length}（${lastError}）。已成帧已保存，失败帧已清空，请单独重出失败帧`,
+          })
+        }
       } else {
         result = { success: false, error: lastError }
       }
@@ -524,174 +560,6 @@ router.post('/image', async (req, res) => {
     res.status(err.status || 500).json({ error: err.message })
   } finally {
     imageJobsInflight.delete(jobKey)
-  }
-})
-
-router.post('/shot-grid', async (req, res) => {
-  const { shotId, provider, model } = req.body
-  if (!shotId) return res.status(400).json({ error: 'shotId 必填' })
-  const shot = queryOne('SELECT * FROM shots WHERE id = ?', [Number(shotId)])
-  if (!shot) return res.status(404).json({ error: `镜头不存在 (shotId=${shotId})` })
-  const sceneRow = queryOne('SELECT episode_id FROM storyboard_scenes WHERE id = ?', [shot.storyboard_scene_id])
-  if (!sceneRow) return res.status(404).json({ error: '镜头所属场次不存在' })
-  const episodeId = sceneRow.episode_id
-  const shotGridJobKey = Number(shotId)
-  const existingGridJob = shotGridJobs.get(shotGridJobKey)
-  if (existingGridJob?.state === 'running' && Date.now() - existingGridJob.startedAt <= SHOT_GRID_STALE_MS) {
-    return res.status(409).json({ error: '该镜头正在出四宫格，请等待完成后再试' })
-  }
-  shotGridJobs.set(shotGridJobKey, { state: 'running', shotId: shotGridJobKey, startedAt: Date.now() })
-
-  try {
-    const stylePrompt = loadStylePrompt(episodeId)
-    const { boundChars, charRows, sceneRow, sceneRows, refs } = loadGridAssets(episodeId, [shot])
-
-    // —— 空间一致性注入（与 /image 同源）：按镜头场景取已确认人审基准图与启用中的布局图。
-    // 基准图替换场景参考图（服务端优先）、布局图按预算追加、锚注记拼进提示词；
-    // 任何异常降级为原 refs 照旧出图，快照记 degraded，不阻塞产能。
-    let anchorSnapshot = null
-    let anchorInjection = null
-    try {
-      anchorInjection = await buildShotAnchorInjection({ episodeId, sceneNames: parseNames(shot.scene_assets) })
-      if (anchorInjection.snapshot) {
-        anchorSnapshot = anchorInjection.snapshot
-        anchorSnapshot.budget = {
-          used: (anchorInjection.baselineUrl ? 1 : 0) + (anchorInjection.layoutUrl ? 1 : 0),
-          max: MAX_SHOT_ANCHOR_REFS,
-        }
-      } else {
-        // 场景未命中场景表：如实记"无锚"，分镜页面板明示"本图仅凭文字描述生成"
-        anchorSnapshot = { version: 1, generated_at: new Date().toISOString(), scene: null }
-      }
-    } catch (e) {
-      console.warn('[/generate/shot-grid] 空间锚注入失败（降级为原 refs）:', e.message)
-      anchorSnapshot = { version: 1, generated_at: new Date().toISOString(), degraded: true, reason: String(e.message || '') }
-      anchorInjection = null
-    }
-    const anchorNotes = buildAnchorPromptNotes(anchorInjection)
-
-    const promptResult = buildShotGridPrompt(shot, stylePrompt, boundChars, sceneRow)
-    let prompt = promptResult.prompt + anchorNotes
-    if (promptResult.warnings?.length) console.warn('[/generate/shot-grid] 降级警告:', promptResult.warnings)
-    console.log('[/generate/shot-grid] start', { shotId, refs: refs.length, scene: sceneRow?.title || null, anchor: anchorInjection?.sceneTitle || null, promptLength: prompt.length })
-
-    const rawProvider = provider || model || ''
-    let result
-    if (rawProvider === 'runninghub') {
-      const propNames = parseNames(shot.prop_assets)
-      const allPropRows = query('SELECT id, name, image_url FROM props WHERE episode_id = ?', [episodeId])
-      const propRows = []
-      if (propNames.length) {
-        const allPropNames = allPropRows.map((r) => r.name)
-        for (const pn of propNames) {
-          const matched = resolvePropName(pn, allPropNames)
-          if (!matched) {
-            recordAlert({
-              episodeId, shotId, shotNumber: shot.shot_number || '', source: 'propName', level: 'warn',
-              message: `镜 ${shot.shot_number || shotId} 的道具「${pn}」在道具表中无对应项（多趟 LLM 命名不一致），四宫格无该道具参考图；请在设定页核对道具名`,
-              detail: JSON.stringify({ raw: pn, candidates: allPropNames }).slice(0, 2000),
-            })
-            continue
-          }
-          const row = allPropRows.find((r) => r.name === matched)
-          if (row && !propRows.some((r) => r.id === row.id)) propRows.push(row)
-        }
-      }
-      let sceneRowsMatched = sceneRows.filter((s) => parseNames(shot.scene_assets).includes(s.title) && s.image_url)
-      // 命中锚时：该场景参考行换成已确认基准图（参考行缺失则补一行），
-      // 布局图作为额外场景参考行并入（预算内，超预算让位）。
-      const anchorTitle = anchorInjection?.sceneTitle || ''
-      if (anchorInjection?.baselineUrl) {
-        const hitIdx = sceneRowsMatched.findIndex((s) => s.title === anchorTitle)
-        if (hitIdx >= 0) sceneRowsMatched[hitIdx] = { ...sceneRowsMatched[hitIdx], image_url: anchorInjection.baselineUrl }
-        else sceneRowsMatched.push({ title: anchorTitle, image_url: anchorInjection.baselineUrl })
-        if (anchorInjection.layoutUrl && MAX_SHOT_ANCHOR_REFS >= 2) {
-          sceneRowsMatched.push({ title: `${anchorTitle}布局示意`, image_url: anchorInjection.layoutUrl })
-        }
-      }
-      const slotsCount = Object.keys(config.runninghub.nodeMap.shotGridApp).filter((k) => /^image\d+$/.test(k)).length
-      const refs = allocateShotRefs({
-        charRows: charRows.filter((c) => c.image_url),
-        sceneRows: sceneRowsMatched,
-        propRows: propRows.filter((p) => p.image_url),
-        slots: slotsCount,
-        fill: false,
-      })
-      console.log('[/generate/shot-grid] runninghub refs:', refs.map((r) => `${r.slot ? '#' + r.slot : 'x(' + r.type + ')'}${r.name}`).join(' '))
-      const rhChars = charRows.slice(0, 9)
-      // 基准图/布局图的角色说明拼进 content（锚提示/要素/环境注记已在 prompt 侧拼过，这里补参考图语义）
-      const anchorRefNote = anchorInjection?.baselineUrl
-        ? `\n（注意：@${anchorTitle || '本场景'}的场景参考图为已确认基准图，必须严格保持同一空间结构、地标物体、色调与光影氛围。${
-            anchorInjection.layoutUrl && MAX_SHOT_ANCHOR_REFS >= 2
-              ? `@${anchorTitle || '本场景'}布局示意 为俯视布局示意图，仅用于锁定空间位置关系与物体相对方位，不代表实际视角与光影。`
-              : ''
-          }）`
-        : ''
-      const content = buildShotGridContentApp({ shot, charRows: rhChars, sceneRow, propRows, refs, stylePrompt }) + anchorRefNote + anchorNotes
-      result = await generateShotGridApp({
-        prompt: content,
-        refs,
-        usageContext: { episodeId, task: 'shot-grid', frames: 1 },
-        aspectRatio: String(req.body.aspectRatio || '').split(' ')[0] || undefined,
-      })
-      console.log('[/generate/shot-grid] runninghub result:', result)
-    } else {
-      // 本地分支：命中锚时场景参考图替换为已确认基准图（服务端优先），布局图按预算追加
-      let localRefs = refs
-      if (anchorInjection?.baselineUrl) {
-        localRefs = [...refs]
-        const sceneIdx = sceneRow?.image_url ? localRefs.indexOf(sceneRow.image_url) : -1
-        if (sceneIdx >= 0) localRefs[sceneIdx] = anchorInjection.baselineUrl
-        else localRefs.push(anchorInjection.baselineUrl)
-        prompt += `\n（注意：@${anchorInjection.sceneTitle || '本场景'}的场景参考图为已确认基准图，必须严格保持同一空间结构、地标物体、色调与光影氛围。）`
-        if (anchorInjection.layoutUrl && MAX_SHOT_ANCHOR_REFS >= 2) {
-          localRefs.push(anchorInjection.layoutUrl)
-          prompt += `\n（注意：@${anchorInjection.sceneTitle || '本场景'}的布局示意图（俯视）仅用于锁定空间位置关系与物体相对方位，不代表实际视角与光影。）`
-        }
-      }
-      result = await generateStoryboardImage(prompt, localRefs, {
-        filename: `shot_${shotId}_grid_${Date.now()}.png`,
-        provider,
-        model: model || undefined,
-        size: '1:1',
-      })
-    }
-    if (promptResult.warnings?.length) result.warnings = promptResult.warnings
-    if (result.success && result.url) {
-      const storedUrl = await persistRemoteAsset(result.url, `shot_${shotId}_grid_${Date.now()}.png`)
-      execute('UPDATE shots SET frame_url = ? WHERE id = ?', [storedUrl, shot.id])
-      result.url = storedUrl
-      result.gridImageUrl = storedUrl
-      // 出图依据快照落库（有锚/无锚/降级如实记录），供分镜页锚徽标与依据面板展示
-      if (anchorSnapshot) {
-        execute('UPDATE shots SET anchor_refs_snapshot = ? WHERE id = ?', [JSON.stringify(anchorSnapshot), shot.id])
-        result.anchor = {
-          anchored: Boolean(anchorSnapshot.scene?.baseline_url),
-          degraded: Boolean(anchorSnapshot.degraded),
-          baselineUrl: anchorSnapshot.scene?.baseline_url || '',
-          layoutUrl: anchorSnapshot.scene?.layout_url || '',
-        }
-      }
-      console.log('[/generate/shot-grid] saved frame_url for shot', shotId)
-    }
-    if (result?.success) {
-      shotGridJobs.delete(shotGridJobKey)
-    } else {
-      shotGridJobs.set(shotGridJobKey, {
-        state: 'failed', shotId: shotGridJobKey,
-        startedAt: shotGridJobs.get(shotGridJobKey)?.startedAt || Date.now(),
-        finishedAt: Date.now(), error: result?.error || '生成失败',
-      })
-    }
-    res.json(result)
-  } catch (err) {
-    console.error('[/generate/shot-grid] error:', err)
-    shotGridJobs.set(shotGridJobKey, {
-      state: 'failed', shotId: shotGridJobKey,
-      startedAt: shotGridJobs.get(shotGridJobKey)?.startedAt || Date.now(),
-      finishedAt: Date.now(), error: err.message,
-    })
-    res.status(err.status || 500).json({ error: err.message })
   }
 })
 
@@ -740,6 +608,278 @@ router.post('/scene-grid', async (req, res) => {
   }
 })
 
+// 故事板面板链（Skill sd-storyboard-engine storyboard-sheet-template 的平台移植）
+// 一段 = 一张 N 格 CLEAN_GRID 图：面板数由动作拍点决定（不机械凑 9 格），每格只搬运
+// 文字分镜已有的景别/机位/站位/动作，故事板不新造镜头；画面禁一切文字。
+// dryRun=true 只返回规划与提示词、不调模型不计费——格数与相位先给人审，再决定出图。
+router.post('/storyboard-sheet', async (req, res) => {
+  const { segmentId, provider, model, dryRun } = req.body || {}
+  if (!segmentId) return res.status(400).json({ error: 'segmentId 必填' })
+  const segment = queryOne('SELECT * FROM segments WHERE id = ?', [Number(segmentId)])
+  if (!segment) return res.status(404).json({ error: `段不存在 (segmentId=${segmentId})` })
+  const scene = queryOne('SELECT * FROM storyboard_scenes WHERE id = ?', [segment.storyboard_scene_id])
+  if (!scene) return res.status(404).json({ error: '段所属场次不存在' })
+  const episodeId = scene.episode_id
+  const shots = query('SELECT * FROM shots WHERE segment_id = ? ORDER BY start_time, id', [segment.id])
+  if (!shots.length) return res.status(400).json({ error: '该段没有镜头，无法生成故事板' })
+
+  try {
+    assertScriptConfirmed(episodeId)
+    assertNotStale(episodeId, 'assets')
+  } catch (err) {
+    return res.status(err.status || 400).json({ error: err.message })
+  }
+
+  try {
+    const isCombat = shots.some((s) => Number(s.is_combat) === 1)
+    const plan = planStoryboardSheet(shots, { isCombat })
+    const { boundChars, sceneRow, refs } = loadGridAssets(episodeId, shots)
+    const stylePrompt = loadStylePrompt(episodeId)
+    const castLock = boundChars
+      // 去掉 description 尾部的句号/分号：这些是资产描述自己的断句，拼进「；」分隔的
+      // 锁定行会出现「。；」这种半截标点，读起来像提示词被截断。
+      .map((c) => `${c.name}：${String(c.description || '').trim().replace(/[。；;]\s*$/, '')}`)
+      .filter((s) => !s.endsWith('：'))
+      .join('；')
+    const prompt = buildStoryboardSheetPrompt(plan, {
+      sceneName: sceneRow?.title || scene.title || '',
+      stylePrompt,
+      castLock,
+      sceneLock: String(sceneRow?.summary || '').trim(),
+    })
+    const meta = {
+      ...describePlan(plan),
+      at: new Date().toISOString(),
+      isCombat,
+      shotCount: shots.length,
+      promptLength: prompt.length,
+      // 内容指纹：分镜改到"影响画面"的字段后，GET /episodes/:id 会据此标「故事板已过时」。
+      // 不含声景/配乐（改音乐不需要重画面板图）。
+      contentFp: storyboardSheetFp(shots),
+    }
+    if (dryRun) {
+      return res.json({ success: true, dryRun: true, plan: meta, prompt })
+    }
+
+    const filename = `storyboard_sheet_seg_${segment.id}_${Date.now()}.png`
+    const result = await generateStoryboardImage(prompt, refs.filter(Boolean), {
+      filename,
+      provider,
+      model: model || undefined,
+      // 尺寸走像素档而不是 '16:9'：gpt-image 系不接受比例字符串，传了会回落默认方形
+      // （实测：'16:9' → 出方形竖排图）。assetSize 是平台既有的横版档。
+      size: config.image?.zikl?.assetSize || '1536x1024',
+      usageContext: { episodeId, task: `storyboard-sheet-${segment.id}` },
+    })
+    if (result.success && result.url) {
+      const storedUrl = await persistRemoteAsset(result.url, filename)
+      execute('UPDATE segments SET storyboard_sheet_url = ?, storyboard_sheet_meta = ? WHERE id = ?', [
+        storedUrl,
+        JSON.stringify(meta),
+        segment.id,
+      ])
+      result.url = storedUrl
+      result.storyboardSheetUrl = storedUrl
+      console.log(`[/generate/storyboard-sheet] seg ${segment.id} 落库：${meta.gridCount} 格 ${meta.layout}`)
+    }
+    res.json({ success: result.success === true, plan: meta, prompt, ...result })
+  } catch (err) {
+    console.error('[/generate/storyboard-sheet] error:', err)
+    res.status(err.status || 500).json({ error: err.message })
+  }
+})
+
+// 场景九宫格（漫剧老李 sd-asset-engine scene-grid-template 的平台移植）：母版之外的第二张产物。
+// 与 /scene-grid（场次四宫格拼图，写 storyboard_scenes.grid_image_url）是两回事——
+// 本路由产物是资产级场景九宫格（scenes.grid_image_url），1 图 = 9 机位 = 只占 1 个 H3 素材槽，
+// 出片侧 compileShot 优先消费（无九宫格时回落母版）。
+router.post('/scene-ninegrid', async (req, res) => {
+  const { sceneId, prompt, provider, model } = req.body
+  if (!sceneId || !prompt) return res.status(400).json({ error: 'sceneId, prompt 必填' })
+  const scene = queryOne('SELECT id, episode_id, title, image_url FROM scenes WHERE id = ?', [Number(sceneId)])
+  if (!scene) return res.status(404).json({ error: '场景不存在' })
+  try {
+    assertScriptConfirmed(scene.episode_id)
+    assertNotStale(scene.episode_id, 'assets')
+  } catch (err) {
+    return res.status(err.status || 400).json({ error: err.message })
+  }
+  try {
+    // 九宫格重试上限提示（九宫格治理，Skill scene-grid-template §二降级条款：重试上限防烧
+    // 额度）：不阻断生成，只在 24h 内同场景反复重出（第 3 次起）时告警提醒先调描述再生成。
+    const recentTries = Number(queryOne(
+      "SELECT COUNT(*) AS n FROM ai_calls WHERE task = ? AND created_at > datetime('now', '-1 day')",
+      [`asset-scene-ninegrid-${Number(sceneId)}`]
+    )?.n) || 0
+    if (recentTries >= 2) {
+      recordAlert({
+        episodeId: scene.episode_id, source: 'sceneNinegridRetry', level: 'warn',
+        // 升级型去重：同场景未处置时原地更新计数，不随重试刷行
+        dedupeKey: `ninegrid:scene:${Number(sceneId)}`,
+        message: `场景「${scene.title}」24 小时内已生成 ${recentTries} 次九宫格：若机位/标注反复不满意，建议先调整场景描述再生成，避免反复消耗额度`,
+        detail: JSON.stringify({ sceneId: scene.id, recentTries }).slice(0, 1000),
+      })
+    }
+    // 锁参考图（Skill §四 开关=开 口径）：母版存在时挂母版，但只锁空间结构/陈设/材质/光照，
+    // 不锁构图与机位——九宫格的意义就是多机位，照母版构图画会退化成 9 张一样的图。
+    const master = String(scene.image_url || '').split('?')[0].trim()
+    const refs = master && isLiveRefUrl(master) ? [master] : []
+    const refNote = refs.length
+      ? `参考图1为本场景母版（定场图）：只参考其中的空间结构、陈设布局、材质与光照，严禁照搬其构图与机位——本图是九宫格多机位合集，9 格机位以文字描述为准。`
+      : ''
+    const uniqueName = sceneNinegridRelName(scene.id)
+    const result = await generateStoryboardImage(refNote + prompt, refs, {
+      filename: uniqueName,
+      provider,
+      model: model || undefined,
+      size: '1:1',
+      usageContext: { episodeId: scene.episode_id, task: `asset-scene-ninegrid-${scene.id}` },
+    })
+    if (result.success && result.url) {
+      const storedUrl = await persistRemoteAsset(result.url, uniqueName)
+      const cacheBust = `${storedUrl}?t=${Date.now()}`
+      // 九宫格治理刀②：九宫格是母版的派生产物——把派生时的母版指纹记进 gen_context.gm
+      //（与 b/l/d 同一快照体系，只增键不覆盖其余键）；母版重出后 gm ≠ 新母版 = 九宫格过时
+      //（asset-ledger 九宫格⚠️ / 出片编译 sceneGridStale 告警）。无母版时 gm 为空串 = 豁免判定。
+      let gridCtx = null
+      try { gridCtx = JSON.parse(queryOne('SELECT gen_context FROM scenes WHERE id = ?', [scene.id])?.gen_context || '') } catch { gridCtx = null }
+      if (!gridCtx || typeof gridCtx !== 'object') gridCtx = {}
+      gridCtx.gm = master
+      execute('UPDATE scenes SET grid_image_url = ?, gen_context = ? WHERE id = ?', [cacheBust, JSON.stringify(gridCtx), scene.id])
+      result.url = cacheBust
+      result.gridImageUrl = cacheBust
+    }
+    res.json(result)
+  } catch (err) {
+    console.error('[/generate/scene-ninegrid] error:', err)
+    res.status(err.status || 500).json({ error: err.message })
+  }
+})
+
+// 组级同源出图（2026-10-30）：同一空间组的 N 个视点合成一张多机位合集图一次生成、
+// 按格裁切写回各场景——跨图一致性由同源构造保证（治逐张独立生成的空间幻觉漂移：
+// 植被分布/小径/云量等两次脑补对不上的漂移，ep41 狮区实证）。
+// v1 栅格形状支持 2~4 个视点（单列横版格 / 2x2）；超过 4 个请逐场出图。
+const groupGridInflight = new Set()
+
+router.post('/scene-group-grid', async (req, res) => {
+  const { episodeId, group, provider, model } = req.body || {}
+  const ep = Number(episodeId)
+  const g = String(group || '').trim()
+  if (!ep || !g) return res.status(400).json({ error: 'episodeId、group 必填' })
+  if (!queryOne('SELECT id FROM episodes WHERE id = ?', [ep])) return res.status(404).json({ error: 'episode 不存在' })
+  try {
+    assertScriptConfirmed(ep)
+    assertNotStale(ep, 'assets')
+  } catch (err) {
+    return res.status(err.status || 400).json({ error: err.message })
+  }
+  const members = query(
+    `SELECT s.id, s.scene_number, s.title, s.summary, sa.spatial_role, sa.camera_slot, sa.props_json, sa.shared_env_json, sa.relations_json
+     FROM scene_analysis sa JOIN scenes s ON s.id = sa.scene_id
+     WHERE sa.episode_id = ? AND sa.spatial_group = ? ORDER BY s.scene_number ASC`,
+    [ep, g]
+  )
+  const layout = groupGridLayout(members.length)
+  if (!layout) {
+    return res.status(400).json({ error: `同源出图要求组内 2~4 个视点，当前组「${g}」有 ${members.length} 个；单场景请用「AI生成」，超 4 个请分批` })
+  }
+  const inFlightKey = `${ep}:${g}`
+  if (groupGridInflight.has(inFlightKey)) return res.status(409).json({ error: '该组同源出图正在进行中' })
+  groupGridInflight.add(inFlightKey)
+  try {
+    // 组锚点：布局图锁位置关系，基准图锁结构/材质/光照（不锁构图，与九宫格同口径）
+    const layoutRow = queryOne(
+      `SELECT image_url FROM scene_anchors WHERE episode_id = ? AND anchor_type = '${LAYOUT_ANCHOR_TYPE}' AND anchor_key = ? AND confirmed = 1`,
+      [ep, g]
+    )
+    const baseRow = queryOne(
+      `SELECT image_url FROM scene_anchors WHERE episode_id = ? AND anchor_type = '${SPATIAL_ANCHOR_TYPE}' AND anchor_key = ? AND source = 'manual' AND confirmed = 1`,
+      [ep, g]
+    )
+    const layoutImg = bareUrl(layoutRow?.image_url)
+    const baseImg = bareUrl(baseRow?.image_url)
+    const refs = []
+    let refNote = ''
+    if (layoutImg && isLiveRefUrl(layoutImg)) {
+      refs.push(layoutImg)
+      refNote += `（参考图${refs.length}为【空间布局示意图】：只参考各物体的位置关系与朝向，不参考其构图、比例与画风。）`
+    }
+    if (baseImg && isLiveRefUrl(baseImg)) {
+      refs.push(baseImg)
+      refNote += `（参考图${refs.length}为【组基准图】：只锁定空间结构、固定物形态、材质与光照，严禁照搬其构图与机位——各格机位以文字为准。）`
+    }
+    const first = members[0]
+    // 截断上限对齐写入侧合同（sceneAnchors.validateAnalysis：env≤80 / relations≤60）。
+    // 默认 24 字曾把「…更深处为整片高草丛与围栏」砍成「更深处为」残句，纵深事实直接丢失。
+    const sharedEnv = parseElementList(first.shared_env_json || '[]', 80)
+    const relations = parseElementList(first.relations_json || '[]', 60)
+    const prompt = refNote + buildGroupGridPrompt({
+      group: g,
+      members: members.map((m) => ({ title: m.title, spatialRole: m.spatial_role, cameraSlot: m.camera_slot, landmarks: parseElementList(m.props_json || '[]'), summary: m.summary })),
+      sharedEnv,
+      relations,
+    })
+    // 重试治理（同九宫格口径）：24h 内反复重出（第 3 次起）告警提醒先调描述，不阻断
+    const taskKey = `scene-groupgrid-${ep}`
+    const recentTries = Number(queryOne(
+      "SELECT COUNT(*) AS n FROM ai_calls WHERE task = ? AND created_at > datetime('now', '-1 day')",
+      [taskKey]
+    )?.n) || 0
+    if (recentTries >= 2) {
+      recordAlert({
+        episodeId: ep, source: 'sceneGroupGridRetry', level: 'warn',
+        // 升级型去重：同组未处置时原地更新计数，不随重试刷行
+        dedupeKey: `groupgrid:ep:${Number(ep)}:group:${g}`,
+        message: `空间组「${g}」24 小时内已同源出图 ${recentTries} 次：若反复不满意，建议先调整组内场景描述再生成，避免反复消耗额度`,
+        detail: JSON.stringify({ group: g, recentTries }).slice(0, 1000),
+      })
+    }
+    const gridName = `assets/scene/groupgrid_${ep}_${Date.now()}.png`
+    const result = await generateStoryboardImage(prompt, refs, {
+      filename: gridName,
+      provider,
+      model: model || undefined,
+      size: '1:1',
+      usageContext: { episodeId: ep, task: taskKey },
+    })
+    if (!result.success || !result.url) return res.status(result.status || 500).json(result)
+
+    const storedUrl = await persistRemoteAsset(result.url, gridName)
+    const ts = Date.now()
+    const cells = members.map((m, i) => ({
+      key: String(m.id),
+      row: Math.floor(i / layout.cols),
+      col: i % layout.cols,
+      rows: layout.rows,
+      cols: layout.cols,
+      outName: `assets/scene/groupgrid_cell_${m.id}_${ts}.png`,
+    }))
+    const split = await splitGridCells(storedUrl, cells)
+    const written = []
+    for (const m of members) {
+      const cell = split.updates.find((u) => u.key === String(m.id))
+      if (!cell) continue
+      let prevCtx = null
+      try { prevCtx = JSON.parse(queryOne('SELECT gen_context FROM scenes WHERE id = ?', [m.id])?.gen_context || '') } catch { prevCtx = null }
+      if (!prevCtx || typeof prevCtx !== 'object') prevCtx = {}
+      prevCtx.b = baseImg || ''
+      prevCtx.l = layoutImg || ''
+      prevCtx.d = assetDescHash(m.summary)
+      prevCtx.g = bareUrl(storedUrl)
+      const cacheBust = `${cell.url}?t=${ts}`
+      execute('UPDATE scenes SET image_url = ?, gen_context = ? WHERE id = ?', [cacheBust, JSON.stringify(prevCtx), m.id])
+      written.push({ sceneId: m.id, title: m.title, url: cacheBust })
+    }
+    res.json({ success: true, group: g, gridImageUrl: `${bareUrl(storedUrl)}?t=${ts}`, written, failedCells: cells.length - written.length })
+  } catch (err) {
+    console.error('[/generate/scene-group-grid] error:', err)
+    res.status(err.status || 500).json({ error: err.message })
+  } finally {
+    groupGridInflight.delete(inFlightKey)
+  }
+})
+
 // 按资产查最近的生成记录（含实际发送的提示词）——「图不满意时看系统到底说了什么」。
 router.get('/asset-history', (req, res) => {
   const { type, id } = req.query
@@ -758,7 +898,7 @@ router.get('/asset-history', (req, res) => {
 })
 
 router.post('/asset-image', async (req, res) => {
-  const { type, id, prompt, provider, refImageUrl, editInstruction } = req.body
+  const { type, id, prompt, provider, refImageUrl, editInstruction, stateKey } = req.body
   if (!type || !id || !prompt) return res.status(400).json({ error: 'type, id, prompt 必填' })
 
   // 类型 → 表 / 列全部走 ASSET_META 单一事实源，新增资产类型只加数据不改进这里。
@@ -767,6 +907,24 @@ router.post('/asset-image', async (req, res) => {
 
   const asset = queryOne(`SELECT ${meta.listCols} FROM ${meta.table} WHERE id = ?`, [id])
   if (!asset) return res.status(404).json({ error: '资产不存在' })
+  // 状态版图（2026-10-25 激活）：type=prop + stateKey = 给道具的某个非默认状态出专属图，
+  // 结果挂 asset_states.image_url（出片时替换母版参考图）。仅 prop 支持；状态行必须在
+  // 状态库真实存在（防手滑/自造 key）；stateKey 落库前规范化为库内原键。
+  let stateKeyCanon = ''
+  if (type === 'prop' && String(stateKey || '').trim()) {
+    const propName = queryOne('SELECT name FROM props WHERE id = ?', [id])?.name
+    if (propName) {
+      const row = queryOne(
+        "SELECT state_key FROM asset_states WHERE asset_type = 'prop' AND asset_key = ? AND state_key = ?",
+        [propName, String(stateKey).trim()]
+      )
+      if (!row) return res.status(404).json({ error: `道具「${propName}」没有状态「${String(stateKey).trim()}」` })
+      stateKeyCanon = row.state_key
+    }
+  }
+  // 名字开跑前留底：生图是分钟级长任务，期间资产列表可能被保存（角色/道具是
+  // 删表重插、行 id 会变），完成后要靠名字把结果重挂回当前行（见成功分支的 rowId）
+  const startName = String(queryOne(`SELECT ${meta.nameField} AS name FROM ${meta.table} WHERE id = ?`, [id])?.name || '')
   try {
     assertScriptConfirmed(asset.episode_id)
     assertNotStale(asset.episode_id, 'assets')
@@ -802,7 +960,13 @@ router.post('/asset-image', async (req, res) => {
     }
   }
 
-  const jobKey = `asset:${type}:${id}`
+  const jobKey = `asset:${type}:${id}${stateKeyCanon ? `#${stateKeyCanon}` : ''}`
+  // 服务端防重：出图是分钟级长任务，双击/多端并发会双发请求、双扣额度并叠写
+  // description。/shot-grid 早有同款 409，此处对齐（2026-10-25）；过期条目按已死放行。
+  const existingJob = imageJobsInflight.get(jobKey)
+  if (existingJob && Date.now() - existingJob.startedAt <= IMAGE_JOB_STALE_MS) {
+    return res.status(409).json({ error: '该资产正在出图（进行中），请等待完成后再试' })
+  }
   imageJobsInflight.set(jobKey, { assetType: type, assetId: id, startedAt: Date.now() })
 
   let spatialLock = null
@@ -820,10 +984,17 @@ router.post('/asset-image', async (req, res) => {
 
   try {
     const safeId = String(id).replace(/[^\w-]/g, '')
-    const refList = (Array.isArray(refImageUrl) ? refImageUrl : refImageUrl ? [refImageUrl] : [])
-      .map((u) => String(u).split('?')[0].trim()).filter(Boolean)
+    // 角色级画风覆盖已随 design_system 字段下线（2026-11-05）移除：角色外观唯一事实源
+    // 是 description，画风由项目画风统一。角色普通重画（freshFromText）不挂上一版旧图，
+    // 直接走下方「首次出图」分支（仅画风锚图或纯文字），避免旧造型把新描述顶回去；
+    // 局部改图走 editInstruction（前端不带 freshFromText），旧参考图与改图分支原样保留。
+    const freshFromText = type === 'character' && req.body.freshFromText === true
+    const refList = freshFromText
+      ? []
+      : (Array.isArray(refImageUrl) ? refImageUrl : refImageUrl ? [refImageUrl] : [])
+        .map((u) => String(u).split('?')[0].trim()).filter(Boolean)
     const anchorRefs = [...refList]
-    if (!anchorRefs.length) {
+    if (!anchorRefs.length && !freshFromText) {
       let curUrl = (queryOne(`SELECT image_url FROM ${assetTable(type)} WHERE id = ?`, [id])?.image_url || '').split('?')[0]
       if (type === 'character') {
         const mc = queryOne('SELECT project_character_id FROM characters WHERE id = ?', [id])
@@ -834,15 +1005,19 @@ router.post('/asset-image', async (req, res) => {
       if (curUrl) anchorRefs.push(curUrl)
     }
     const liveRefs = anchorRefs.filter(isLiveRefUrl)
-    const uniqueName = `asset-${type}-${safeId}-${Date.now()}.png`
+    const uniqueName = assetImageRelName(type, safeId)
     const subject = assetLabel(type)
     const imgOpts = { filename: uniqueName, provider, usageContext: { episodeId: asset.episode_id, task: `asset-${type}-${id}` } }
-    if (type === 'character') {
-      // 角色资产图沿用生图通道的资产尺寸（启明星 OpenAI 兼容通道的 .env seed 源为 config.image.zikl）
-      const assetSize = config.image.zikl.assetSize
-      if (assetSize) imgOpts.size = assetSize
-    }
-    const styleAnchor = (type === 'scene' || type === 'prop') ? resolveStyleAnchorUrl(asset.episode_id) : ''
+    // E3（Skill asset-spatial-ledger.md:183 画幅铁律）：资产图一律走资产通道的横版固定尺寸，
+    // 与项目画幅解耦——参考图只锁长相/空间/材质，成片构图由镜头侧控制。
+    // 此前只有 character 设 size，scene/prop 回落到通道默认（'1K'，方向不定），
+    // 9:16 项目下场景图可能出竖图，与铁律相反。注意 assetSize 默认 1536x1024 是 3:2
+    // （gpt-image 系唯一的横版档），要真 16:9 需把 ZIKL_ASSET_SIZE 设为模型支持的 16:9 档。
+    const assetSize = config.image.zikl.assetSize
+    if (assetSize) imgOpts.size = assetSize
+    // W2：角色也挂画风锚图——此前只有场景/道具注入锚图，一致性要求最高的角色反而纯文本生图，
+    // 是「角色画风各画各的」的直接成因之一。锚图对角色只贡献笔触/上色/线条/材质四项技法。
+    const styleAnchor = resolveStyleAnchorUrl(asset.episode_id)
     const anchorLive = styleAnchor && !liveRefs.includes(styleAnchor) && isLiveRefUrl(styleAnchor) ? styleAnchor : ''
 
     let sceneAnchorRefs = []
@@ -850,7 +1025,10 @@ router.post('/asset-image', async (req, res) => {
     let hasSpatialRef = false
     let sceneElements = []
     let sceneSharedEnv = []
+    let sceneRelations = []
     let sceneSpatialRole = ''
+    let sceneSummary = ''
+    let sceneCameraSlot = ''
     // 本次出图实际注入的锚指纹（成功后写进 scenes.gen_context，供过时判定比对）
     let sceneGenBaselineFp = ''
     let sceneGenLayoutFp = ''
@@ -861,7 +1039,10 @@ router.post('/asset-image', async (req, res) => {
         sceneAnchorHints = anchorResult.promptHints
         sceneElements = anchorResult.elements || []
         sceneSharedEnv = anchorResult.sharedEnv || []
+        sceneRelations = anchorResult.relations || []
         sceneSpatialRole = String(anchorResult.spatialRole || '').trim()
+        sceneCameraSlot = String(anchorResult.cameraSlot || '').trim()
+        sceneSummary = String(queryOne('SELECT summary FROM scenes WHERE id = ?', [id])?.summary || '')
         hasSpatialRef = (anchorResult.anchors || []).some(isSpatialSeriesAnchor)
         sceneAnchorRefs = sceneAnchorRefs.filter((u) => !liveRefs.includes(u) && u !== anchorLive)
         for (const a of anchorResult.anchors || []) {
@@ -881,13 +1062,20 @@ router.post('/asset-image', async (req, res) => {
 
     const styleNote = buildAssetStyleNote(asset.episode_id, type)
     let promptFinal = String(prompt || '')
-    if (styleNote && !promptFinal.includes('【服务端画风约束】')) promptFinal += `。${styleNote}`
+    if (styleNote && !promptFinal.includes('【服务端画风约束】') && !promptHasAssetStyle(promptFinal, asset.episode_id, type)) promptFinal += `。${styleNote}`
     if (type === 'scene') {
       const elNote = buildElementNote(sceneElements)
       if (elNote && !promptFinal.includes(ELEMENT_NOTE_TAG)) promptFinal += elNote
       const envNote = buildSharedEnvNote(sceneSharedEnv)
       if (envNote && !promptFinal.includes(SHARED_ENV_NOTE_TAG)) promptFinal += envNote
-      if (!promptFinal.includes(SCENE_NO_PERSON_TAG)) promptFinal += SCENE_NO_PERSON_NOTE
+      const relNote = buildRelationNote(sceneRelations)
+      if (relNote && !promptFinal.includes(RELATION_NOTE_TAG)) promptFinal += relNote
+      if (!promptFinal.includes(SCENE_NO_PERSON_TAG)) promptFinal += sceneNoPersonNote(sceneSpatialRole, sceneSummary)
+      // 标准机位锚（与组图同源出图同源）：单场出图同样挂机位语义，治取景跨度漂移
+      const camSlot = CAMERA_SLOT_NAMES.has(sceneCameraSlot) ? sceneCameraSlot : ''
+      if (camSlot && !promptFinal.includes('本场标准机位')) {
+        promptFinal += `（本场标准机位：「${camSlot}」——${cameraNote(camSlot)}。机位高度、视角与取景范围按该标准机位语义执行，与同组其它机位区分开。）`
+      }
     }
 
     // —— scene 专用参考图装配 ——
@@ -921,8 +1109,8 @@ router.post('/asset-image', async (req, res) => {
       : ''
     if (refList.length && liveRefs.length) {
       let instruction = String(editInstruction || basePrompt).trim()
-      if (styleNote && !instruction.includes('【服务端画风约束】')) instruction += `。${styleNote}`
-      if (isSceneAsset && !instruction.includes(SCENE_NO_PERSON_TAG)) instruction += SCENE_NO_PERSON_NOTE
+      if (styleNote && !instruction.includes('【服务端画风约束】') && !promptHasAssetStyle(instruction, asset.episode_id, type)) instruction += `。${styleNote}`
+      if (isSceneAsset && !instruction.includes(SCENE_NO_PERSON_TAG)) instruction += sceneNoPersonNote(sceneSpatialRole, sceneSummary)
       const saRefs = sceneAnchorRefs.slice(0, Math.max(0, config.asset.maxRefs - liveRefs.length))
       const editPrompt =
         `以参考图中的${subject}为唯一形象基准，` +
@@ -955,25 +1143,23 @@ router.post('/asset-image', async (req, res) => {
       const saRoleNote = saRefs.length
         ? `（参考图${liveRefs.length + 1}${saRefs.length > 1 ? `~${liveRefs.length + saRefs.length}` : ''}为【同空间邻场锚点】：` +
           `仅用于校准与本场共有物体的形态、颜色、材质与破损状态，以及跨场空间结构的连续性；` +
-          `严禁继承其视角、构图与光照——本图的视角、构图与空间布局一律以参考图1（本场旧图）和文字描述为准。）`
+          `严禁继承其视角、构图与光照——本图的视角、构图与空间布局一律以文字描述为准。）`
         : ''
+      // 纯重新生成（前端未带参考图，参考图1是服务端自动挂的上一版图）：文字描述是唯一基准，
+      // 旧图降级为「只保持笔触质感」（对齐上方场景分支的同款语义）。此前这里把旧图硬锁为
+      // 「形象基准，严格保持外形/结构/比例完全一致」，纠错性重生成（改描述/改造型体系后再
+      // 生成）会被旧图顶回旧形态——七仔 2026-10-25 二次实证：写实材质+四足文案全在，
+      // 仍被旧人形参考图锁死。
       const styleRoleNote = anchorLive
-        ? (saRefs.length
-            ? `（参考图${liveRefs.length + saRefs.length + 1}为【画风锚图】，仅用于锁定笔触、上色、线条与材质质感；` +
-              `禁止继承其内容、构图、季节、天气与整体色温倾向。）`
-            : buildAnchorNote(liveRefs.length))
+        ? `（参考图${liveRefs.length + saRefs.length + 1}为【画风锚图】，仅用于锁定笔触、上色、线条与材质质感；禁止继承其内容、构图、季节、天气与整体色温倾向。）`
         : ''
-      const redrawPrompt = anchorLive
-        ? `以参考图1中的${subject}为视角、构图与空间基准，严格保持其视角、空间布局、物体位置、外形/结构/比例/五官/配色与描边特征不变，` +
-          `按以下要求重绘一张规范的设定图：${basePrompt}。` +
-          sceneHintNote + saRoleNote +
-          `禁止改变参考图1中${subject}的视角、空间结构与形象特征，禁止自由发挥添加参考图中不存在的元素。` +
-          styleRoleNote
-        : `以参考图1中的${subject}为视角、构图与形象基准，严格保持其视角、构图、外形/结构/比例/五官/配色/描边与画风完全一致，` +
-          `按以下要求重绘一张规范的设定图：${basePrompt}。` +
-          sceneHintNote + saRoleNote +
-          `禁止改变参考图1中${subject}的任何视角、形象特征与画风，禁止自由发挥添加参考图中不存在的特征。`
-      result = await generateStoryboardImage(redrawPrompt, [...liveRefs, ...saRefs, ...(anchorLive ? [anchorLive] : [])], imgOptsAttempt)
+      const freshRegenPrompt =
+        `按以下描述重新绘制${subject}设定图，视角、构图、体态与比例一律以本次文字描述为准：${basePrompt}。` +
+        sceneHintNote + saRoleNote +
+        `（参考图1为${subject}的上一版图：仅用于保持笔触、上色与材质质感的大方向，` +
+        `严禁继承它的构图、体态、站姿与比例，严禁以旧图为准覆盖文字描述；文字与旧图冲突时一律以文字为准。）` +
+        styleRoleNote
+      result = await generateStoryboardImage(freshRegenPrompt, [...liveRefs, ...saRefs, ...(anchorLive ? [anchorLive] : [])], imgOptsAttempt)
       }
     } else if (anchorLive) {
       if (isSceneAsset && sceneOrderedRefs.length) {
@@ -982,8 +1168,10 @@ router.post('/asset-image', async (req, res) => {
           `按以下描述绘制：${basePrompt}。${sceneRefNotes}`
         result = await generateStoryboardImage(sceneFreshPrompt, sceneOrderedRefs, imgOptsAttempt)
       } else {
+      // W2：subject 感知——场景叫环境空镜，角色/道具按各自主体称谓，不再一律写「环境空镜头」
+      const subjectNoun = isSceneAsset ? '环境空镜头' : `全新的${subject}图（${type === 'character' ? '四格设定稿版式（面部特写+无脸三视角全身）' : '四格设定图版式（正面/45°侧/俯视/细节）'}）`
       const anchorOnlyPrompt =
-        `按以下描述绘制一张全新的环境空镜头：${basePrompt}。` +
+        `按以下描述绘制一张${subjectNoun}：${basePrompt}。` +
         sceneHintNote +
         buildAnchorNote(sceneAnchorRefs.length)
       const allRefs = [...sceneAnchorRefs, anchorLive]
@@ -1008,7 +1196,9 @@ router.post('/asset-image', async (req, res) => {
         for (let attempt = 1; attempt <= 3; attempt++) {
           try {
             const buf = await insecureDownload(storedUrl)
-            fs.writeFileSync(path.join(uploadsDir, uniqueName), buf)
+            const localAbs = path.join(uploadsDir, uniqueName)
+            fs.mkdirSync(path.dirname(localAbs), { recursive: true })
+            fs.writeFileSync(localAbs, buf)
             storedUrl = `${uploadsUrl(uniqueName)}`
             lastErr = null
             break
@@ -1024,12 +1214,37 @@ router.post('/asset-image', async (req, res) => {
       const cacheBust = `${storedUrl}${storedUrl.includes('?') ? '&' : '?'}t=${Date.now()}`
       const newBareUrl = storedUrl.split('?')[0]
 
+      // —— 回写前重挂目标行 ——：生成期间资产列表可能被保存过（角色/道具保存是
+      // 删表重插，行 id 每次都变）。按 id 找不到行时，用开跑前留底的名字在同一集
+      // 里找回当前行；找不回（资产已被删）则记告警并如实返回失败——按旧 id 打
+      // 空 UPDATE 会把已计费的图无声丢掉，还向前端报成功。
+      let rowId = id
+      if (!queryOne(`SELECT id FROM ${meta.table} WHERE id = ?`, [rowId])) {
+        const relink = startName
+          ? queryOne(
+              `SELECT id FROM ${meta.table} WHERE episode_id = ? AND ${meta.nameField} = ? ORDER BY id DESC LIMIT 1`,
+              [asset.episode_id, startName]
+            )
+          : null
+        if (relink) {
+          rowId = Number(relink.id)
+          console.log(`[/asset-image] 生成期间资产行已重建（旧 id=${id}），按名字「${startName}」重挂到 id=${rowId}`)
+        } else {
+          recordAlert({
+            level: 'warn', source: 'assetImageOrphan', episodeId: asset.episode_id ?? null,
+            message: `${assetLabel(type)}「${startName || id}」的图已生成，但其资产行在生成期间被删除，图片未能落库`,
+            detail: `type=${type} oldId=${id} url=${newBareUrl}`,
+          })
+          return res.json({ success: false, error: `图已生成，但该${assetLabel(type)}在生成期间被删除，未能落库` })
+        }
+      }
+
       const histAssetId = type === 'character'
-        ? (queryOne('SELECT project_character_id FROM characters WHERE id = ?', [id])?.project_character_id || null)
-        : id
+        ? (queryOne('SELECT project_character_id FROM characters WHERE id = ?', [rowId])?.project_character_id || null)
+        : rowId
 
       const descCol = assetDescField(type)
-      const oldRow = queryOne(`SELECT image_url, ${descCol} AS description FROM ${assetTable(type)} WHERE id = ?`, [id])
+      const oldRow = queryOne(`SELECT image_url, ${descCol} AS description FROM ${assetTable(type)} WHERE id = ?`, [rowId])
       let oldDesc = oldRow?.description || ''
       let oldImg = (oldRow?.image_url || '').split('?')[0]
       if (histAssetId && type === 'character') {
@@ -1046,25 +1261,81 @@ router.post('/asset-image', async (req, res) => {
 
       if (type === 'scene') {
         // 记录本次出图的注入上下文：之后基准/布局换了版本、或场景描述改了，
-        // 比对 gen_context 即可判定这张图「过时」该不该重出
+        // 比对 gen_context 即可判定这张图「过时」该不该重出。
+        // gm（九宫格派生时的母版指纹，九宫格治理刀②）跨母版重出保留：它描述的是九宫格的
+        // 派生源，母版换新 URL 后 gm ≠ 新母版 = 九宫格过时；随母版重出被清掉会让判定失效。
+        let prevCtx = null
+        try { prevCtx = JSON.parse(queryOne('SELECT gen_context FROM scenes WHERE id = ?', [rowId])?.gen_context || '') } catch { prevCtx = null }
         const genCtx = JSON.stringify({
           b: sceneGenBaselineFp,
           l: sceneGenLayoutFp,
           d: assetDescHash(asset.summary),
+          ...(prevCtx && typeof prevCtx === 'object' && prevCtx.gm ? { gm: String(prevCtx.gm) } : {}),
         })
-        execute('UPDATE scenes SET image_url = ?, gen_context = ? WHERE id = ?', [cacheBust, genCtx, id])
+        execute('UPDATE scenes SET image_url = ?, gen_context = ? WHERE id = ?', [cacheBust, genCtx, rowId])
+      } else if (type === 'prop' && stateKeyCanon) {
+        // 状态版图：挂到 asset_states 行（按道具名定位——生成期间道具表可能删表重插换 id，
+        // 与上方 relink 后的 rowId 取当前名同口径）。状态行被删则如实失败，不静默丢图。
+        const propName = queryOne('SELECT name FROM props WHERE id = ?', [rowId])?.name || startName
+        const updated = execute(
+          "UPDATE asset_states SET image_url = ? WHERE asset_type = 'prop' AND asset_key = ? AND state_key = ?",
+          [cacheBust, propName, stateKeyCanon]
+        )
+        if (!updated.changes) {
+          recordAlert({
+            level: 'warn', source: 'assetImageOrphan', episodeId: asset.episode_id ?? null,
+            message: `道具「${propName || startName}」的状态「${stateKeyCanon}」图已生成，但状态行在生成期间被删除，图片未能落库`,
+            detail: `type=propState key=${stateKeyCanon} url=${newBareUrl}`,
+          })
+          return res.json({ success: false, error: '图已生成，但该状态在生成期间被删除，未能落库' })
+        }
       } else {
-        execute(`UPDATE ${assetTable(type)} SET image_url = ? WHERE id = ?`, [cacheBust, id])
+        execute(`UPDATE ${assetTable(type)} SET image_url = ? WHERE id = ?`, [cacheBust, rowId])
       }
       if (type === 'character' && histAssetId) {
         const newDesc = refList.length && editInstruction
           ? (() => { const cur = queryOne('SELECT description FROM project_characters WHERE id = ?', [histAssetId])?.description || ''; const base = cur.replace(/[。；;\s]*$/, ''); return (base ? base + '，' : '') + editInstruction + '。' })()
           : oldDesc
-        execute('UPDATE project_characters SET image_url = ?, description = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', [cacheBust, newDesc, histAssetId])
+        // 资产描述可见性否定闸门（补「敞口 3」）：newDesc 里含用户手输的「改造」指令，会被
+        // 写进主档并同步到所有集，随后逐字进出片 prompt。用户手输 → 按 route 口径判定，
+        // ASSET_DESC_GUARD_BLOCK=1 时 400，让他改写指令后重来（此处在 try/finally 内，
+        // return 不影响空间锁与 inflight 的释放）。
+        const newDescIssues = guardAssetBatch({
+          kind: 'character',
+          episodeId: asset.episode_id ?? null,
+          mode: 'route',
+          items: [{
+            // ASSET_META.character.listCols 只含 id/episode_id，名字要单独取
+            name: queryOne('SELECT name FROM characters WHERE id = ?', [rowId])?.name || '',
+            fields: [{ label: 'description', value: newDesc, lang: 'zh' }],
+          }],
+        }).issues
+        if (shouldBlockAssetDesc(newDescIssues)) return res.status(400).json(descGuardRejection(newDescIssues))
+        // 中英同步根治（2026-10-24）：修图指令追加进中文 description 后，旧英文外观必须失效——
+        // 否则出片英文通道照旧值渲染（seg218 黑白熊猫事故根因）。清空后由出片前
+        // ensureShotRefsEnglish 按当前中文重译补齐。
+        // 【2026-10-25】原这里还落告警提醒用户复核 identity_markers——该字段已下线
+        // （全链路零消费），告警一并删除。
+        const descChanged = newDesc !== oldDesc
+        execute(
+          `UPDATE project_characters SET image_url = ?, description = ?, updated_at = CURRENT_TIMESTAMP
+             ${descChanged ? ", description_en = '', description_en_source_fp = ''" : ''} WHERE id = ?`,
+          [cacheBust, newDesc, histAssetId]
+        )
+        if (descChanged) {
+          const charName = queryOne('SELECT name FROM characters WHERE id = ?', [rowId])?.name || '未命名'
+          recordAlert({
+            level: 'warn', source: 'characterEditZhEnStale', episodeId: asset.episode_id ?? null,
+            message: `角色「${charName}」的外观描述已通过修图更新，英文外观已标记重建（下次出片自动按新中文重译）`,
+            detail: `新中文描述：${newDesc.slice(0, 300)}`,
+          })
+        }
         syncProjectCharacterToEpisodes(histAssetId)
         execute('INSERT INTO asset_image_history (asset_type, asset_id, image_url, description, source, instruction) VALUES (?, ?, ?, ?, ?, ?)',
           [type, histAssetId, newBareUrl, newDesc, refList.length ? 'edit' : 'generate', editInstruction || ''])
-      } else if (histAssetId) {
+      } else if (histAssetId && !(type === 'prop' && stateKeyCanon)) {
+        // 状态版图不进 asset_image_history：历史版本表按母版资产组织，状态图的版本管理
+        // 由 asset_states 行自身承担（重出直接覆盖），避免历史列表被状态图刷屏
         execute('INSERT INTO asset_image_history (asset_type, asset_id, image_url, description, source, instruction) VALUES (?, ?, ?, ?, ?, ?)',
           [type, histAssetId, newBareUrl, oldDesc, refList.length ? 'edit' : 'generate', editInstruction || ''])
       }
@@ -1295,9 +1566,11 @@ router.post('/layout-anchor', async (req, res) => {
       roles: materials.roles,
       landmarks: materials.landmarks,
       env: materials.env,
+      relations: materials.relations,
+      summaries: materials.summaries,
       styleText: layoutStyleText,
     })
-    console.log(`[/layout-anchor] 生成布局图 group=${g} 素材: roles=${materials.roles.length} landmarks=${materials.landmarks.length} env=${materials.env.length}`)
+    console.log(`[/layout-anchor] 生成布局图 group=${g} 素材: roles=${materials.roles.length} landmarks=${materials.landmarks.length} env=${materials.env.length} relations=${(materials.relations || []).length}`)
 
     const filename = `layout-${String(g).replace(/[^\w-]/g, '')}-${Date.now()}.png`
     const gen = await generateImage(layoutPrompt, { filename, provider })
@@ -1566,20 +1839,279 @@ router.post('/asset-image/restore', (req, res) => {
     if (!hist) return res.status(404).json({ error: '历史版本不存在' })
 
     const cacheBust = `${hist.image_url}?t=${Date.now()}`
+    // 资产描述可见性否定闸门（补「敞口 3」）：历史版本恢复换回的是用户当时**主动拍板**的
+    // 描述，拦下来等于替他否决他自己选的版本 → 只告警、不阻断（pipeline 口径）。
+    // 表名/列名一律走 ASSET_META 单一事实源，不写裸字面量。
+    const metaNow = ASSET_META[type]
+    const restoreRow = queryOne(
+      `SELECT episode_id, ${metaNow.nameField} AS asset_name${type === 'scene' ? ', gen_context' : ''} FROM ${metaNow.table} WHERE id = ?`,
+      [id]
+    )
+    guardAssetBatch({
+      kind: type,
+      episodeId: restoreRow?.episode_id ?? null,
+      mode: 'pipeline',
+      items: [{
+        name: restoreRow?.asset_name || '',
+        fields: [{ label: metaNow.descField, value: hist.description, lang: 'zh' }],
+      }],
+    })
     if (type === 'character') {
       execute('UPDATE project_characters SET image_url = ?, description = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
         [cacheBust, hist.description, histAssetId])
       syncProjectCharacterToEpisodes(histAssetId)
     } else {
       const descCol = assetDescField(type)
-      // 换回历史版本是用户主动拍板：置空 gen_context，不参与过时判定
-      const ctxCol = type === 'scene' ? ', gen_context = \'\'' : ''
-      execute(`UPDATE ${assetTable(type)} SET image_url = ?, ${descCol} = ?${ctxCol} WHERE id = ?`, [cacheBust, hist.description, id])
+      // 历史母版由用户主动拍板，清 b/l/d；九宫格仍在，保留其 gm 供来源比较。
+      const ctxCol = type === 'scene' ? ', gen_context = ?' : ''
+      execute(`UPDATE ${assetTable(type)} SET image_url = ?, ${descCol} = ?${ctxCol} WHERE id = ?`,
+        [cacheBust, hist.description, ...(type === 'scene' ? [sceneContextAfterMasterReplacement(restoreRow?.gen_context)] : []), id])
     }
     console.log('[/asset-image/restore] restored', { type, histAssetId, historyId })
     res.json({ success: true, url: cacheBust, description: hist.description })
   } catch (err) {
     res.status(500).json({ error: err.message })
+  }
+})
+
+// 上传皮肤图：替换当前形象，并按图校正身体结构描述；旧版本进 asset_image_history 可回滚。
+// 写库路径与 /asset-image/restore 同构：角色走 project_characters 主档 + 同步到各集（characters 行）。
+router.post('/asset-image/upload', async (req, res) => {
+  const { type, id, imageBase64 } = req.body || {}
+  if (!type || !id || !assetTable(type)) return res.status(400).json({ error: 'type, id 必填' })
+  const match = String(imageBase64 || '').match(/^data:image\/(\w+);base64,(.+)$/)
+  if (!match) return res.status(400).json({ error: 'imageBase64 必须是 data URL 格式（data:image/xxx;base64,...）' })
+  const ext = match[1] === 'jpeg' ? 'jpg' : match[1]
+  const buf = Buffer.from(match[2], 'base64')
+  if (!buf.length) return res.status(400).json({ error: '图片内容为空' })
+
+  try {
+    let histAssetId = Number(id)
+    let character = null
+    if (type === 'character') {
+      character = queryOne('SELECT * FROM characters WHERE id = ?', [id])
+      if (!character?.project_character_id) return res.status(400).json({ error: '该角色未关联项目库，无法换肤' })
+      histAssetId = character.project_character_id
+    }
+
+    const descCol = assetDescField(type)
+    let oldImg = ''
+    let oldDesc = ''
+    let oldGenContext = ''
+    if (type === 'character') {
+      const master = queryOne('SELECT image_url, description FROM project_characters WHERE id = ?', [histAssetId])
+      oldImg = (master?.image_url || '').split('?')[0]
+      oldDesc = master?.description || ''
+    } else {
+      const row = queryOne(`SELECT image_url, ${descCol} AS description${type === 'scene' ? ', gen_context' : ''} FROM ${assetTable(type)} WHERE id = ?`, [id])
+      if (!row) return res.status(404).json({ error: '资产不存在' })
+      oldImg = (row.image_url || '').split('?')[0]
+      oldDesc = row.description || ''
+      oldGenContext = row.gen_context || ''
+    }
+
+    const safeId = String(id).replace(/\D/g, '') || '0'
+    const rel = `assets/${type}/asset-${type}-${safeId}-${Date.now()}.${ext}`
+    fs.mkdirSync(path.join(uploadsDir, 'assets', type), { recursive: true })
+    fs.writeFileSync(path.join(uploadsDir, rel), buf)
+    const newBareUrl = uploadsUrl(rel)
+    const cacheBust = `${newBareUrl}?t=${Date.now()}`
+    let nextDesc = oldDesc
+    let descriptionCorrected = false
+    if (type === 'character') {
+      const vision = await correctCharacterDescriptionFromImage({
+        name: character.name, description: oldDesc, imageUrl: cacheBust, episodeId: character.episode_id,
+      })
+      descriptionCorrected = vision.changed
+      nextDesc = vision.description
+    }
+
+    // 首版守卫与生成管线同口径：旧图未入过历史则先补一条 initial，保证回滚能回到换肤前
+    if (oldImg && oldImg !== newBareUrl) {
+      const hasInitial = queryOne('SELECT id FROM asset_image_history WHERE asset_type = ? AND asset_id = ? AND image_url = ?', [type, histAssetId, oldImg])
+      if (!hasInitial) {
+        execute('INSERT INTO asset_image_history (asset_type, asset_id, image_url, description, source, instruction) VALUES (?, ?, ?, ?, ?, ?)',
+          [type, histAssetId, oldImg, oldDesc, 'initial', '历史版本'])
+      }
+    }
+
+    if (type === 'character') {
+      execute(
+        `UPDATE project_characters SET image_url = ?, description = ?, updated_at = CURRENT_TIMESTAMP
+           ${descriptionCorrected ? ", description_en = '', description_en_source_fp = ''" : ''} WHERE id = ?`,
+        [cacheBust, nextDesc, histAssetId]
+      )
+      syncProjectCharacterToEpisodes(histAssetId)
+      if (descriptionCorrected) {
+        const episode = queryOne('SELECT project_id FROM episodes WHERE id = ?', [character.episode_id])
+        if (episode?.project_id) await ensureCharactersEnglish(episode.project_id, [histAssetId])
+      }
+    } else {
+      // 场景换图与 restore 同纪律：清母版快照，保留仍存九宫格的派生来源。
+      const ctxCol = type === 'scene' ? ', gen_context = ?' : ''
+      execute(`UPDATE ${assetTable(type)} SET image_url = ?${ctxCol} WHERE id = ?`,
+        [cacheBust, ...(type === 'scene' ? [sceneContextAfterMasterReplacement(oldGenContext)] : []), id])
+    }
+    execute('INSERT INTO asset_image_history (asset_type, asset_id, image_url, description, source, instruction) VALUES (?, ?, ?, ?, ?, ?)',
+      [type, histAssetId, newBareUrl, nextDesc, 'upload', '上传皮肤图'])
+    console.log(`[/asset-image/upload] type=${type} id=${id} 上传皮肤图 → ${newBareUrl} 描述校正=${descriptionCorrected}`)
+    res.json({ success: true, url: cacheBust, description: nextDesc, descriptionCorrected })
+  } catch (e) {
+    console.error('[/asset-image/upload] 失败:', e.message)
+    res.status(500).json({ error: e.message })
+  }
+})
+
+// ── §3.2 剧情分镜格（推演宫格）·每场一张 ──────────────────────────
+// 对齐 skill sd-storyboard-engine/references/plot-deduction-grid.md。
+// 一场戏的多格连续叙事图（3×3 默认/2×3 中/2×2 简），与故事板图（每段一张动作相位图）不同。
+// 必出：重场戏 / ≥2 人对手戏 / 用户点名；豁免须列理由。
+// 不占视频投喂素材槽；图编号 图PDG-{场号}。
+//
+// 实现链路：dryRun=true 返回提示词 + 元数据；dryRun=false 走 generateStoryboardImage 出图落库。
+router.post('/plot-deduction-grid', async (req, res) => {
+  const { sceneId, layout = '3x3', dryRun = true, heavyScene = false, userRequested = false, provider, model } = req.body || {}
+  if (!sceneId) return res.status(400).json({ error: 'sceneId 必填' })
+  const scene = queryOne('SELECT * FROM storyboard_scenes WHERE id = ?', [Number(sceneId)])
+  if (!scene) return res.status(404).json({ error: '场次不存在' })
+  const episodeId = scene.episode_id
+  const shots = query('SELECT * FROM shots WHERE storyboard_scene_id = ? ORDER BY start_time, id', [scene.id])
+  if (!shots.length) return res.status(400).json({ error: '该场没有镜头，无法生成剧情分镜格' })
+
+  try {
+    assertScriptConfirmed(episodeId)
+    assertNotStale(episodeId, 'assets')
+  } catch (err) {
+    return res.status(err.status || 400).json({ error: err.message })
+  }
+
+  try {
+    const stylePrompt = loadStylePrompt(episodeId)
+    const { boundChars, sceneRow, refs } = loadGridAssets(episodeId, shots)
+    const castLock = boundChars
+      .map((c) => `${c.name}：${String(c.description || '').trim().replace(/[。；;]\s*$/, '')}`)
+      .filter((s) => !s.endsWith('：'))
+      .join('；')
+    const prompt = buildPlotDeductionGridPrompt({ scene, shots, stylePrompt, layout, castLock })
+    const judgement = shouldPlotGridBeRequired(scene, shots, { heavyScene, userRequested })
+    const meta = describePlotGridMeta({ scene, shots, layout, required: judgement.required, reason: judgement.reason })
+    meta.promptLength = prompt.length
+    meta.contentFp = plotGridContentFp(shots)
+
+    if (dryRun) {
+      return res.json({ success: true, dryRun: true, prompt, meta, judgement })
+    }
+
+    const filename = `plot_grid_scene_${scene.id}_${Date.now()}.png`
+    const result = await generateStoryboardImage(prompt, refs.filter(Boolean), {
+      filename,
+      provider,
+      model: model || undefined,
+      size: config.image?.zikl?.assetSize || '1536x1024',
+      usageContext: { episodeId, task: `plot-grid-${scene.id}` },
+    })
+    if (result.success && result.url) {
+      const storedUrl = await persistRemoteAsset(result.url, filename)
+      // upsert：同场次只留一条最新
+      execute('DELETE FROM plot_deduction_grids WHERE storyboard_scene_id = ?', [scene.id])
+      execute(
+        'INSERT INTO plot_deduction_grids (storyboard_scene_id, layout, prompt, image_url, meta_json, content_fp) VALUES (?, ?, ?, ?, ?, ?)',
+        [scene.id, layout, prompt, storedUrl, JSON.stringify(meta), meta.contentFp],
+      )
+      result.url = storedUrl
+      result.plotGridUrl = storedUrl
+      console.log(`[/generate/plot-deduction-grid] scene ${scene.id} 落库：${layout} ${meta.cells} 格`)
+    }
+    res.json({ success: result.success === true, meta, prompt, ...result })
+  } catch (err) {
+    console.error('[/generate/plot-deduction-grid] error:', err)
+    res.status(err.status || 500).json({ error: err.message })
+  }
+})
+
+// ── §3.3 SHOT_TEXT 卡（分镜线稿卡）·每镜一张 ──────────────────────
+// 对齐 skill sd-storyboard-engine/references/storyboard-sheet-template.md §十一。
+// 顶部俯视走位平面图 + 下方逐镜卡（线稿画面+摄影参数+台词+调度）。
+// 给人看的预演件：不进投喂、不入资产图册、不占素材槽。
+// 必出：跨 2 镜以上叙事段/打戏段/重场戏；单镜过场段可跳过。
+//
+// 实现链路：dryRun=true 返回双部件提示词；dryRun=false 走 generateStoryboardImage 分别出两张图。
+router.post('/shot-text-card', async (req, res) => {
+  const { shotId, dryRun = true, userRequested = false, provider, model } = req.body || {}
+  if (!shotId) return res.status(400).json({ error: 'shotId 必填' })
+  const shot = queryOne('SELECT * FROM shots WHERE id = ?', [Number(shotId)])
+  if (!shot) return res.status(404).json({ error: '镜不存在' })
+  const segmentId = shot.segment_id
+  if (!segmentId) return res.status(400).json({ error: '该镜未挂段（无法定位 SHOT_TEXT 卡）' })
+  const segment = queryOne('SELECT * FROM segments WHERE id = ?', [segmentId])
+  if (!segment) return res.status(404).json({ error: '段不存在' })
+  const scene = queryOne('SELECT * FROM storyboard_scenes WHERE id = ?', [segment.storyboard_scene_id])
+  const episodeId = scene?.episode_id
+  try {
+    if (episodeId) {
+      assertScriptConfirmed(episodeId)
+      assertNotStale(episodeId, 'assets')
+    }
+  } catch (err) {
+    return res.status(err.status || 400).json({ error: err.message })
+  }
+
+  try {
+    const segShots = query('SELECT * FROM shots WHERE segment_id = ? ORDER BY start_time, id', [segmentId])
+    const isCombat = segShots.some((s) => Number(s.is_combat) === 1)
+    const heavyScene = false // 重场戏判定后续接（需剧本侧标注）
+    const judgement = shouldShotTextCardBeRequired(segShots, { userRequested, isCombat, heavyScene })
+    const topviewPrompt = buildShotTextTopviewPrompt({ scene, shots: segShots, blockingPlan: segment.blocking_plan })
+    const shotcardPrompt = buildShotTextShotcardPrompt({ shot, scene, prevShot: null, nextShot: null })
+    const meta = describeShotTextMeta({ segment, shot, blockingPlan: segment.blocking_plan, required: judgement.required, reason: judgement.reason })
+    meta.topviewPromptLength = topviewPrompt.length
+    meta.shotcardPromptLength = shotcardPrompt.length
+    meta.contentFp = shotTextContentFp(shot)
+
+    if (dryRun) {
+      return res.json({ success: true, dryRun: true, topviewPrompt, shotcardPrompt, meta, judgement })
+    }
+
+    const { refs } = loadGridAssets(episodeId, segShots)
+    // 部件①俯视走位平面图（每段一张）
+    const topviewFilename = `shottext_topview_seg_${segmentId}_${Date.now()}.png`
+    const topResult = await generateStoryboardImage(topviewPrompt, refs.filter(Boolean), {
+      filename: topviewFilename,
+      provider,
+      model: model || undefined,
+      size: config.image?.zikl?.assetSize || '1536x1024',
+      usageContext: { episodeId, task: `shottext-topview-${segmentId}` },
+    })
+    // 部件②逐镜画面格（每镜一张）
+    const shotcardFilename = `shottext_card_shot_${shotId}_${Date.now()}.png`
+    const cardResult = await generateStoryboardImage(shotcardPrompt, refs.filter(Boolean), {
+      filename: shotcardFilename,
+      provider,
+      model: model || undefined,
+      size: config.image?.zikl?.assetSize || '1536x1024',
+      usageContext: { episodeId, task: `shottext-card-${shotId}` },
+    })
+
+    const topviewUrl = topResult.success ? await persistRemoteAsset(topResult.url, topviewFilename) : ''
+    const shotcardUrl = cardResult.success ? await persistRemoteAsset(cardResult.url, shotcardFilename) : ''
+    // upsert：同镜只留一条最新
+    execute('DELETE FROM shot_text_cards WHERE shot_id = ?', [shotId])
+    execute(
+      `INSERT INTO shot_text_cards (segment_id, shot_id, topview_url, topview_prompt, shotcard_url, shotcard_prompt, meta_json, content_fp) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [segmentId, shotId, topviewUrl, topviewPrompt, shotcardUrl, shotcardPrompt, JSON.stringify(meta), meta.contentFp],
+    )
+    console.log(`[/generate/shot-text-card] shot ${shotId} 落库：topview=${topviewUrl ? '✓' : '✗'} shotcard=${shotcardUrl ? '✓' : '✗'}`)
+    res.json({
+      success: topResult.success === true || cardResult.success === true,
+      meta,
+      topviewPrompt,
+      shotcardPrompt,
+      topviewUrl,
+      shotcardUrl,
+    })
+  } catch (err) {
+    console.error('[/generate/shot-text-card] error:', err)
+    res.status(err.status || 500).json({ error: err.message })
   }
 })
 

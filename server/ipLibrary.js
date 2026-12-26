@@ -1,7 +1,26 @@
 import { query, queryOne, execute, transaction } from './db.js'
 import { syncProjectCharacterToEpisodes } from './characterLibrary.js'
+import { guardAssetDescription } from './ai/assetDescGuard.js'
 
 const IP_FIELDS = ['name', 'role', 'description', 'appearance', 'image_url', 'audio_url', 'color']
+
+// IP 库是项目主档的上游事实源，却长期没有描述闸门（2026-11-08 实证：一二缺媒介声明
+// 从这里一路复制进项目主档与集级行，三层机制空转）。与 characterLibrary 同闸：
+// pipeline 模式只告警不阻断，IP 角色无集归属 → episodeId 传 null。
+function guardIpDesc(data = {}) {
+  try {
+    guardAssetDescription({
+      kind: 'character',
+      name: String(data.name || ''),
+      fields: [
+        { label: 'description', value: data.description || '', lang: 'zh' },
+        { label: 'appearance', value: data.appearance || '', lang: 'zh' },
+      ],
+      episodeId: null,
+      mode: 'pipeline',
+    })
+  } catch { /* 闸门绝不阻断写入 */ }
+}
 
 export function listIpCharacters() {
   const rows = query('SELECT * FROM ip_characters ORDER BY id')
@@ -71,6 +90,7 @@ export function findIpCharacterByName(name) {
 export function createIpCharacter(data = {}) {
   const name = String(data.name || '').trim()
   if (!name) return null
+  guardIpDesc({ ...data, name })
   const r = execute(
     `INSERT INTO ip_characters (name, role, description, appearance, image_url, audio_url, color)
      VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -99,6 +119,7 @@ export function updateIpCharacter(id, data = {}, { allowClear = true } = {}) {
     next[f] = value
   }
   if (Object.keys(next).length === 0) return current
+  guardIpDesc({ ...current, ...next })
   const sets = Object.keys(next).map((f) => `${f} = ?`).join(', ')
   execute(
     `UPDATE ip_characters SET ${sets}, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,

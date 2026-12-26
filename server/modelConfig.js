@@ -117,7 +117,7 @@ function pairedCredentials(primaryUrl, primaryKey, fallbackUrl, fallbackKey) {
 // 各通道首启 seed / 旧库迁移的凭据源（.env 只在这里被读取，运行期一律走库）。
 //   text  ：QMX_* 成对 → 否则 config.llm（现网实际生效的文本网关）
 //   image ：QMX_* 成对 → 否则 config.image.zikl（现网实际生效的生图通道，与文本网关不同源）
-//   video ：config.runninghub（base_url 用户不可配，固定平台地址）
+//   video ：config.runninghub（base_url 首启 seed 后可在「AI 模型配置」视频通道修改）
 function channelSeedCredentials() {
   const qmxUrl = process.env.QMX_BASE_URL
   const qmxKey = process.env.QMX_API_KEY
@@ -132,13 +132,15 @@ function isKnownAccountKey(key) {
   return LEGACY_ACCOUNT_KEYS.includes(key) || ACCOUNT_KEYS.includes(key)
 }
 
-// 视频通道的 3 条工作流定义（首启 seed 与旧库迁移共用同一份，避免两处定义漂移）。
+// 视频通道的工作流定义（首启 seed 与旧库迁移共用同一份，避免两处定义漂移）。
 // kind='video' 语义 = RunningHub 工作流：model_id 存 workflow_id、workflow_key 存键名，取值路径与生图/文本一致。
+// 打斗工作流（h3Combat）已于 2026-10-10 用户拍板移除：出片统一走 h3V4vc（V4 内置 combat LoRA）。
 function videoWorkflowDefs() {
   return [
     { key: 'h3V4vc', name: '全能V5工作流', id: config.runninghub.workflows.h3V4vc, is_default: 1, sort: 0 },
-    { key: 'h3Combat', name: '打斗工作流', id: config.runninghub.workflows.h3Combat, is_default: 0, sort: 1 },
-    { key: 'shotGridApp', name: '分镜网格出图', id: config.runninghub.workflows.shotGridApp, is_default: 0, sort: 2 },
+    // 出片工作流唯一（2026-10-07 批2）：提示词增强在平台编译期完成，不再有第二出片工作流。
+    // 可插拔引擎包（server/engines/*）的工作流条目【不在代码里播种】：
+    // 它们的云端 ID 只有使用者知道，由用户在「AI 模型配置 → 视频通道」手动添加。
   ]
 }
 
@@ -248,6 +250,12 @@ export function migrateLegacyModelConfig() {
 export function initModelConfig() {
   // 迁移必须先于 seeded 检查：真实库 seeded 已为 1，否则账号/条目永远停留在旧形态
   migrateLegacyModelConfig()
+  // 打斗工作流下线清理（2026-10-10，幂等）：从「AI 模型配置」抽屉移除 h3Combat 条目，
+  // 避免已 seed 过的旧库继续显示一个没有任何代码消费方的死工作流。
+  try {
+    const dropped = execute("DELETE FROM ai_model_entries WHERE kind = 'video' AND workflow_key = 'h3Combat'")
+    if (dropped.changes) console.log(`[modelConfig] 打斗工作流已下线：清理 ${dropped.changes} 条 h3Combat 登记行`)
+  } catch { /* 表不存在等极端场景不阻塞启动 */ }
   const seeded = queryOne("SELECT value FROM ai_model_config_meta WHERE key = 'seeded'")
   if (!seeded || String(seeded.value) !== '1') {
     transaction(() => {
@@ -272,7 +280,7 @@ export function initModelConfig() {
         insertEntry({ account_key: 'image', kind: 'image', name: m, model_id: m, is_default: i === 0 ? 1 : 0, sort_order: i })
       })
 
-      // 视频通道：3 条（出片主工作流 + 打斗 + 分镜网格出图）。
+      // 视频通道：2 条（出片主工作流 + 分镜网格出图）。
       // kind='video' 语义 = RunningHub 工作流（model_id 存 workflow_id、workflow_key 存键名），
       // 分镜网格出图此前只读 .env、不在抽屉里，现并入本条通道统一管理。
       for (const v of videoWorkflowDefs()) {
@@ -374,6 +382,15 @@ export function resolveWorkflowId(workflowKey) {
   const list = getCache().entries.filter((e) => e.kind === 'video' && e.workflow_key === key && e.enabled)
   const chosen = list.find((e) => e.is_default) || list[0] || null
   return (chosen && chosen.model_id) || ''
+}
+
+// 视频通道【当前生效默认】条目的工作流键：出片默认引擎跟随「AI 模型配置」里标默认的那个，
+// 不再由代码写死（页面配哪个就用哪个）。取值规则与 resolveWorkflowId / getDefaultImageEntry 一致；
+// 无启用条目 → 空串。
+export function getDefaultVideoWorkflowKey() {
+  const videos = getCache().entries.filter((e) => e.kind === 'video' && e.enabled)
+  const chosen = videos.find((e) => e.is_default) || videos[0] || null
+  return (chosen && chosen.workflow_key) || ''
 }
 
 // 该组【当前生效默认】的条目 id：在启用条目中优先取带 is_default 的，否则取排序最靠前者；
@@ -592,7 +609,7 @@ export function setDefault(id) {
   return true
 }
 
-// ── 连通测试（只做轻量鉴权探测，不跑工作流、不消耗计费；超时上限 AbortController）──
+// ── 连通测试（轻量探测：不跑工作流、不消耗计费；视频通道只探测账号信息接口，不覆盖出片所用的上传接口；超时上限 AbortController）──
 async function fetchProbe(url, init) {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS)
@@ -674,7 +691,7 @@ async function testOpenAICompatibleChannel(accountKey, label, model) {
 
 async function testVideoChannel() {
   const acc = getCache().accounts.video || {}
-  // baseURL 用户不可配，固定读 config（与 runninghub.js 一致）；apiKey 走运行时通道值
+  // baseURL / apiKey 均走运行时通道值（与 runninghub.js 一致），为空时回落 config
   const baseURL = String(acc.base_url || config.runninghub.baseURL || '')
   const apiKey = String(acc.api_key || '')
   if (!hasRealKey(apiKey)) return { ok: false, latencyMs: null, message: '视频通道 API Key 未配置（请在「AI 模型配置」填写）' }

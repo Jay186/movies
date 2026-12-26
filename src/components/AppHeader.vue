@@ -74,10 +74,13 @@ function confirmGuide() {
 </script>
 
 <template>
-  <header class="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-border bg-bg-primary/95 px-4 backdrop-blur">
-    <div class="flex min-w-0 shrink-0 items-center gap-2.5">
+  <!-- relative z-50：backdrop-blur 会创建 stacking context（z:auto），导致后绘制的 <main>
+       内容盖住 header 的全部后代——剧集下拉面板（absolute z-50 只在 header 上下文内有效）
+       被「剧本提示/编辑器」整面盖住、完全不可见。给 header 本身抬层级才是根治。 -->
+  <header class="relative z-50 flex min-h-14 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-bg-primary/95 px-3 py-2 backdrop-blur sm:px-4 xl:h-14 xl:flex-nowrap xl:gap-4 xl:py-0">
+    <div class="flex min-w-0 flex-1 items-center gap-2.5 xl:flex-none">
       <button
-        class="flex h-8 w-8 items-center justify-center rounded-btn text-text-secondary transition hover:bg-bg-hover hover:text-text-primary"
+        class="flex h-11 w-11 items-center justify-center rounded-btn text-text-secondary transition hover:bg-bg-hover hover:text-text-primary xl:h-8 xl:w-8"
         title="返回剧集列表"
         @click="router.push('/episodes')"
       >
@@ -85,12 +88,12 @@ function confirmGuide() {
           <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7" />
         </svg>
       </button>
-      <span class="max-w-[180px] truncate text-[13px] font-medium text-text-primary" :title="store.projectTitle">
+      <span class="hidden max-w-[180px] truncate text-[13px] font-medium text-text-primary md:block" :title="store.projectTitle">
         {{ store.projectTitle }}
       </span>
       <EpisodeSwitcher />
       <div
-        class="flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-micro font-medium"
+        class="hidden shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-micro font-medium sm:flex"
         :class="store.scriptConfirmed
           ? 'border-accent/30 bg-accent/10 text-accent'
           : 'border-border bg-bg-secondary text-text-secondary'"
@@ -100,10 +103,10 @@ function confirmGuide() {
       </div>
     </div>
 
-    <nav class="flex shrink-0 items-center gap-0.5 rounded-shell border border-border/70 bg-bg-secondary/60 p-1">
+    <nav class="header-steps order-3 flex w-full min-w-0 items-center gap-0.5 overflow-x-auto rounded-shell border border-border/70 bg-bg-secondary/60 p-1 xl:order-none xl:w-auto xl:shrink-0" aria-label="创作流程">
       <template v-for="(step, index) in steps" :key="step.key">
         <button
-          class="group relative flex items-center gap-2 rounded-[10px] px-2.5 py-1.5 transition"
+          class="group relative flex min-h-11 shrink-0 items-center gap-1 rounded-[10px] px-1.5 py-1.5 transition sm:gap-2 sm:px-2.5 xl:min-h-0"
           :class="{
             'bg-bg-hover': stepStatus(index) === 'current',
             'hover:bg-bg-hover/60': stepStatus(index) !== 'current' && isUnlocked(index),
@@ -143,16 +146,16 @@ function confirmGuide() {
           />
         </button>
         <div v-if="index < steps.length - 1" class="text-border-strong">
-          <svg class="h-3 w-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <svg class="h-2.5 w-2.5 sm:h-3 sm:w-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7" />
           </svg>
         </div>
       </template>
     </nav>
 
-    <div class="flex shrink-0 items-center gap-3">
+    <div class="flex shrink-0 items-center gap-2 sm:gap-3">
       <button
-        class="relative flex h-8 w-8 items-center justify-center rounded-btn transition"
+        class="relative flex h-11 w-11 items-center justify-center rounded-btn transition xl:h-8 xl:w-8"
         :class="showModelConfig ? 'bg-bg-hover text-accent' : 'text-text-secondary hover:bg-bg-hover hover:text-text-primary'"
         title="AI 模型配置"
         aria-label="AI 模型配置"
@@ -201,6 +204,12 @@ function confirmGuide() {
 </template>
 
 <style scoped>
+.header-steps {
+  scrollbar-width: none;
+}
+.header-steps::-webkit-scrollbar {
+  display: none;
+}
 .step-underline {
   animation: stepflash 0.9s ease-in-out 2;
 }

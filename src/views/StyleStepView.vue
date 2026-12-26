@@ -3,11 +3,13 @@ import { ref, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { api } from '../services/api'
 import { useProjectStore } from '../stores/project'
-import { toastError } from '../services/dialog'
+import { toastError, toastInfo } from '../services/dialog'
 import CreateStyleDialog from '../components/CreateStyleDialog.vue'
+import DirectorStylePickerDialog from '../components/DirectorStylePickerDialog.vue'
 
 const router = useRouter()
 const store = useProjectStore()
+const showDirectorPicker = ref(false)
 
 const activeCategory = ref('')
 const selectedKey = ref(store.currentStyle?.key || '')
@@ -25,16 +27,22 @@ const showDeleteDialog = ref(false)
 const deletingStyle = ref(null) 
 const deleting = ref(false)
 
+// 画风列表加载/刷新的单一实现：五处（初始加载、新建、编辑、导演卡、删除）
+// 原是五份复制粘贴，改结构只动这里
+async function refreshStyles() {
+  const data = await api.getStyles()
+  categories.value = data.categories.map((c) => ({
+    key: c.key,
+    label: c.label,
+    count: c.presets.length,
+    presets: c.presets,
+  }))
+  styles.value = data.categories.flatMap((c) => c.presets.map((p) => ({ ...p, category: c.key })))
+}
+
 onMounted(async () => {
   try {
-    const data = await api.getStyles()
-    categories.value = data.categories.map((c) => ({
-      key: c.key,
-      label: c.label,
-      count: c.presets.length,
-      presets: c.presets,
-    }))
-    styles.value = data.categories.flatMap((c) => c.presets.map((p) => ({ ...p, category: c.key })))
+    await refreshStyles()
     if (categories.value.length) {
       activeCategory.value = categories.value[0].key
     }
@@ -136,14 +144,7 @@ async function confirmExtract() {
 
 async function handleStyleCreated(style) {
   try {
-    const data = await api.getStyles()
-    categories.value = data.categories.map((c) => ({
-      key: c.key,
-      label: c.label,
-      count: c.presets.length,
-      presets: c.presets,
-    }))
-    styles.value = data.categories.flatMap((c) => c.presets.map((p) => ({ ...p, category: c.key })))
+    await refreshStyles()
     const custom = categories.value.find((c) => c.key === 'custom')
     if (custom) activeCategory.value = custom.key
     if (style?.key) {
@@ -157,14 +158,7 @@ async function handleStyleCreated(style) {
 
 async function handleStyleUpdated(style) {
   try {
-    const data = await api.getStyles()
-    categories.value = data.categories.map((c) => ({
-      key: c.key,
-      label: c.label,
-      count: c.presets.length,
-      presets: c.presets,
-    }))
-    styles.value = data.categories.flatMap((c) => c.presets.map((p) => ({ ...p, category: c.key })))
+    await refreshStyles()
     if (style?.key && style.key === selectedKey.value) {
       store.setStyle({ ...style, category: style.category || 'custom' })
     }
@@ -176,6 +170,26 @@ async function handleStyleUpdated(style) {
 function openCreate() {
   editingStyle.value = null
   showCreateDialog.value = true
+}
+
+function openDirectorPicker() {
+  showDirectorPicker.value = true
+}
+
+// 选了导演卡后画风已通过 createStyle 落库——这里刷新画风列表并切到 custom 分类
+async function handleDirectorPicked({ style }) {
+  try {
+    await refreshStyles()
+    const custom = categories.value.find((c) => c.key === 'custom')
+    if (custom) activeCategory.value = custom.key
+    if (style?.key) {
+      selectedKey.value = style.key
+      store.setStyle({ ...style, category: 'custom' })
+    }
+    toastInfo('已加入自定义画风', { detail: '可在「我的画风」里查看与微调 11 槽位' })
+  } catch (e) {
+    console.error('刷新画风列表失败:', e)
+  }
 }
 
 function openEdit(style) {
@@ -194,14 +208,7 @@ async function confirmDelete() {
   deleting.value = true
   try {
     await api.deleteStyle(style.key)
-    const data = await api.getStyles()
-    categories.value = data.categories.map((c) => ({
-      key: c.key,
-      label: c.label,
-      count: c.presets.length,
-      presets: c.presets,
-    }))
-    styles.value = data.categories.flatMap((c) => c.presets.map((p) => ({ ...p, category: c.key })))
+    await refreshStyles()
     if (selectedKey.value === style.key) {
       const custom = categories.value.find((c) => c.key === 'custom')
       if (custom && custom.presets.length) {
@@ -244,6 +251,14 @@ async function confirmDelete() {
         >
           <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4" /></svg>
           新增风格
+        </button>
+        <button
+          class="flex items-center gap-1.5 rounded-lg border border-accent/40 bg-accent/5 px-2.5 py-1 text-xs text-accent transition hover:border-accent hover:bg-accent/10"
+          title="按导演风格锁画风（74 张导演卡 + 自动转译 11 槽位）"
+          @click="openDirectorPicker"
+        >
+          <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 3v4M3 5h4M6 17v4m-2-2h4m5-14l2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5L12 3z" /></svg>
+          按导演风格锁
         </button>
       </div>
     </div>
@@ -313,17 +328,17 @@ async function confirmDelete() {
                 </div>
 
                 <div
-                  v-if="style.source === 'USER'"
                   class="absolute left-1.5 top-1.5 flex gap-1 opacity-0 transition group-hover:opacity-100"
                 >
                   <button
                     class="flex h-6 w-6 items-center justify-center rounded-md bg-black/55 text-white backdrop-blur transition hover:bg-accent hover:text-black"
-                    title="编辑"
+                    :title="style.source === 'USER' ? '编辑' : '填画风参数（系统画风仅槽位可改）'"
                     @click.stop="openEdit(style)"
                   >
                     <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 4h2m-1-1v2m-4 13l1-4 9-9 3 3-9 9-4 1z" /></svg>
                   </button>
                   <button
+                    v-if="style.source === 'USER'"
                     class="flex h-6 w-6 items-center justify-center rounded-md bg-black/55 text-white backdrop-blur transition hover:bg-red-500"
                     title="删除"
                     @click.stop="askDelete(style)"
@@ -335,6 +350,12 @@ async function confirmDelete() {
                   v-if="style.source === 'USER'"
                   class="absolute bottom-1.5 left-1.5 rounded bg-black/55 px-1.5 py-0.5 text-[10px] text-white backdrop-blur"
                 >我的</span>
+                <!-- P0-2：草稿画风徽标（is_draft=1，槽位未填齐，出片时已填槽位照常生效） -->
+                <span
+                  v-if="style.isDraft"
+                  class="absolute bottom-1.5 right-1.5 rounded bg-amber-500/80 px-1.5 py-0.5 text-[10px] font-medium text-black"
+                  title="槽位草稿：已填槽位出片照常生效，编辑里补齐后转正"
+                >草稿</span>
               </div>
               <div class="px-2 py-1.5">
                 <div class="truncate text-xs font-medium">{{ style.emoji }} {{ style.label }}</div>
@@ -365,9 +386,9 @@ async function confirmDelete() {
         </template>
       </div>
 
-      <div class="flex w-64 shrink-0 flex-col border-l border-border bg-bg-secondary/50 p-4">
-        <div v-if="selectedStyle" class="flex flex-1 flex-col">
-          <div class="aspect-square overflow-hidden rounded-xl border border-border bg-bg-primary">
+      <div class="flex w-64 shrink-0 flex-col overflow-hidden border-l border-border bg-bg-secondary/50 p-4">
+        <div v-if="selectedStyle" class="flex min-h-0 flex-1 flex-col">
+          <div class="aspect-square min-h-0 overflow-hidden rounded-xl border border-border bg-bg-primary">
             <img
               v-if="selectedStyle.coverUrl && !failed[selectedStyle.key]"
               :src="selectedStyle.coverUrl"
@@ -377,91 +398,93 @@ async function confirmDelete() {
             />
             <div v-else class="flex h-full w-full items-center justify-center text-6xl">{{ selectedStyle.emoji }}</div>
           </div>
-          <div class="mt-3">
+          <div class="mt-3 shrink-0">
             <div class="text-sm font-semibold">{{ selectedStyle.emoji }} {{ selectedStyle.label }}</div>
             <div class="mt-0.5 text-xs text-text-muted">{{ selectedStyle.labelEn }}</div>
           </div>
-          <div class="mt-3 flex-1 overflow-y-auto">
+          <div class="mt-3 min-h-0 flex-1 overflow-y-auto">
             <div class="text-[10px] font-medium uppercase tracking-wider text-text-muted">风格提示词</div>
             <p class="mt-1 text-xs leading-relaxed text-text-secondary">{{ selectedStyle.prompt }}</p>
           </div>
 
-          <div
-            v-if="hasExtractedAssets"
-            class="mb-3 rounded-lg border px-3 py-2 text-xs"
-            :class="
-              extractState === 'fresh' || extractState === 'done'
-                ? 'border-accent/40 bg-accent/5'
-                : 'border-amber-500/40 bg-amber-500/10'
-            "
-          >
+          <div class="shrink-0">
             <div
-              class="flex items-center gap-1.5 font-medium"
-              :class="extractState === 'fresh' || extractState === 'done' ? 'text-accent' : 'text-amber-400'"
+              v-if="hasExtractedAssets"
+              class="mb-3 rounded-lg border px-3 py-2 text-xs"
+              :class="
+                extractState === 'fresh' || extractState === 'done'
+                  ? 'border-accent/40 bg-accent/5'
+                  : 'border-amber-500/40 bg-amber-500/10'
+              "
             >
-              <svg v-if="extractState === 'fresh' || extractState === 'done'" class="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M5 13l4 4L19 7" /></svg>
-              <svg v-else class="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v4m0 4h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z" /></svg>
-              {{ extractState === 'fresh' || extractState === 'done' ? '资产已提取' : '资产需要更新' }}
+              <div
+                class="flex items-center gap-1.5 font-medium"
+                :class="extractState === 'fresh' || extractState === 'done' ? 'text-accent' : 'text-amber-400'"
+              >
+                <svg v-if="extractState === 'fresh' || extractState === 'done'" class="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M5 13l4 4L19 7" /></svg>
+                <svg v-else class="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v4m0 4h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z" /></svg>
+                {{ extractState === 'fresh' || extractState === 'done' ? '资产已提取' : '资产需要更新' }}
+              </div>
+              <div class="mt-1 text-text-secondary">
+                {{ extractedCounts.characters }} 角色 · {{ extractedCounts.scenes }} 场景 · {{ extractedCounts.props }} 道具
+              </div>
+              <div class="mt-1 text-[10px] leading-relaxed" :class="extractState === 'fresh' || extractState === 'done' ? 'text-text-muted' : 'text-amber-400/80'">
+                {{ extractStateHint }}
+              </div>
             </div>
-            <div class="mt-1 text-text-secondary">
-              {{ extractedCounts.characters }} 角色 · {{ extractedCounts.scenes }} 场景 · {{ extractedCounts.props }} 道具
+
+            <div class="mb-3 flex items-center gap-2 rounded-lg border border-border bg-bg-primary px-3 py-2 text-xs">
+              <span class="text-text-muted">预计提取：</span>
+              <span class="font-medium text-white">{{ assetEstimate.roles }} 角色</span>
+              <span class="text-text-muted">·</span>
+              <span class="font-medium text-white">{{ assetEstimate.scenes }} 场景</span>
             </div>
-            <div class="mt-1 text-[10px] leading-relaxed" :class="extractState === 'fresh' || extractState === 'done' ? 'text-text-muted' : 'text-amber-400/80'">
-              {{ extractStateHint }}
-            </div>
+
+            <template v-if="needsExtract">
+              <button
+                class="mt-4 w-full rounded-xl bg-amber-500 px-4 py-2.5 text-sm font-medium text-black transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-50"
+                :disabled="extracting || store.aiLoading"
+                @click="showConfirmDialog = true"
+              >
+                {{ extracting || store.aiLoading ? '提取中...' : '重新提取资产' }}
+              </button>
+              <button
+                class="mt-2 w-full text-center text-[11px] text-text-muted underline-offset-2 transition hover:text-white hover:underline"
+                @click="router.push('/settings')"
+              >
+                跳过，直接前往设定页 →
+              </button>
+            </template>
+
+            <template v-else-if="hasExtractedAssets">
+              <button
+                class="mt-4 w-full rounded-xl bg-accent px-4 py-2.5 text-sm font-medium text-black transition hover:bg-accent-hover"
+                @click="router.push('/settings')"
+              >
+                下一步：查看设定资产 →
+              </button>
+              <button
+                class="mt-2 w-full text-center text-[11px] text-text-muted underline-offset-2 transition hover:text-white hover:underline"
+                :disabled="extracting || store.aiLoading"
+                @click="showConfirmDialog = true"
+              >
+                {{ extracting || store.aiLoading ? '提取中...' : '画风有改动？重新提取并覆盖' }}
+              </button>
+            </template>
+
+            <template v-else>
+              <button
+                class="mt-4 w-full rounded-xl bg-amber-500 px-4 py-2.5 text-sm font-medium text-black transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-50"
+                :disabled="extracting || store.aiLoading"
+                @click="showConfirmDialog = true"
+              >
+                {{ extracting || store.aiLoading ? '提取中...' : '提取角色与场景资产' }}
+              </button>
+              <p class="mt-2 text-center text-[10px] leading-relaxed text-text-muted">
+                画风只做展示，点击提取才会消耗余额
+              </p>
+            </template>
           </div>
-
-          <div class="mb-3 flex items-center gap-2 rounded-lg border border-border bg-bg-primary px-3 py-2 text-xs">
-            <span class="text-text-muted">预计提取：</span>
-            <span class="font-medium text-white">{{ assetEstimate.roles }} 角色</span>
-            <span class="text-text-muted">·</span>
-            <span class="font-medium text-white">{{ assetEstimate.scenes }} 场景</span>
-          </div>
-
-          <template v-if="needsExtract">
-            <button
-              class="mt-4 w-full rounded-xl bg-amber-500 px-4 py-2.5 text-sm font-medium text-black transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-50"
-              :disabled="extracting || store.aiLoading"
-              @click="showConfirmDialog = true"
-            >
-              {{ extracting || store.aiLoading ? '提取中...' : '重新提取资产' }}
-            </button>
-            <button
-              class="mt-2 w-full text-center text-[11px] text-text-muted underline-offset-2 transition hover:text-white hover:underline"
-              @click="router.push('/settings')"
-            >
-              跳过，直接前往设定页 →
-            </button>
-          </template>
-
-          <template v-else-if="hasExtractedAssets">
-            <button
-              class="mt-4 w-full rounded-xl bg-accent px-4 py-2.5 text-sm font-medium text-black transition hover:bg-accent-hover"
-              @click="router.push('/settings')"
-            >
-              下一步：查看设定资产 →
-            </button>
-            <button
-              class="mt-2 w-full text-center text-[11px] text-text-muted underline-offset-2 transition hover:text-white hover:underline"
-              :disabled="extracting || store.aiLoading"
-              @click="showConfirmDialog = true"
-            >
-              {{ extracting || store.aiLoading ? '提取中...' : '画风有改动？重新提取并覆盖' }}
-            </button>
-          </template>
-
-          <template v-else>
-            <button
-              class="mt-4 w-full rounded-xl bg-amber-500 px-4 py-2.5 text-sm font-medium text-black transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-50"
-              :disabled="extracting || store.aiLoading"
-              @click="showConfirmDialog = true"
-            >
-              {{ extracting || store.aiLoading ? '提取中...' : '提取角色与场景资产' }}
-            </button>
-            <p class="mt-2 text-center text-[10px] leading-relaxed text-text-muted">
-              画风只做展示，点击提取才会消耗余额
-            </p>
-          </template>
         </div>
         <div v-else class="flex flex-1 items-center justify-center text-center text-sm text-text-muted">
           <div>
@@ -549,5 +572,10 @@ async function confirmDelete() {
         </div>
       </div>
     </Teleport>
+
+    <DirectorStylePickerDialog
+      v-model="showDirectorPicker"
+      @picked="handleDirectorPicked"
+    />
   </div>
 </template>

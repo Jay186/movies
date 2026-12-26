@@ -5,17 +5,19 @@ export const STORAGE_KEYS = {
   PENDING_ASSET_GENS: 'wb_pending_asset_gens',
   IMAGE_MODEL: 'assetImageModel',
   VIDEO_MODEL: 'shotVideoModel',
+  // 出片提示词管线（builtin/ctxir）：会话级默认选择，模式与 VIDEO_MODEL 完全一致
+  PIPELINE: 'shotPromptPipeline',
 }
 export const STORAGE_KEY_PREFIX = {
   EXTRACT_FP: 'extract-fp-',
   STORYBOARD_FP: 'storyboard-fp-',
+  FIX_REMAINING: 'sb-fix-remaining-',
 }
 
 export const POLL = {
   INTERVAL_MS: 8000,
   MAX_POLLS: {
     IMAGE_JOB: 40,
-    SHOT_GRID: 45,
     VIDEO_JOB: 60,
   },
 }
@@ -24,10 +26,8 @@ export const TIMEOUTS = {
   ASSET_GEN_MS: 15 * 60 * 1000, 
 }
 export const DELAYS = {
-  LOAD_RETRY_MS: 1200, 
-  POLL_ERROR_RETRY_MS: 3000, 
-  FULL_GEN_ERROR_STREAK: 10, 
-  RESULT_BANNER_MS: 5000, 
+  LOAD_RETRY_MS: 1200,
+  RESULT_BANNER_MS: 5000,
 }
 
 export const BATCH_GEN = {
@@ -46,6 +46,15 @@ export const DEFAULTS = {
   EMPTY_SUMMARY: '（暂无摘要）',
   AI_GREETING: '你可以先输入创作想法，我来生成剧本；也可以先导入剧本，再继续告诉我怎么修改。',
   ASPECT_RATIO: '9:16 (Portrait Widescreen)',
+}
+
+export const STORYBOARD_EDIT_OPTIONS = {
+  shotTypes: ['全景', '中景', '近景', '特写'],
+  // 机位 9 档（2026-11-18 对齐服务端 CAMERA_ANGLE_VALUES 唯一事实源）：下拉此前只有
+  // 生成引导的 5 档，存量镜的 背面/正侧/俯拍/仰拍（落库合法值）在编辑弹窗显示空白/首项，
+  // 视觉误导可能导致误改。俯拍/仰拍在服务端归一属俯仰维，保留选项以正确回显存量值。
+  cameraAngles: ['正面', '侧45度', '侧面', '正侧', '背面', '过肩', '主观', '俯拍', '仰拍'],
+  cameraElevations: ['', '微俯', '俯拍', '大俯角', '微仰', '仰拍', '大仰角'],
 }
 
 export const ASPECT_RATIO_OPTIONS = [

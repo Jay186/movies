@@ -1,189 +1,68 @@
-import fs from 'node:fs'
-import path from 'node:path'
-import { chatCompletion } from './doubao.js'
-import { tasksDir } from '../paths.js'
+import { DIALOGUE_LINE_RE } from './scriptSyntax.js'
+import { parseScriptDocument } from './scriptDocument.js'
 
-const CANONICAL_SCENE_RE = /^场次[一二三四五六七八九十\d]+[：:]\s*(.+)/
+export { DIALOGUE_LINE_RE } from './scriptSyntax.js'
 
-const VARIANT_SCENE_RES = [
-  /^[\t ]*【\s*场次\s*[^】]*】[\t ]*[：:]?[\t ]*(.*)$/,
-  /^[\t ]*===\s*场次\s*[^=]*?===[\t ]*[：:]?[\t ]*(.*)$/,
-  /^[\t ]*第\s*[0-9一二三四五六七八九十百]+\s*场[\t ]*[：:、.\-～—\s][\t ]*(.*)$/,
-  /^[\t ]*Scene\s*\d+[\t ]*[：:\-.]?[\t ]*(.*)$/i,
-  /^场次[一二三四五六七八九十\d]+[ \t]+(.+)$/,
-]
-
-const DIALOGUE_LINE_RE = /^[\t ]*([^（\t:：""]+?)(（([^）]+)）)?[\t\s]*[：:]?[\t ]*["“]([^”"]*)["”][\t ]*$/
-
-const LLM_SPLIT_MIN_LENGTH = 600
-const LLM_SPLIT_MAX_LENGTH = 4000
-
-const SCENE_LINE_RE = /^[\t ]*场次\s*([一二三四五六七八九十\d]+)\s*[：:\s]\s*(.+)$/
-
-export function splitScriptScenes(script) {
-  const lines = String(script || '').replace(/\r\n/g, '\n').split('\n')
-  const scenes = []
-  let current = null
-  let seq = 0
-  for (const line of lines) {
-    const m = line.match(SCENE_LINE_RE)
+// 台词序列（去引号、trim）：AI 整理的原文保留校验基准。带说话人台词与引号独行台词都提取。
+export function dialogueSequenceOf(text) {
+  const out = []
+  for (const line of String(text || '').split('\n')) {
+    const l = line.trim()
+    if (!l) continue
+    const m = l.match(DIALOGUE_LINE_RE)
     if (m) {
-      if (current) scenes.push(current)
-      seq++
-      current = {
-        sceneNumber: chineseNumeralToInt(m[1]) ?? seq,
-        title: m[2].trim(),
-        text: line + '\n',
-      }
-    } else if (current) {
-      current.text += line + '\n'
-    }
-  }
-  if (current) scenes.push(current)
-  if (!scenes.length && String(script || '').trim()) {
-    scenes.push({ sceneNumber: 1, title: '', text: String(script).trim() })
-  }
-  return scenes.map((s) => ({ ...s, text: s.text.trim() }))
-}
-
-function chineseNumeralToInt(s) {
-  const t = String(s || '').trim()
-  if (/^\d+$/.test(t)) return Number(t)
-  const digits = { 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 }
-  if (t === '十') return 10
-  let m = /^十([一二三四五六七八九])$/.exec(t)
-  if (m) return 10 + digits[m[1]]
-  m = /^([一二三四五六七八九])十([一二三四五六七八九])?$/.exec(t)
-  if (m) return digits[m[1]] * 10 + (m[2] ? digits[m[2]] : 0)
-  return digits[t] ?? null
-}
-
-function detectSceneLines(lines) {
-  const found = []
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]
-    const canonical = line.match(CANONICAL_SCENE_RE)
-    if (canonical) {
-      found.push({ index: i, title: canonical[1].trim(), canonical: true })
+      const s = String(m[4] ?? m[5] ?? '').trim()
+      if (s) out.push(s)
       continue
     }
-    for (const re of VARIANT_SCENE_RES) {
-      const m = line.match(re)
-      if (m) {
-        found.push({ index: i, title: (m[1] || '').trim(), canonical: false })
-        break
-      }
-    }
+    const q = l.match(/^[「『“"]([^」』”"]+)[」』”"]$/)
+    if (q) out.push(q[1].trim())
   }
-  return found
+  return out
 }
 
-function normalizeDialogueLines(lines) {
-  let touched = false
-  const out = lines.map((line) => {
-    const m = line.match(DIALOGUE_LINE_RE)
-    if (!m) return line
-    const name = m[1].trim()
-    if (!name) return line
-    const emotion = m[3] ? `（${m[3]}）` : ''
-    const normalized = `${name}${emotion}："${m[4]}"`
-    if (normalized !== line) touched = true
-    return normalized
-  })
-  return { lines: out, touched, speakers: collectSpeakers(lines) }
+// AI 整理输出的硬校验：台词序列逐字保留（不漏/不增/不改字/不换序）。
+// 返回 null=通过；否则返回可读的错误说明（中文，直接给用户看）。
+export function checkDialoguePreserved(raw, normalized) {
+  const before = dialogueSequenceOf(raw)
+  const after = dialogueSequenceOf(normalized)
+  if (JSON.stringify(before) === JSON.stringify(after)) return null
+  const setAfter = new Set(after)
+  const lost = before.filter((t) => !setAfter.has(t))
+  if (lost.length) return `AI 丢失了 ${lost.length} 条台词（如「${lost[0].slice(0, 20)}…」），已拒收`
+  const setBefore = new Set(before)
+  const added = after.filter((t) => !setBefore.has(t))
+  if (added.length) return `AI 新增/改写了 ${added.length} 条台词（如「${added[0].slice(0, 20)}…」），已拒收`
+  return 'AI 调整了台词顺序，已拒收'
 }
 
-function collectSpeakers(lines) {
-  const speakers = []
-  for (const line of lines) {
-    const m = line.match(DIALOGUE_LINE_RE)
-    const name = m?.[1]?.trim()
-    if (name && !speakers.includes(name)) speakers.push(name)
-  }
-  return speakers
+// 兼容入口：统一从 ScriptDocument 派生。无有效场标时不再伪造「场次1」，
+// 由 scriptValidation 返回 SCRIPT_NO_SCENE_HEADING 阻断，AI 修复走显式差异确认接口。
+export function splitScriptScenes(script, metaLabels = []) {
+  const document = parseScriptDocument(script, { metaLabels })
+  return (document.scenes || []).map((scene, index) => ({
+    sceneNumber: index + 1,
+    title: scene.title || '',
+    text: scene.sourceText || '',
+  }))
 }
 
-function normalizeScriptFormat(script) {
-  const text = String(script || '').replace(/\r\n/g, '\n')
-  const lines = text.split('\n')
-  const sceneLines = detectSceneLines(lines)
-
-  if (sceneLines.length === 0) {
-    const { lines: normalized, speakers } = normalizeDialogueLines(lines)
-    const header = ['场次1：（标题待补）']
-    if (speakers.length) {
-      header.push('', `场景：（待补充：内景/外景·地点·时间·天气）`, `人物：${speakers.join('、')}`)
-    }
-    const framed = [...header, '', ...normalized, ''].join('\n')
-    return { text: framed, changed: true, status: 'none' }
-  }
-
-  if (sceneLines.every((s) => s.canonical)) {
-    return { text, changed: false, status: 'standard' }
-  }
-
-  const markerByIndex = new Map(sceneLines.map((s) => [s.index, s]))
-  const { lines: dialogueNormalized } = normalizeDialogueLines(lines)
-  const out = dialogueNormalized.map((line, i) => {
-    if (!markerByIndex.has(i)) return line
-    const seq = sceneLines.findIndex((s) => s.index === i) + 1
-    const title = markerByIndex.get(i).title || '（标题待补）'
-    return `场次${seq}：${title}`
-  })
-  return { text: out.join('\n'), changed: true, status: 'variant' }
-}
-
-async function splitScenesWithLLM(script) {
-  const messages = [
-    {
-      role: 'system',
-      content: `你是剧本格式化助手。下面这份剧本没有任何场次标记。请在场景切换的合适位置插入场次标记行，规则：
-- 标记行格式严格为「场次N：标题」，N 从 1 开始连续递增
-- 只允许插入标记行，正文内容一字不改、不删不增、不调整顺序、不添加任何其他文字
-- 标题根据该场内容概括（2-8 个字）
-- 直接输出插入标记后的完整剧本，不要任何解释或前后缀`,
-    },
-    { role: 'user', content: script },
-  ]
-  return chatCompletion(messages, { temperature: 0.2, maxTokens: 6000 })
+export function normalizeScriptFormat(script) {
+  const original = String(script || '')
+  if (!original.trim()) return { text: original, changed: false, status: 'empty' }
+  const document = parseScriptDocument(original)
+  if (!document.scenes.length) return { text: original, changed: false, status: 'none' }
+  const changed = document.normalizedText !== original
+  return { text: document.normalizedText, changed, status: changed ? 'variant' : 'standard' }
 }
 
 export async function ensureStandardScript(script, opts = {}) {
   const original = String(script || '')
   if (!original.trim()) return { text: original, changed: false, method: 'standard' }
-
-  let result = normalizeScriptFormat(original)
-  if (result.status === 'standard') {
-    return { text: result.text, changed: false, method: 'standard' }
-  }
-  if (result.status === 'variant') {
-    return { text: result.text, changed: true, method: 'regex' }
-  }
-
-  const bodyLength = result.text.replace(/\s/g, '').length
-  const framedText = result.text
-  if (bodyLength >= LLM_SPLIT_MIN_LENGTH && bodyLength <= LLM_SPLIT_MAX_LENGTH) {
-    try {
-      const llmText = await splitScenesWithLLM(framedText)
-      const hasMarker = String(llmText || '')
-        .split('\n')
-        .some((l) => CANONICAL_SCENE_RE.test(l))
-      const notTruncated = String(llmText || '').replace(/\s/g, '').length >= bodyLength * 0.6
-      if (hasMarker && notTruncated) {
-        backupOriginalScript(original, opts.episodeId, 'llm-split')
-        return { text: llmText.trim() + '\n', changed: true, method: 'llm' }
-      }
-    } catch {
-    }
-  }
-  return { text: framedText, changed: true, method: 'regex' }
-}
-
-function backupOriginalScript(original, episodeId, tag) {
-  try {
-    if (!fs.existsSync(tasksDir)) fs.mkdirSync(tasksDir, { recursive: true })
-    const file = path.join(tasksDir, `script-original-${episodeId || 'unknown'}-${Date.now()}-${tag}.txt`)
-    fs.writeFileSync(file, original, 'utf8')
-  } catch {
+  const result = normalizeScriptFormat(original)
+  return {
+    text: result.text,
+    changed: result.changed,
+    method: result.status === 'standard' ? 'standard' : 'regex',
   }
 }

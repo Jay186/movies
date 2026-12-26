@@ -19,6 +19,8 @@ const percent = computed(() => {
 const hasTotal = computed(() => percent.value !== null)
 
 const active = computed(() => props.progress?.active !== false)
+const interrupted = computed(() => props.progress?.interrupted === true)
+const failed = computed(() => props.progress?.failed === true)
 
 const elapsedText = computed(() => {
   const ms = props.progress?.elapsedMs
@@ -44,7 +46,7 @@ const countText = computed(() => {
     class="rounded-panel border px-3.5 py-2.5 animate-fade-up transition-colors"
     :class="active
       ? 'border-info/30 bg-info/10'
-      : 'border-ok/30 bg-ok/10'"
+      : interrupted ? 'border-warn/30 bg-warn/10' : failed ? 'border-danger/30 bg-danger/10' : 'border-ok/30 bg-ok/10'"
     role="status"
     aria-live="polite"
   >
@@ -58,6 +60,20 @@ const countText = computed(() => {
         <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"></path>
       </svg>
       <svg
+        v-else-if="interrupted"
+        class="h-3.5 w-3.5 shrink-0 text-warn"
+        fill="none" stroke="currentColor" viewBox="0 0 24 24"
+      >
+        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M6 6l12 12M18 6L6 18" />
+      </svg>
+      <svg
+        v-else-if="failed"
+        class="h-3.5 w-3.5 shrink-0 text-danger"
+        fill="none" stroke="currentColor" viewBox="0 0 24 24"
+      >
+        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M6 6l12 12M18 6L6 18" />
+      </svg>
+      <svg
         v-else
         class="h-3.5 w-3.5 shrink-0 text-ok"
         fill="none" stroke="currentColor" viewBox="0 0 24 24"
@@ -68,10 +84,10 @@ const countText = computed(() => {
       <span
         v-if="phaseLabel && !compact"
         class="shrink-0 rounded-full px-2 py-0.5 text-micro font-medium"
-        :class="active ? 'bg-info/20 text-info' : 'bg-ok/20 text-ok'"
+        :class="active ? 'bg-info/20 text-info' : interrupted ? 'bg-warn/20 text-warn' : failed ? 'bg-danger/10 text-danger' : 'bg-ok/20 text-ok'"
       >{{ phaseLabel }}</span>
 
-      <span class="min-w-0 flex-1 truncate" :class="active ? 'text-info' : 'text-ok'">
+      <span class="min-w-0 flex-1 truncate" :class="active ? 'text-info' : interrupted ? 'text-warn' : failed ? 'text-danger' : 'text-ok'">
         {{ progress.message || '处理中…' }}
       </span>
 
@@ -88,7 +104,7 @@ const countText = computed(() => {
       <div
         v-if="hasTotal"
         class="h-full rounded-full transition-all duration-500"
-        :class="active ? 'bg-info' : 'bg-ok'"
+        :class="active ? 'bg-info' : interrupted ? 'bg-warn' : failed ? 'bg-danger' : 'bg-ok'"
         :style="{ width: percent + '%' }"
       />
       <div

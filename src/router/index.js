@@ -23,6 +23,13 @@ const routes = [
     meta: { tab: 'script', title: '剧本' },
   },
   {
+    path: '/script-format',
+    name: 'script-format',
+    component: () => import('../views/ScriptFormatView.vue'),
+    // tab 归属剧本步骤（导航高亮一致）；转换器是剧本前置工具，不受「先确认剧本」守卫限制
+    meta: { tab: 'script', title: '剧本格式转换' },
+  },
+  {
     path: '/art',
     name: 'art',
     component: () => import('../views/StyleStepView.vue'),

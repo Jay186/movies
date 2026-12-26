@@ -38,11 +38,9 @@ const manualFields = ref(new Set())
 const episodeAssets = ref({ characters: [], scenes: [], props: [] })
 const existingMediaShots = ref(0)
 const createUnknownAssets = ref(false)
-const enrichMissing = ref(true)
 const mergeShort = ref(false)
 const mergeByScene = ref(true)
 const sceneMaxDuration = ref(15)
-const enrichStatus = ref(null)
 const aiParse = ref(false)
 
 const scenes = computed(() => result.value?.scenes || [])
@@ -122,11 +120,9 @@ function reset() {
   activeTab.value = 'upload'
   dragOver.value = false
   createUnknownAssets.value = false
-  enrichMissing.value = true
   mergeShort.value = false
   mergeByScene.value = true
   sceneMaxDuration.value = 15
-  enrichStatus.value = null
   aiParse.value = false
   if (fileInput.value) fileInput.value.value = ''
 }
@@ -221,7 +217,8 @@ async function processFile(file) {
 
 async function runAiParse(fileText) {
   try {
-    const res = await api.extractStoryboardFromFile({ episodeId: props.episodeId, fileContent: fileText })
+    // 道具为空视为合法态直接放行（剧本确实可以没有道具）；角色/场景为空仍会被后端 409 拦下走本地解析兜底
+    const res = await api.extractStoryboardFromFile({ episodeId: props.episodeId, fileContent: fileText, allowMissingProps: !episodeAssets.value.props.length })
     const scenes = res?.storyboard?.scenes || []
     if (!scenes.length) {
       errorMsg.value = 'AI 智能解析未返回镜头，已回退到本地解析结果'
@@ -376,28 +373,6 @@ async function handleImport() {
 
     if (createUnknownAssets.value && unknownCount.value) {
       await createAssets()
-    }
-
-    if (enrichMissing.value) {
-      const missing = scenes.value
-        .flatMap((s) => s.shots || [])
-        .filter((sh) => !(sh.integratedMultimodalDescription || '').trim()).length
-      if (missing > 0) {
-        enrichStatus.value = 'loading'
-        store.startSbProgressPolling(props.episodeId)
-        try {
-          const res = await api.enrichStoryboard(props.episodeId, { onlyMissing: true })
-          enrichStatus.value = res?.failed > 0
-            ? `提示词补全：${res.enriched} 条成功 / ${res.failed} 条失败`
-            : `提示词补全完成：${res?.enriched || missing} 条`
-        } catch (e) {
-          enrichStatus.value = '提示词补全失败：' + (e.message || '未知错误') + '（可稍后在分镜页手动补全）'
-        } finally {
-          store.stopSbProgressPolling()
-          store.settleSbProgress('提示词补全完成')
-          store.clearSbProgressAfter()
-        }
-      }
     }
 
     store.saveStoryboardInfo(store.scriptContent)
@@ -574,7 +549,7 @@ async function createAssets() {
                   :key="f"
                   class="rounded bg-bg-card px-2 py-1 text-[11px] text-text-muted"
                 >
-                  {{ { shotType: '景别', cameraMovement: '运镜', soundEffects: '音效', overallSoundscape: '环境声', nonDiegeticMusic: '配乐', dialogue: '台词', actionNote: '动作说明', integratedMultimodalDescription: 'AI 提示词', finalFrame: '最终画面', characters: '角色', sceneAssets: '场景', propAssets: '道具' }[f] || f }}
+                  {{ { shotType: '景别', cameraMovement: '运镜', soundEffects: '音效', overallSoundscape: '环境声', nonDiegeticMusic: '配乐', dialogue: '台词', actionNote: '动作说明', finalFrame: '最终画面', characters: '角色', sceneAssets: '场景', propAssets: '道具' }[f] || f }}
                   {{ result.stats.coverage[f] }}/{{ totalShots }}
                 </span>
               </div>
@@ -676,7 +651,6 @@ async function createAssets() {
                     <span v-if="shot.shotType" class="rounded bg-bg-hover px-1.5 py-0.5 text-[10px]">{{ shot.shotType }}</span>
                     <span v-if="shot.duration" class="rounded bg-bg-hover px-1.5 py-0.5 text-[10px]">{{ shot.duration }}s</span>
                     <span v-if="shot.cameraMovement" class="rounded bg-bg-hover px-1.5 py-0.5 text-[10px]">{{ shot.cameraMovement }}</span>
-                    <span v-if="shot.integratedMultimodalDescription" class="rounded bg-green-500/15 px-1.5 py-0.5 text-[10px] text-green-400">已带 AI 提示词</span>
                   </div>
                   <p class="mb-2 leading-relaxed text-text-secondary">{{ shot.description || '（这一镜没有描述）' }}</p>
                   <p v-if="shot.dialogue?.text" class="mb-2 text-[11px] text-text-muted">
@@ -727,21 +701,11 @@ async function createAssets() {
             </label>
             <label
               class="flex cursor-pointer items-center gap-2 text-[11px] text-text-secondary"
-              title="文件里已经写好 AI 视频提示词的镜头会原样保留，只为缺提示词的镜头调用"
-            >
-              <input v-model="enrichMissing" type="checkbox" class="accent-amber-400" />
-              为缺少 AI 提示词的镜头自动补全
-            </label>
-            <label
-              class="flex cursor-pointer items-center gap-2 text-[11px] text-text-secondary"
               title="勾选后，把已读出的分镜内容交给规整型 LLM 重新提取为标准镜头结构（不创作、不增删镜头、不改动你给定的时长，只做结构归一与资产名对齐）。大模型调用，耗时更长"
             >
               <input v-model="aiParse" type="checkbox" class="accent-sky-400" />
               AI 智能解析
             </label>
-            <span v-if="enrichStatus" class="text-[11px]" :class="enrichStatus === 'loading' ? 'text-text-muted animate-pulse' : enrichStatus.includes('失败') ? 'text-red-400' : 'text-emerald-400'">
-              {{ enrichStatus === 'loading' ? '正在补全提示词...' : enrichStatus }}
-            </span>
           </div>
           <span v-else class="text-[10px] text-text-muted">导入后可在分镜页继续编辑</span>
 

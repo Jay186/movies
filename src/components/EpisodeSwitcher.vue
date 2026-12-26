@@ -70,7 +70,7 @@ function goManage() {
   <div ref="rootRef" class="relative">
     <button
       type="button"
-      class="flex h-7 items-center gap-2 rounded-md border bg-bg-secondary px-2.5 text-xs transition"
+      class="flex h-11 items-center gap-2 rounded-md border bg-bg-secondary px-2.5 text-xs transition xl:h-8"
       :class="
         open
           ? 'border-accent text-white shadow-[0_0_0_3px_rgba(199,255,0,0.08)]'

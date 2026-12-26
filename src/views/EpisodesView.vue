@@ -1,8 +1,10 @@
 <script setup>
-import { computed, onMounted } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useProjectStore } from '../stores/project'
 import { ASPECT_RATIO_OPTIONS } from '../constants/app'
+import { toastSuccess } from '../services/dialog'
+import ImportFullScriptDialog from '../components/ImportFullScriptDialog.vue'
 
 const router = useRouter()
 const store = useProjectStore()
@@ -28,6 +30,8 @@ const ratioLabel = computed(() => {
   return opt ? `${opt.label} ${opt.desc}` : store.aspectRatio
 })
 
+// C4 年代锚/世界锚卡/分集规划三件套已于 2026-10-23 整体下线（零使用 + 机检零命中）。
+
 function hasScript(ep) {
   return (ep.script_content || '').trim().length > 0
 }
@@ -42,6 +46,18 @@ async function openEpisode(ep) {
 
 async function addEpisode() {
   await store.addEpisode({ title: '' })
+}
+
+const showImportFull = ref(false)
+
+async function handleFullImported(result) {
+  await store.loadEpisodes(store.currentProjectId)
+  // 导入可能复用/更新了当前所在集（典型：空白第 1 集被整本第 1 集填入）。库已更新
+  // 但 store 仍是导入前状态：剧本页显示空白、scriptConfirmed 不刷新，资产提取会被
+  // extractAssets 的前置校验（store.scriptContent 为空）拦下——用户以为导入失败。
+  const touched = (result?.episodes || []).some((e) => Number(e.id) === Number(store.currentEpisodeId))
+  if (touched) await store.loadEpisode(store.currentEpisodeId)
+  toastSuccess(`整本导入完成，共生成 ${result?.episodes?.length || ''} 集`)
 }
 
 async function removeEpisode(ep) {
@@ -72,6 +88,13 @@ async function removeEpisode(ep) {
             <h1 class="text-xl font-semibold">{{ store.projectTitle }} · 剧集</h1>
             <p class="mt-1 text-sm text-white/40">点任一集进入它的剧本页 · 数据按集隔离，默认都在第 1 集</p>
           </div>
+          <div class="flex items-center gap-3">
+            <button
+              class="rounded-sm bg-[#c7ff00] px-4 py-2 text-sm font-medium text-black transition hover:bg-[#d6ff4a]"
+              @click="showImportFull = true"
+            >
+              整本导入分集
+            </button>
           <div class="flex items-center gap-2 pb-0.5" title="项目级设置：该项目所有集的分镜图与出片统一使用此比例；只影响新生成的内容">
             <span class="text-xs text-white/40">默认比例</span>
             <select
@@ -85,6 +108,7 @@ async function removeEpisode(ep) {
                 class="bg-[#1a1a1a]"
               >{{ opt.label }}（{{ opt.desc }}）</option>
             </select>
+          </div>
           </div>
         </div>
         <p class="mt-1 text-[11px] text-white/25">当前 {{ ratioLabel }} · 对该项目下所有集生效：分镜图与出片统一使用，已生成的内容不会被追溯修改</p>
@@ -132,5 +156,6 @@ async function removeEpisode(ep) {
         </button>
       </div>
     </main>
+    <ImportFullScriptDialog v-model="showImportFull" :project-id="store.currentProjectId" @imported="handleFullImported" />
   </div>
 </template>

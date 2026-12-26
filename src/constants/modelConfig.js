@@ -1,5 +1,7 @@
 // AI 模型配置抽屉：内置建议值与全部文案
 // 约束：模型名 / 地址等业务与环境信息不得散落硬编码在组件里，统一收敛到本文件。
+import { computed } from 'vue'
+import { VIDEO_ENGINES } from '../data/videoEngines'
 
 // 账号键（与后端 model-config 路由的 :key 一致）：三条用途通道，各自独立配置
 export const ACCOUNT_KEYS = ['text', 'image', 'video']
@@ -10,7 +12,7 @@ export const ACCOUNT_KEYS = ['text', 'image', 'video']
 export const ACCOUNT_META = {
   text: { name: '文本通道', role: '文本大模型 · 剧本 / 分镜 / 资产 / 翻译 / 质检', baseUrlReadonly: false, caps: ['text'] },
   image: { name: '生图通道', role: '生图模型 · 角色 / 场景 / 道具 / 分镜帧', baseUrlReadonly: false, caps: ['image'] },
-  video: { name: '视频通道', role: 'RunningHub 工作流 · 出片 / 出图', baseUrlReadonly: true, caps: ['video'] },
+  video: { name: '视频通道', role: 'RunningHub 工作流 · 出片 / 出图', baseUrlReadonly: false, caps: ['video'] },
 }
 
 // 文本大模型降级兜底建议值：仅当「可用模型」接口失败且列表为空时作为候选展示，仍允许自由填写
@@ -23,15 +25,36 @@ export const TEXT_MODEL_SUGGESTIONS = [
 ]
 
 // 视频通道工作流「适用引擎」选项：决定后端套用哪套 nodeMap 节点映射
-// 标签即用途：出片（打斗 / 全能）与出图（分镜网格）共用 video 通道
-export const VIDEO_WORKFLOW_KEYS = [
-  { value: 'h3Combat', label: '打斗' },
-  { value: 'h3V4vc', label: '全能V5' },
-  { value: 'shotGridApp', label: '分镜网格出图' },
-]
+// 标签即用途：出片（全能V5，打斗增强已内置）与出图（分镜网格）共用 video 通道
+// 打斗工作流（h3Combat）已下线：打斗镜头由全能V5 自动加载打斗 LoRA
+//
+// 选项由出片引擎表派生（内置引擎 + 运行时合并的引擎包），不再手写第二份清单：
+// 引擎包被删除后，这里自动少一项。
+//
+// 非引擎的工作流键（原本只有「分镜网格出图」shotGridApp）已于 2026-11-26 按用户要求
+// 整体移除：单镜「出图」按钮一并摘除，分镜图改由工具栏「批量出图」（图片通道）生成。
+// 恢复方式：`server/generated/removed-20261126/` 下有代码与配置快照（该目录是生成物，
+// 可能被清空，需要长期保留请自行转存）。
+const NON_ENGINE_WORKFLOW_KEYS = []
+
+export const VIDEO_WORKFLOW_KEYS = computed(() => {
+  const out = []
+  for (const e of VIDEO_ENGINES) {
+    if (e.workflowKey) out.push({ value: e.workflowKey, label: e.short || e.label })
+  }
+  for (const o of NON_ENGINE_WORKFLOW_KEYS) {
+    if (!out.some((x) => x.value === o.value)) out.push(o)
+  }
+  return out
+})
+
+// 新增条目时的默认工作流键（= 引擎表首项）
+export function defaultVideoWorkflowKey() {
+  return VIDEO_WORKFLOW_KEYS.value[0]?.value || ''
+}
 
 export function videoWorkflowKeyLabel(key) {
-  return VIDEO_WORKFLOW_KEYS.find((o) => o.value === key)?.label || ''
+  return VIDEO_WORKFLOW_KEYS.value.find((o) => o.value === key)?.label || ''
 }
 
 // 条目类型元信息：capTitle/capNote/capRight 为设计稿的分区标题与说明
@@ -49,7 +72,7 @@ export const ENTRY_KINDS = {
     kind: 'video',
     label: 'RunningHub 工作流',
     capTitle: 'RunningHub 工作流',
-    capNote: '出片（打斗 / 全能）/ 出图（分镜网格）· 按 RunningHub 计费',
+    capNote: '出片（全能V5）/ 出图（分镜网格）· 按 RunningHub 计费',
     capRight: '可配多个，出片 / 出图时可选',
     addLabel: '＋ 添加工作流',
     idLabel: 'Workflow ID',
@@ -98,10 +121,11 @@ export const MODEL_CONFIG_TEXT = {
 
   loading: '正在加载模型配置…',
   emptyEntries: '还没有配置，点下面的按钮添加一条',
-  // 生图条目改为「下拉选中即添加」，空态与占位文案单独一套
-  imageEmptyEntries: '还没有配置，从下方下拉选择模型添加',
-  imageAddPlaceholder: '下拉选择生图模型，选中即添加',
-  imageAddFallback: '＋ 手动填写模型 ID',
+  // 生图条目：下拉候选选中即添加，也可直接输入任意模型 ID 后点「新增」
+  imageEmptyEntries: '还没有配置，在下方输入模型 ID 后点「新增」',
+  imageAddPlaceholder: '输入或选择生图模型 ID',
+  imageAddBtn: '新增',
+  imageAddFallback: '＋ 手动填写（名称 / ID 分开设置）',
   imageAlreadyAdded: (name) => `「${name}」已在列表里，不用重复添加`,
   loadFailed: '模型配置加载失败',
   retry: '重试',

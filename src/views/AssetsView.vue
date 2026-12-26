@@ -8,19 +8,24 @@ import { promptDialog, toastWarn, toastError, toastInfo, toastSuccess } from '..
 import { MODEL_CONFIG_TEXT } from '../constants/modelConfig'
 import StyleBadge from '../components/StyleBadge.vue'
 import AssetFormDialog from '../components/AssetFormDialog.vue'
+import AssetCard from '../components/AssetCard.vue'
 import LibraryAssetPicker from '../components/LibraryAssetPicker.vue'
 import AssetDetailDialog from '../components/AssetDetailDialog.vue'
+import AssetAliasDialog from '../components/AssetAliasDialog.vue'
 import { characterColor } from '../constants/palette'
 import SpatialGroupCard from '../components/SpatialGroupCard.vue'
 import SceneMemberCard from '../components/SceneMemberCard.vue'
 import {
   countOrphanAnchors,
+  countAvailableOrphanAnchors,
   isGroupLocked as groupLockViewIsGroupLocked,
   isSceneLocked as groupLockViewIsSceneLocked,
   matchOrphanAnchor,
 } from '../utils/groupLockView.js'
 import { hasId, indexOfId, sameId, toIdKey, toIdKeySet, makeLocalId } from '../utils/assetId.js'
 import { TYPE_CHARACTER, TYPE_SCENE, TYPE_PROP, assetLabel } from '../constants/assetTypes'
+import { alertSourceLabel, summarizeAlertSources, ALERT_SOURCE_ACTIONS } from '../data/alertSources'
+import { confirmDialog } from '../services/dialog'
 
 const store = useProjectStore()
 const modelConfigStore = useModelConfigStore()
@@ -102,14 +107,25 @@ const assetCollections = {
     list: () => store.characters,
     save: api.saveCharacters,
     label: assetLabel(TYPE_CHARACTER),
-    fields: ['name', 'role', 'description', 'nameEn', 'descriptionEn'],
+    // 一个角色都没有是合法中间态（删光后可重建）
+    allowEmpty: true,
+    // saveDetail 只按这张清单把弹窗里改过的值写回对象，漏了就是"填了保存不进去"：
+    // performance_profile（表演档案）由详情弹窗编辑，必须在列（updateProjectCharacter
+    // 契约：显式传值=更新主档）。anti_drift（反漂移）/ design_system（造型体系）已于
+    // 2026-11-05 全链路下线（与外观描述双事实源冲突），不再提交。
+    // 【2026-10-25】age_anchor/body_type/identity_markers（人物锚卡三件套）已下线；
+    // appearance（服装锁）转为内部字段（IP 锚定链路在写，UI 不再提交）——两者 DB 列
+    // 均保留，存量数据不破坏。
+    fields: ['name', 'role', 'description', 'performance_profile'],
     // 「改造」对话框的示例：C 端用户不必自己琢磨怎么描述，点一下就能套用
-    editExamples: ['戴一条红色针织围巾', '背一个棕色小书包', '换成冬季厚披风'],
+    editExamples: ['换一顶宽檐草帽', '加一副圆框眼镜', '换成墨绿色长风衣'],
     create: (data, id) => ({
       id,
       name: data.name,
       role: data.role || '配角',
       description: data.description || '',
+      appearance: data.appearance || '',
+      performance_profile: data.performance_profile || '',
       color: characterColor(store.characters.length),
     }),
   },
@@ -123,7 +139,9 @@ const assetCollections = {
     // 场景允许清空（一场都没有是合法中间态）
     allowEmpty: true,
     afterDeleteEmpty: () => exitSceneMultiSelect(),
-    fields: ['name', 'description', 'lightingEn', 'titleEn', 'summaryEn', 'location'],
+    // air_medium（空气介质层）由详情弹窗编辑，必须进 fields 才能随保存落库；
+    // time_of_day 没有编辑入口，靠 store 映射原样回传保值，不进这张清单
+    fields: ['name', 'description', 'location', 'air_medium'],
     create: (data, id) => ({ id, name: data.name, description: data.description || '' }),
     generate: (item, doGenerate) => {
       const grp = sceneGroupOf(item.id)
@@ -148,7 +166,9 @@ const assetCollections = {
     list: () => store.props,
     save: api.saveProps,
     label: assetLabel(TYPE_PROP),
-    fields: ['name', 'description', 'nameEn', 'descriptionEn', 'owner'],
+    // 一个道具都没有是合法中间态（删光后可重建）
+    allowEmpty: true,
+    fields: ['name', 'description', 'owner'],
     editExamples: ['换成木质材质', '表面加一些磨损痕迹', '换成暖色调配色'],
     create: (data, id) => ({ id, name: data.name, description: data.description || '' }),
   },
@@ -166,7 +186,8 @@ const tabs = computed(() =>
   ASSET_TABS.map((t) => ({
     key: t.key,
     label: assetLabel(t.type),
-    count: assetCollections[t.type].list().length,
+    // 计数与页签展示同一数据源（场景=renderedScenes），不再与页头总数出现双口径
+    count: t.list().length,
   }))
 )
 
@@ -183,6 +204,66 @@ function onMoreExtract() {
   showMoreMenu.value = false
   if (store.aiLoading) return
   store.extractAssets()
+}
+
+const showAliasDialog = ref(false)
+function openAliasRules() {
+  showMoreMenu.value = false
+  showAliasDialog.value = true
+}
+
+async function handleAliasApplied() {
+  if (store.currentEpisodeId) await store.switchEpisode(store.currentEpisodeId)
+}
+
+// ── 资产台账（Skill 台账三件：状态表 / 接线单 / M形态，服务端从 DB 实时推导）──
+const showLedger = ref(false)
+const ledgerLoading = ref(false)
+const ledger = ref(null)
+
+async function openLedger() {
+  showMoreMenu.value = false
+  showLedger.value = true
+  ledgerLoading.value = true
+  try {
+    ledger.value = await api.getAssetLedger(store.currentEpisodeId)
+  } catch (e) {
+    toastError('台账加载失败', { detail: String(e.message) })
+    showLedger.value = false
+  } finally {
+    ledgerLoading.value = false
+  }
+}
+
+function exportLedgerMd() {
+  const d = ledger.value
+  if (!d) return
+  const lines = [`# ${d.title || '本集'} 资产台账`, '']
+  lines.push('## 一、素材清单状态汇总表', '')
+  lines.push('| 序号 | 图号 | 素材类型 | 内容 | 状态 | M形态 | 备注 |')
+  lines.push('|------|------|----------|------|------|-------|------|')
+  for (const r of d.statusTable) lines.push(`| ${r.seq} | ${r.assetKey} | ${r.type} | ${r.content} | ${r.status} | ${r.form || '—'} | ${r.note || ''} |`)
+  lines.push('', `合计 ${d.summary.total}：✅${d.summary.done} / 🔄${d.summary.reused} / ⏳${d.summary.pending} / ❌${d.summary.unconfirmed}`, '')
+  lines.push('## 二、素材接线单（喂给出片时每张图管什么）', '')
+  lines.push('| 图号 | 资产 | 参考图 | 只控制 | 不控制 |')
+  lines.push('|------|------|--------|--------|--------|')
+  for (const w of d.wiringSheet) lines.push(`| ${w.assetKey} | ${w.name}（${w.type}） | ${w.refReady ? '有图' : '无图'} | ${w.controls} | ${w.notControls} |`)
+  lines.push('', '## 三、M形态声明', '')
+  lines.push('- M2（图已入库）：' + (d.statusTable.filter((r) => r.form === 'M2').map((r) => r.assetKey).join('、') || '无'))
+  lines.push('- M1（编号已定、图未出）：' + (d.statusTable.filter((r) => r.form === 'M1').map((r) => r.assetKey).join('、') || '无'))
+  // 九宫格治理刀③：最近 H3 出片 9 图槽形态随台账导出（与服务端 slot-audit 审计同源）
+  if (Array.isArray(d.h3Feeds) && d.h3Feeds.length) {
+    lines.push('', '## 四、最近 H3 出片参考（实际喂进 9 图槽的资产）', '')
+    for (const feed of d.h3Feeds) {
+      lines.push(`- ${feed.createdAt} · 出片单元 ${feed.shotId ?? '—'}：` + (feed.slots.map((s) => `${s.slot}·${s.kind}(${s.source})`).join('、') || '（无实图槽）'))
+    }
+  }
+  const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' })
+  const a = document.createElement('a')
+  a.href = URL.createObjectURL(blob)
+  a.download = `${d.title || 'episode'}-资产台账.md`
+  a.click()
+  URL.revokeObjectURL(a.href)
 }
 
 function goStylePage() {
@@ -220,7 +301,71 @@ onMounted(() => {
   }
   document.addEventListener('keydown', onSceneEsc)
   document.addEventListener('click', onDocClickMore)
+  store.loadAlerts()
 })
+
+// —— 资产/场景提醒条（2026-11-01 C 端分流）——
+// 无镜归属的告警（提取对账/旧图未继承/空间组/重映射等集级事项）在它们发生的环节展示：
+// 设定页。出片页（VideoView）只保留挂在镜上的出片质量告警。「处置」只表示已知悉。
+const unattachedAlerts = computed(() => store.alertsUnattached())
+const assetAlertSources = computed(() => summarizeAlertSources(unattachedAlerts.value))
+const breakdownItems = computed(() => (store.scriptOutline?.scenes || []).flatMap((scene) => scene.breakdown || []))
+const nonVisualBreakdown = computed(() => breakdownItems.value.filter((item) => item.category && !['cast', 'prop', 'scene'].includes(item.category)))
+const breakdownGroups = computed(() => {
+  const map = new Map()
+  for (const item of nonVisualBreakdown.value) {
+    const key = item.categoryLabel || item.category
+    if (!map.has(key)) map.set(key, [])
+    map.get(key).push(item)
+  }
+  return [...map.entries()]
+})
+async function dismissOneUnattached(a) {
+  const r = await store.resolveAlerts({ id: a.id })
+  if (!r?.success) toastWarn('处置失败', { detail: '可点「刷新」重试' })
+}
+async function dismissAllUnattached() {
+  const list = unattachedAlerts.value
+  if (!list.length) return
+  const ok = await confirmDialog({
+    title: `标记 ${list.length} 条提醒为已处置`,
+    description: '这批是资产/场景环节的提醒（提取留痕、待人工核对项等）。仅记录「已知悉」，不会改动任何资产或图片。',
+    confirmText: '全部标记已处置',
+    cancelText: '先不标',
+    tone: 'warn',
+  })
+  if (!ok) return
+  let done = 0
+  for (const a of list) {
+    const r = await store.resolveAlerts({ id: a.id })
+    if (r?.success) done++
+  }
+  if (done) toastSuccess(`已标记 ${done} 条提醒为已处置`)
+}
+// 告警动作（2026-11-01 一键修）：route 型跳编辑环节；api 型平台直接修复后刷新提醒列表
+const assetAlertAction = (a) => ALERT_SOURCE_ACTIONS[a.source] || null
+const runningAlertAction = ref('')
+async function runAlertAction(a) {
+  const action = assetAlertAction(a)
+  if (!action || runningAlertAction.value) return
+  if (action.route) { router.push(action.route); return }
+  runningAlertAction.value = action.api
+  try {
+    if (action.api === 'cleanupOrphanLocks') {
+      const r = await api.cleanupOrphanLocks({ episodeId: store.currentEpisodeId })
+      toastSuccess(`${action.successTip}（${Number(r?.removed) || 0} 条）`)
+    } else if (action.api === 'reanalyzeSceneAnalysis') {
+      toastInfo('正在重新分析场景空间，请稍候…')
+      const r = await api.reanalyzeSceneAnalysis({ episodeId: store.currentEpisodeId })
+      toastSuccess(r?.lightingResolved ? action.successTip : '重新分析完成')
+    }
+    await store.loadAlerts()
+  } catch (e) {
+    toastError('操作失败', { detail: e.message })
+  } finally {
+    runningAlertAction.value = ''
+  }
+}
 
 onBeforeUnmount(() => {
   document.removeEventListener('keydown', onSceneEsc)
@@ -247,7 +392,8 @@ function isEditableTarget(el) {
 }
 
 watch(activeTab, (val) => {
-  if (val !== 'scenes') exitSceneMultiSelect()
+  if (val === 'scenes') fetchSceneGroups(true)
+  else exitSceneMultiSelect()
 })
 
 function goNext() {
@@ -263,7 +409,7 @@ function goToScript() {
   router.push('/script')
 }
 
-async function saveAssets(type, { silent = false, allowEmpty = false } = {}) {
+async function saveAssets(type, { silent = false, allowEmpty = false, extraBody = {} } = {}) {
   const config = assetCollections[type]
   if (!config || !store.currentEpisodeId) {
     if (!silent) toastWarn('当前没有选中的集，数据无法保存')
@@ -273,6 +419,7 @@ async function saveAssets(type, { silent = false, allowEmpty = false } = {}) {
     await config.save(store.currentEpisodeId, {
       [config.key]: config.list(),
       ...(allowEmpty ? { allowEmpty: true } : {}),
+      ...extraBody,
     })
     await store.loadEpisode(store.currentEpisodeId)
     // 场景保存后立刻刷新组状态，不等 800ms 防抖：
@@ -293,34 +440,35 @@ function openDialog(type) {
 
 async function handleLibrarySelect(payload) {
   const items = Array.isArray(payload) ? payload : (payload.items || [])
-  const type = Array.isArray(payload) ? libraryPickerType.value : (payload.type || libraryPickerType.value)
-
-  if (replaceMode.value && replaceTarget.value) {
-    const coverUrl = items[0]?.cover_url || ''
-    if (coverUrl) {
-      const { type: t, id } = replaceTarget.value
-      const target = assetCollections[t]?.list().find(x => sameId(x.id, id))
-      if (target) target.imageUrl = coverUrl
-      await saveAssets(t)
-      if (t === TYPE_SCENE && activeTab.value === 'scenes') fetchSceneGroups(true)
+  // 素材库在本页只有「换图」一种用途（replaceTarget 由打开方设置）；
+  // 早年预留的"从素材库新增资产"分支从未可达，已删
+  if (!replaceMode.value || !replaceTarget.value) return
+  const coverUrl = items[0]?.cover_url || ''
+  if (coverUrl) {
+    const { type, id } = replaceTarget.value
+    if (type === TYPE_CHARACTER) {
+      // 角色走三层级联（剧集→项目主档→IP 库），只改剧集层会留下两层裂图；
+      // 文件已在素材库，端点只换引用不写盘
+      try {
+        const r = await api.applyCharacterImage(store.currentEpisodeId, id, coverUrl)
+        await store.loadEpisode(store.currentEpisodeId)
+        toastSuccess(`已更新参考图${r?.ipUpdated ? '（项目主档与 IP 库已同步）' : ''}${r?.descriptionCorrected ? '，外观描述已按图校正' : ''}`)
+      } catch (e) {
+        toastError('换图失败', { detail: String(e.message || '未知错误') })
+      }
+      replaceMode.value = false
+      replaceTarget.value = null
+      return
     }
-    replaceMode.value = false
-    replaceTarget.value = null
-    return
-  }
-
-  const cfg = assetCollections[type]
-  if (!cfg) return
-  const list = cfg.list()
-  for (const item of items) {
-    const name = item.name || ''
-    const desc = item.description || ''
-    const coverUrl = item.cover_url || ''
-    if (!list.find(x => x.name === name)) {
-      list.push({ ...cfg.create({ name, description: desc }, makeLocalId()), imageUrl: coverUrl })
+    const target = assetCollections[type]?.list().find(x => sameId(x.id, id))
+    if (target) {
+      target.imageUrl = coverUrl
+      const ok = await saveAssets(type)
+      if (ok && type === TYPE_SCENE && activeTab.value === 'scenes') fetchSceneGroups(true)
     }
   }
-  await saveAssets(type)
+  replaceMode.value = false
+  replaceTarget.value = null
 }
 
 async function handleCreate(data) {
@@ -334,11 +482,16 @@ async function handleSelect(items) {
   const cfg = assetCollections[dialogType.value]
   if (!cfg) return
   const list = cfg.list()
+  let added = 0
   for (const item of items) {
     const name = item.name || item.title || ''
     if (!list.find(x => x.name === name)) {
       list.push(cfg.create({ name, role: item.role, description: item.description || item.summary || '' }, makeLocalId()))
+      added++
     }
+  }
+  if (added < items.length) {
+    toastInfo(`已添加 ${added} 个，${items.length - added} 个与本集现有${cfg.label}重名，已跳过`)
   }
   await saveAssets(dialogType.value)
 }
@@ -352,7 +505,10 @@ async function performAssetDelete(type, id) {
   if (index < 0) return
   const item = list[index]
   list.splice(index, 1)
-  const ok = await saveAssets(type, { silent: true, allowEmpty: !!config.allowEmpty })
+  // 删除道具时显式告知后端被删名字：后端据此同步清掉分镜里的引用（改名不走这条路，
+  // 改名由 ID 联动）——否则残留引用会让出片在校验阶段被判「引用的资产不存在」。
+  const extraBody = type === TYPE_PROP && item?.name ? { removedNames: [item.name] } : {}
+  const ok = await saveAssets(type, { silent: true, allowEmpty: !!config.allowEmpty, extraBody })
   if (!ok) {
     list.splice(Math.min(index, list.length), 0, item)
     toastError(`删除${config.label}失败`, { detail: '已还原该卡片，请重试' })
@@ -368,10 +524,15 @@ async function deleteAsset(type, id) {
   const item = config.list().find((x) => x.id === id)
   const label = config.label
   const name = item?.name || ''
+  // 道具删除会联动清掉分镜里的引用（后端 propagatePropDelete）：必须在确认弹窗里说清，
+  // 否则用户以为只是删一张卡片，实际分镜数据被改了却毫不知情。角色/场景无此联动，不加。
+  const refNote = type === TYPE_PROP && name
+    ? '分镜里引用它的镜头会同步移除该道具引用（镜头正文里提到的名字不会自动改，需人工检查）。'
+    : ''
 
   openConfirmDialog({
     title: `删除${label}${name ? `「${name}」` : ''}？`,
-    message: `将永久删除该${label}及其图片，删除后无法恢复。`,
+    message: `将永久删除该${label}及其图片，删除后无法恢复。${refNote}`,
     confirmText: '删除',
     cancelText: '取消',
     danger: true,
@@ -530,6 +691,9 @@ const sceneGroups = ref([])
 const sceneReviewPending = ref(0)
 const sceneGroupsError = ref(false)
 const sceneGroupsLoading = ref(false)
+// 组状态是否已成功加载过至少一次：首次加载前 localGroup 兜底会把已建立的老组
+// 渲染成"已跳过+空参考图"的假状态（episode=7 实证：v2 重析拉长加载窗口时被截图误认 BUG）
+const sceneGroupsReady = ref(false)
 // 出图计划（/scene-out-plan）：过时角标的数据源，随组列表一起刷新
 const sceneOutPlan = ref(null)
 const groupBusyKey = ref('')
@@ -559,6 +723,7 @@ async function fetchSceneGroups(force = false) {
     sceneGroups.value = Array.isArray(status?.groups) ? status.groups : []
     sceneReviewPending.value = Number(status?.pending) || 0
     sceneGroupsError.value = false
+    sceneGroupsReady.value = true
     // 布局总路由状态（全开/全关）：拉组列表时同步刷新，失败静默保持原值
     api.getLayoutRoute(store.currentEpisodeId).then((r) => {
       layoutRoute.value = r?.route === 'off' ? 'off' : 'on'
@@ -649,6 +814,9 @@ function orphanAnchorForGroup(group) {
   return matchOrphanAnchor(group, locksOverview.value)
 }
 const orphanAnchorCount = computed(() => countOrphanAnchors(locksOverview.value))
+// 图为空/已丢失的孤儿锚只算数据库残留，不参与红色告警（否则会宣称「参考图还在」）
+const orphanAnchorAvailableCount = computed(() => countAvailableOrphanAnchors(locksOverview.value))
+const orphanAnchorLostCount = computed(() => Math.max(0, orphanAnchorCount.value - orphanAnchorAvailableCount.value))
 
 async function fetchGroupLocks() {
   if (!store.currentEpisodeId) return
@@ -689,15 +857,114 @@ async function toggleGroupLock(group) {
 async function relockAllGroups() {
   if (!store.currentEpisodeId) return
   try {
-    const r = await api.lockGrouping({ episodeId: store.currentEpisodeId, note: '孤儿锚事故后重新锁定' })
-    toastSuccess(`已按当前分组重新锁定（${r?.locked ?? 0} 个场景）`, {
-      detail: '这能防止分组再变；已失效的那张参考图需要重新生成才会恢复生效',
+    const r = await api.lockGrouping({ episodeId: store.currentEpisodeId, note: '重新锁定分组（对齐提取确认值）' })
+    toastSuccess(`已按提取确认的空间组重新锁定（${r?.locked ?? 0} 个场景）`, {
+      detail: '旧组名的参考图会自动跟到新组名下，不会失效；分组之后也不会再被重析改掉',
     })
     await fetchGroupLocks()
     await fetchSceneGroups(true)
   } catch (e) {
     toastError('重新锁定失败', { detail: String(e.message) })
   }
+}
+
+// 清理孤儿锚（组名已不在当前分组里的参考图记录）：出图永远不会再引用它们，
+// 删掉只是清数据库残行，不动任何场景的图，也不改当前分组。
+async function clearOrphanAnchors() {
+  if (!store.currentEpisodeId) return
+  const groups = [...new Set(
+    (locksOverview.value.orphanAnchors || []).map((a) => String(a?.group || '').trim()).filter(Boolean)
+  )]
+  if (!groups.length) return
+  const lostN = groups.length - orphanAnchorAvailableCount.value
+  openConfirmDialog({
+    title: `清理 ${groups.length} 条失效参考图记录？`,
+    message: `这些组的组名已不在当前分组里，出图不会再引用它们${lostN ? `（其中 ${lostN} 条的图片文件也已丢失）` : '，但图片文件仍保留在磁盘上'}。清理只删除数据库里的参考图记录，不删除图片文件，也不改动任何场景与当前分组。`,
+    confirmText: '清理',
+    cancelText: '取消',
+    danger: true,
+    onConfirm: async () => {
+      const results = await Promise.allSettled(
+        groups.map((group) => api.decideSpatialGroupReview({ episodeId: store.currentEpisodeId, group, action: 'clear' }))
+      )
+      const ok = results.filter((r) => r.status === 'fulfilled').length
+      const failed = results.length - ok
+      if (!ok) {
+        toastError('清理失败', { detail: String(results.find((r) => r.status === 'rejected')?.reason?.message || '未知错误') })
+        return
+      }
+      toastSuccess(`已清理 ${ok} 条失效参考图记录`, {
+        detail: failed ? `另有 ${failed} 条清理失败，可重试` : '场景与当前分组未受影响',
+      })
+      await fetchGroupLocks()
+      await fetchSceneGroups(true)
+    },
+  })
+}
+
+const reanalyzing = ref(false)
+
+// 同源出图：整组合成一张多机位合集图一次生成、按格裁切回写各场景。
+// 跨图一致性（植被分布/小径/云量等）由同源构造保证，不靠事后逐张核对。
+function generateGroupGrid(group) {
+  const memberIds = (group.memberScenes || []).map((m) => m.id)
+  if (memberIds.length < 2 || memberIds.length > 4 || sceneBatchGenerating.value) return
+  layoutGateCheck(group, {
+    actionLabel: '同源出图',
+    onProceed: () => {
+      const haveN = (group.memberScenes || []).filter((m) => m.hasImage).length
+      openConfirmDialog({
+        title: `同源出图「${group.repSceneTitle || group.group}」的 ${memberIds.length} 个场景？`,
+        message: `把这 ${memberIds.length} 个视点合在一张多机位合集图里一次生成，再裁切到各场景——空间结构、植被与光照在一次生成里自洽，跨图一致性最强。${haveN ? `组内 ${haveN} 张已有图会被合集覆盖。` : ''}（消耗一次出图额度）`,
+        confirmText: '同源出图',
+        cancelText: '取消',
+        onConfirm: async () => {
+          sceneBatchGenerating.value = true
+          groupBusyKey.value = group.group
+          try {
+            const r = await api.generateGroupGrid({ episodeId: store.currentEpisodeId, group: group.group })
+            const n = (r?.written || []).length
+            toastSuccess(`同源出图完成：${n} 个场景已裁切落图`, {
+              detail: (r?.failedCells ?? 0) > 0 ? `另有 ${r.failedCells} 格裁切失败，可重试或对该场景单独出图` : '全部格裁切成功',
+            })
+            await fetchSceneGroups(true)
+          } catch (e) {
+            toastError('同源出图失败', { detail: String(e.message) })
+          } finally {
+            sceneBatchGenerating.value = false
+            groupBusyKey.value = ''
+          }
+        },
+      })
+    },
+  })
+}
+
+// 仅重析：强制重跑场景空间分析，不重建资产。用途：补齐组级光照常量/空间关系等
+// 空产出、让分组对齐最新事实（提取确认值 > LLM，锁定仍最优先）。
+async function reanalyzeScenes() {
+  if (!store.currentEpisodeId || reanalyzing.value) return
+  openConfirmDialog({
+    title: '重新分析场景空间？',
+    message: '会强制重跑一次场景空间分析（消耗一次 AI 调用）：补齐组级光照常量与空间关系、纠正分组漂移。已锁定的组保持不动，约十几秒到两分钟。',
+    confirmText: '开始分析',
+    cancelText: '取消',
+    onConfirm: async () => {
+      reanalyzing.value = true
+      try {
+        const r = await api.reanalyzeSceneAnalysis({ episodeId: store.currentEpisodeId })
+        toastSuccess('场景重新分析完成', {
+          detail: `已重跑 ${Number(r?.sceneCount || 0)} 个场景的空间分析，组级事实与分组已按最新事实与锁定补齐`,
+        })
+        await fetchSceneGroups(true)
+        await fetchGroupLocks()
+      } catch (e) {
+        toastError('重新分析失败', { detail: String(e.message) })
+      } finally {
+        reanalyzing.value = false
+      }
+    },
+  })
 }
 
 async function restoreBaselineVersion(group, version) {
@@ -838,6 +1105,9 @@ function localGroup(name, scenes) {
 // 场景列表来自剧集接口、分组来自组状态接口，两者有时间差；
 // 用 store 里权威的 spatialGroup 先合成出组卡，新场景就不会先掉进平铺小卡区
 const renderGroups = computed(() => {
+  // 首次成功加载前不合成兜底假组：此时由骨架屏接管（sceneGroupsLoading && !renderGroups.length）；
+  // 加载过一次后，兜底只服务"刚归组、状态接口还没刷新"的新场景（下方原有逻辑）
+  if (!sceneGroupsReady.value) return sceneGroups.value
   const inStatus = new Set()
   for (const g of sceneGroups.value) {
     for (const m of (g.memberScenes || [])) {
@@ -1058,14 +1328,8 @@ async function deleteGroupBaseline(group) {
     toastInfo('这组还没有图可删')
     return
   }
-  openConfirmDialog({
-    title: `删除「${rep.name}」的图片？`,
-    message: '只清空图片，场景卡片和描述都保留；之后可以重新上传，或让 AI 重画一张。',
-    confirmText: '删除图片',
-    cancelText: '取消',
-    danger: true,
-    onConfirm: () => deleteSceneImageOnly(rep),
-  })
+  // 与成员卡入口共用同一个确认弹窗（原这里复制了一份相同文案）
+  onDeleteSceneImageClick(rep)
 }
 
 function refreshGroup(group, mode = 'parallel') {
@@ -1756,13 +2020,10 @@ function openGroupReview() {
   }
 }
 
-watch(activeTab, (val) => {
-  if (val === 'scenes') fetchSceneGroups(true)
-})
-
 watch(() => store.currentEpisodeId, () => {
   sceneGroups.value = []
   sceneReviewPending.value = 0
+  sceneGroupsReady.value = false
   sceneOutPlan.value = null
   layoutRoute.value = 'on'
   locksOverview.value = { locks: [], orphanAnchors: [] }
@@ -1829,6 +2090,14 @@ async function onAudioFileSelected(e) {
         if (idx >= 0 && updated) {
           store.characters[idx].audioUrl = updated.audio_url || updated.audioUrl || ''
         }
+        // 参考音体检结论此前只在响应里、前端零消费（写侧单腿）。上传是唯一触发点，
+        // 用现有 toast 把 delivery 迁移风险与体检问题直接回显给用户。
+        const aq = updated?.audioQuality
+        if (aq) {
+          const notes = [aq.deliveryNote, ...(aq.issues || []).map(i => i.message)].filter(Boolean)
+          if (aq.verdict === 'fail') toastWarn('音色参考体检未通过', { detail: notes.slice(0, 3).join('；') })
+          else if (notes.length) toastInfo('音色参考已上传', { detail: notes.slice(0, 3).join('；') })
+        }
       } catch (err) {
         toastError('音频上传失败', { detail: String(err.message || err) })
       } finally {
@@ -1887,7 +2156,10 @@ async function saveDetail(data) {
   showDetailDialog.value = false
 
   const list = cfg?.list() || []
-  const updated = list.find(x => x.name === data.name)
+  // 保存后重载列表，对象已被整体替换，需找回"同一个资产"来触发补图：
+  // 场景保存按 id 更新、id 稳定（优先按 id）；角色/道具是删表重插、id 每次都变，
+  // 只能按名兜底（同名时取第一个，与旧行为一致）
+  const updated = list.find(x => sameId(x.id, oldId)) || list.find(x => x.name === data.name)
   const latestId = updated?.id || oldId
 
   if (!hasImage && data.description && data.description.trim()) {
@@ -1898,11 +2170,51 @@ async function saveDetail(data) {
   }
 }
 
-function handleLocalUpload(type, item) {
+// 角色从素材库挑图（卡片「素材库」按钮）：打开选择器，选中后经 handleLibrarySelect
+// → apply-image 端点三层级联换图
+function handleLibraryPick(type, item) {
   replaceMode.value = true
   replaceTarget.value = { type, id: item.id }
   libraryPickerType.value = type
   showLibraryPicker.value = true
+}
+
+function handleLocalUpload(type, item) {
+  if (type !== TYPE_CHARACTER) {
+    handleLibraryPick(type, item)
+    return
+  }
+  // 角色「本地上传」直接重传（级联 剧集→项目主档→IP 库 三层），不进素材库；
+  // 想从素材库挑图仍可通过换图入口（handleLibrarySelect → apply-image 同样级联）
+  const input = document.createElement('input')
+  input.type = 'file'
+  input.accept = 'image/*'
+  input.onchange = async () => {
+    const file = input.files?.[0]
+    if (!file) return
+    if (!file.type.startsWith('image/')) {
+      toastWarn('请选择图片文件')
+      return
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      toastWarn('图片大小不能超过 10MB', { detail: '请先压缩后再上传' })
+      return
+    }
+    try {
+      const base64 = await new Promise((resolve, reject) => {
+        const reader = new FileReader()
+        reader.onload = () => resolve(reader.result)
+        reader.onerror = reject
+        reader.readAsDataURL(file)
+      })
+      const r = await api.uploadCharacterImage(store.currentEpisodeId, item.id, base64)
+      await store.loadEpisode(store.currentEpisodeId)
+      toastSuccess(`已更新「${item.name}」的参考图${r?.ipUpdated ? '（项目主档与 IP 库已同步）' : ''}${r?.descriptionCorrected ? '，外观描述已按图校正' : ''}`)
+    } catch (e) {
+      toastError('上传失败', { detail: String(e.message || '未知错误') })
+    }
+  }
+  input.click()
 }
 
 function openConfirmDialog({ title, message, confirmText = '确认', altConfirmText = '', cancelText = '取消', danger = false, onConfirm, onAltConfirm = null }) {
@@ -2086,6 +2398,65 @@ function genDesc(item) { return item.name + '：' + (item.description || '') }
 
 <template>
   <div class="flex h-full w-full flex-col">
+    <!-- 资产/场景提醒条（2026-11-01 C 端分流）：无镜归属的告警在发生的环节展示 -->
+    <div
+      v-if="unattachedAlerts.length"
+      class="flex shrink-0 flex-col gap-2 border-b border-warn/25 bg-warn/[0.07] px-6 py-2.5"
+    >
+      <div class="flex items-start gap-3">
+        <svg class="mt-px h-4 w-4 shrink-0 text-warn" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z" />
+        </svg>
+        <span class="min-w-0 flex-1 text-[12px] leading-relaxed text-warn">
+          资产/场景有 <b class="font-mono">{{ unattachedAlerts.length }}</b> 条提醒{{ assetAlertSources.length ? `（${assetAlertSources.join(' / ')}）` : '' }}。
+          <span class="text-warn/75">多为提取留痕或待人工核对项，逐条见下方；「处置」只表示已知悉，不会改动任何资产。</span>
+        </span>
+        <button
+          class="shrink-0 rounded-full border border-warn/40 px-2.5 py-0.5 text-micro text-warn transition hover:bg-warn/15"
+          @click="dismissAllUnattached()"
+        >全部处置</button>
+      </div>
+      <ul class="flex flex-col gap-1 pl-7">
+        <li
+          v-for="a in unattachedAlerts"
+          :key="a.id"
+          class="flex items-start gap-2 text-[12px] leading-relaxed text-text-secondary"
+        >
+          <span class="shrink-0 rounded-full bg-warn/15 px-1.5 py-px text-micro font-medium text-warn">
+            {{ alertSourceLabel(a.source) }}<template v-if="Number(a.occurrences) > 1"> ×{{ a.occurrences }}</template>
+          </span>
+          <span class="min-w-0 flex-1">{{ a.message }}</span>
+          <button
+            v-if="assetAlertAction(a)"
+            class="shrink-0 rounded-full border border-accent/50 px-2.5 py-px text-micro font-medium text-accent transition hover:bg-accent hover:text-black disabled:opacity-50"
+            :disabled="!!runningAlertAction"
+            @click="runAlertAction(a)"
+          >{{ runningAlertAction === assetAlertAction(a).api ? '处理中…' : assetAlertAction(a).label }}</button>
+          <button
+            class="shrink-0 rounded-full border border-border px-2 py-px text-micro text-text-secondary transition hover:border-warn/40 hover:bg-warn/10 hover:text-warn"
+            title="标记这一条为已处置"
+            @click="dismissOneUnattached(a)"
+          >处置</button>
+        </li>
+      </ul>
+    </div>
+
+    <section v-if="breakdownGroups.length" class="shrink-0 border-b border-border bg-bg-secondary/70 px-6 py-3">
+      <div class="flex flex-wrap items-center gap-x-4 gap-y-2">
+        <div class="flex items-center gap-2">
+          <span class="text-xs font-medium text-text-primary">制片拆解</span>
+          <span class="text-micro text-text-muted">{{ nonVisualBreakdown.length }} 项非视觉标签</span>
+        </div>
+        <div v-for="[label, items] in breakdownGroups" :key="label" class="flex min-w-0 items-center gap-1.5">
+          <span class="rounded-tag bg-accent/10 px-2 py-0.5 text-micro font-medium text-accent">{{ label }}</span>
+          <span class="max-w-72 truncate text-micro text-text-secondary" :title="items.map((x) => x.name).join('、')">
+            {{ items.slice(0, 3).map((x) => x.name).join('、') }}{{ items.length > 3 ? ` 等 ${items.length} 项` : '' }}
+          </span>
+          <span class="text-micro text-text-muted">S{{ items[0].sceneNumber }}</span>
+        </div>
+      </div>
+    </section>
+
     <div class="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-border px-6">
       <div class="flex min-w-0 items-center gap-3">
         <button
@@ -2180,6 +2551,17 @@ function genDesc(item) { return item.name + '：' + (item.description || '') }
               <div class="px-3 pt-2 pb-1 text-micro uppercase tracking-wider text-text-muted">维护</div>
               <button
                 type="button"
+                class="flex w-full items-start gap-2 px-3 py-2 text-left text-2xs text-text-secondary transition hover:bg-bg-hover hover:text-white"
+                @click="openLedger"
+              >
+                <svg class="mt-0.5 h-3.5 w-3.5 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4" /></svg>
+                <span class="min-w-0 flex-1">
+                  资产台账
+                  <span class="mt-0.5 block text-micro text-text-muted">状态汇总表 / 素材接线单 / M形态声明，实时生成可导出</span>
+                </span>
+              </button>
+              <button
+                type="button"
                 class="flex w-full items-start gap-2 px-3 py-2 text-left text-2xs text-text-secondary transition hover:bg-bg-hover hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
                 :disabled="store.aiLoading"
                 @click="onMoreExtract"
@@ -2188,6 +2570,17 @@ function genDesc(item) { return item.name + '：' + (item.description || '') }
                 <span class="min-w-0 flex-1">
                   重新提取资产
                   <span class="mt-0.5 block text-micro text-text-muted">从当前剧本重跑角色 / 场景 / 道具</span>
+                </span>
+              </button>
+              <button
+                type="button"
+                class="flex w-full items-start gap-2 px-3 py-2 text-left text-2xs text-text-secondary transition hover:bg-bg-hover hover:text-white"
+                @click="openAliasRules"
+              >
+                <svg class="mt-0.5 h-3.5 w-3.5 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 7h10M7 11h6m-6 4h10M5 3h14a2 2 0 012 2v14a2 2 0 01-2 2H5a2 2 0 01-2-2V5a2 2 0 012-2z" /></svg>
+                <span class="min-w-0 flex-1">
+                  全剧命名规则
+                  <span class="mt-0.5 block text-micro text-text-muted">统一同一角色/道具跨集叫法，防裂名与换脸</span>
                 </span>
               </button>
             </div>
@@ -2295,52 +2688,38 @@ function genDesc(item) { return item.name + '：' + (item.description || '') }
     </div>
     <div class="flex flex-1 flex-wrap content-start gap-4 overflow-y-auto px-6 pb-6 pt-0">
     <template v-if="activeTab==='characters'">
-      <div v-for="item in store.characters" :key="item.id" class="group flex w-64 cursor-pointer flex-col overflow-hidden rounded-xl border border-border bg-bg-card transition hover:border-accent/30" @click="openDetail(TYPE_CHARACTER, item)">
-        <div class="relative h-40 overflow-hidden bg-white">
-          <img v-if="item.imageUrl" :src="item.imageUrl" :alt="item.name" class="h-full w-full object-cover" />
-          <div v-else class="flex h-full items-center justify-center">
-            <svg class="h-10 w-10 text-gray-300" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" /></svg>
-          </div>
-          <div v-if="isGenerating(item.id)" class="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/60 backdrop-blur-sm">
-            <svg class="h-8 w-8 animate-spin text-accent" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path></svg>
-            <span class="text-xs text-white">AI生成中...</span>
-            <button class="rounded bg-white/15 px-2.5 py-0.5 text-[10px] text-white transition hover:bg-red-500" @click.stop="store.cancelAssetImageGen(item.id)">取消</button>
-          </div>
-          <button v-if="!isGenerating(item.id)" class="absolute right-2 top-2 flex h-7 w-7 items-center justify-center rounded-md bg-black/60 text-white backdrop-blur opacity-0 transition hover:bg-red-500 group-hover:opacity-100" title="删除" @click.stop="deleteAsset(TYPE_CHARACTER, item.id)">
-            <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" /></svg>
-          </button>
-          <div class="absolute bottom-0 left-0 right-0 flex gap-1 bg-black/70 p-1.5 backdrop-blur">
-            <button class="flex flex-1 items-center justify-center gap-1 rounded bg-accent/90 py-1 text-[10px] font-medium text-black transition hover:bg-accent disabled:opacity-60" :disabled="isGenerating(item.id)" @click.stop="handleAiGenerate(TYPE_CHARACTER, item)">
-              <svg class="h-3 w-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z" /></svg>{{ isGenerating(item.id) ? '生成中...' : 'AI生成' }}
-            </button>
-            <button v-if="item.imageUrl" class="flex flex-1 items-center justify-center gap-1 rounded bg-white/10 py-1 text-[10px] text-white transition hover:bg-white/20 disabled:opacity-60" :disabled="isGenerating(item.id)" title="以当前图为底图换装/加饰品，保持形象不变" @click.stop="handleEditAsset(TYPE_CHARACTER, item)">
-              <svg class="h-3 w-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 4H4a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2v-7M18.5 2.5a2.121 2.121 0 013 3L12 15l-4 1 1-4 9.5-9.5z" /></svg>改造
-            </button>
-            <button class="flex flex-1 items-center justify-center gap-1 rounded bg-white/10 py-1 text-[10px] text-white transition hover:bg-white/20" @click.stop="handleLocalUpload(TYPE_CHARACTER, item)">
-              <svg class="h-3 w-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" /></svg>本地上传
-            </button>
-          </div>
-        </div>
-        <div class="flex-1 p-3">
-          <div class="flex items-center gap-1.5">
-            <span class="text-sm font-medium text-white">{{ item.name }}</span>
-            <span v-if="item.linkedToProject" class="rounded bg-accent/20 px-1.5 py-0.5 text-[10px] text-accent" :title="`项目角色库主设定 · 已用于 ${projectCharUsage(item)?.episodes || 1} 集。修改此角色会同步到项目下所有集。`">项目库</span>
-          </div>
-          <p v-if="item.description" class="mt-1.5 line-clamp-2 text-[11px] leading-relaxed text-text-secondary">{{ item.description }}</p>
-        </div>
-        <div class="border-t border-border p-2">
-          <div v-if="item.audioUrl" class="flex items-center gap-2">
-            <audio :src="item.audioUrl" controls class="h-8 flex-1 min-w-0" />
-            <button class="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-lg border border-border text-text-secondary transition hover:border-red-500 hover:text-red-400" title="删除音频" @click.stop="deleteAudio(item)">
-              <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" /></svg>
+      <AssetCard
+        v-for="item in store.characters"
+        :key="item.id"
+        :item="item"
+        :type="TYPE_CHARACTER"
+        :generating="isGenerating(item.id)"
+        @open="openDetail(TYPE_CHARACTER, $event)"
+        @generate="handleAiGenerate(TYPE_CHARACTER, $event)"
+        @edit="handleEditAsset(TYPE_CHARACTER, $event)"
+        @upload="handleLocalUpload(TYPE_CHARACTER, $event)"
+        @pick="handleLibraryPick(TYPE_CHARACTER, $event)"
+        @delete="deleteAsset(TYPE_CHARACTER, $event.id)"
+        @cancel="store.cancelAssetImageGen($event.id)"
+      >
+        <template #badge>
+          <span v-if="item.linkedToProject" class="rounded bg-accent/20 px-1.5 py-0.5 text-[10px] text-accent" :title="`项目角色库主设定 · 已用于 ${projectCharUsage(item)?.episodes || 1} 集。修改此角色会同步到项目下所有集。`">项目库</span>
+        </template>
+        <template #footer>
+          <div class="border-t border-border p-2">
+            <div v-if="item.audioUrl" class="flex items-center gap-2">
+              <audio :src="item.audioUrl" controls class="h-8 flex-1 min-w-0" />
+              <button class="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-lg border border-border text-text-secondary transition hover:border-red-500 hover:text-red-400" title="删除音频" @click.stop="deleteAudio(item)">
+                <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" /></svg>
+              </button>
+            </div>
+            <button v-else class="flex w-full items-center justify-center gap-1.5 rounded-lg border border-border py-1.5 text-[11px] text-text-secondary transition hover:border-accent/50 hover:text-white" @click.stop="handleAudioUpload(item)">
+              <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4m-4-8a3 3 0 01-3-3V5a3 3 0 116 0v6a3 3 0 01-3 3z" /></svg>
+              音频上传 | {{ item.name }}
             </button>
           </div>
-          <button v-else class="flex w-full items-center justify-center gap-1.5 rounded-lg border border-border py-1.5 text-[11px] text-text-secondary transition hover:border-accent/50 hover:text-white" @click.stop="handleAudioUpload(item)">
-            <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4m-4-8a3 3 0 01-3-3V5a3 3 0 116 0v6a3 3 0 01-3 3z" /></svg>
-            音频上传 | {{ item.name }}
-          </button>
-        </div>
-      </div>
+        </template>
+      </AssetCard>
     </template>
 
         <template v-else-if="activeTab==='scenes'">
@@ -2397,15 +2776,22 @@ function genDesc(item) { return item.name + '：' + (item.description || '') }
             </div>
 
             <template v-else>
-              <div v-if="orphanAnchorCount > 0" class="flex w-full items-center gap-3 rounded-control border border-l-[3px] border-danger/30 border-l-danger bg-danger/10 px-3.5 py-2.5" role="alert">
+              <div v-if="orphanAnchorAvailableCount > 0" class="flex w-full items-center gap-3 rounded-control border border-l-[3px] border-danger/30 border-l-danger bg-danger/10 px-3.5 py-2.5" role="alert">
                 <svg class="h-4 w-4 shrink-0 text-danger" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M12 9v3.75m9-.75a9 9 0 11-18 0 9 9 0 0118 0zm-9 3.75h.008v.008H12v-.008z" /></svg>
                 <div class="min-w-0 flex-1">
-                  <div class="text-2xs text-danger">{{ orphanAnchorCount }} 组的参考图基准已失效</div>
-                  <div class="mt-0.5 text-micro text-text-secondary">这些组的参考图还在，但没有场景归它了——通常是场景重新分析时分组变了。重新锁定可防止再发生</div>
+                  <div class="text-2xs text-danger">{{ orphanAnchorCount }} 组旧参考图已不再生效</div>
+                  <div class="mt-0.5 text-micro text-text-secondary">
+                    这些组的组名已不在当前分组里（通常是重析改了组名），出图不会再引用它们<template v-if="orphanAnchorLostCount > 0">；其中 {{ orphanAnchorLostCount }} 条连图片文件都已丢失</template>。清理只删记录、不删图片；重锁并对齐可防止再发生
+                  </div>
                 </div>
-                <button type="button" class="h-8 shrink-0 rounded-control bg-danger px-3.5 text-2xs font-medium text-black transition hover:bg-danger/90" @click="relockAllGroups">
-                  重新锁定分组
-                </button>
+                <div class="flex shrink-0 items-center gap-1.5">
+                  <button type="button" class="h-8 rounded-control border border-border px-2.5 text-micro text-text-secondary transition hover:text-text-primary" title="按提取阶段确认的空间组重新对齐组名并重建分组锁：旧组名的参考图会自动跟过来" @click="relockAllGroups">
+                    重锁并对齐
+                  </button>
+                  <button type="button" class="h-8 rounded-control bg-danger px-3.5 text-2xs font-medium text-black transition hover:bg-danger/90" @click="clearOrphanAnchors">
+                    清理记录
+                  </button>
+                </div>
               </div>
 
               <div v-if="sceneReviewPending > 0" class="flex w-full items-center gap-3 rounded-control border border-l-[3px] border-warn/30 border-l-warn bg-warn/10 px-3.5 py-2.5">
@@ -2416,6 +2802,22 @@ function genDesc(item) { return item.name + '：' + (item.description || '') }
                 </div>
                 <button type="button" class="h-8 shrink-0 rounded-control bg-warn px-3.5 text-2xs font-medium text-black transition hover:bg-warn/90" @click="openGroupReview">
                   去定参考图
+                </button>
+              </div>
+
+              <div class="flex w-full items-center justify-between gap-3">
+                <button
+                  v-if="orphanAnchorCount > 0 && orphanAnchorAvailableCount === 0"
+                  type="button"
+                  class="text-left text-micro text-text-muted underline decoration-dotted underline-offset-2 transition hover:text-text-secondary"
+                  title="这些组的组名已不在当前分组里、图文件也已丢失；清理只删数据库残行，不动任何场景的图片"
+                  @click="clearOrphanAnchors"
+                >
+                  清理 {{ orphanAnchorCount }} 条失效参考图记录（图片已丢失）
+                </button>
+                <span v-else></span>
+                <button type="button" class="h-7 shrink-0 rounded-control border border-border px-2.5 text-micro text-text-secondary transition hover:text-text-primary disabled:opacity-50" :disabled="reanalyzing" title="强制重跑一次场景空间分析（消耗一次 AI 调用）：补齐组级光照常量与空间关系、纠正分组漂移；已锁定的组保持不动" @click="reanalyzeScenes">
+                  {{ reanalyzing ? '分析中…' : '重新分析' }}
                 </button>
               </div>
 
@@ -2438,6 +2840,7 @@ function genDesc(item) { return item.name + '：' + (item.description || '') }
                   @skip="skipGroup(group)"
                   @regen-baseline="regenBaseline(group)"
                   @refresh-group="(mode) => refreshGroup(group, mode)"
+                  @group-grid="generateGroupGrid(group)"
                   @restore-version="restoreBaselineVersion(group, $event)"
                   @toggle-lock="toggleGroupLock(group)"
                   @generate-layout="generateLayout(group)"
@@ -2507,37 +2910,19 @@ function genDesc(item) { return item.name + '：' + (item.description || '') }
         </template>
 
         <template v-else>
-          <div v-for="item in store.props" :key="item.id" class="group flex w-64 cursor-pointer flex-col overflow-hidden rounded-xl border border-border bg-bg-card transition hover:border-accent/30" @click="openDetail(TYPE_PROP, item)">
-            <div class="relative h-40 overflow-hidden bg-white">
-              <img v-if="item.imageUrl" :src="item.imageUrl" :alt="item.name" class="h-full w-full object-cover" />
-              <div v-else class="flex h-full items-center justify-center">
-                <svg class="h-10 w-10 text-gray-300" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" /></svg>
-              </div>
-              <div v-if="isGenerating(item.id)" class="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/60 backdrop-blur-sm">
-                <svg class="h-8 w-8 animate-spin text-accent" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path></svg>
-                <span class="text-xs text-white">AI生成中...</span>
-                <button class="rounded bg-white/15 px-2.5 py-0.5 text-[10px] text-white transition hover:bg-red-500" @click.stop="store.cancelAssetImageGen(item.id)">取消</button>
-              </div>
-              <button v-if="!isGenerating(item.id)" class="absolute right-2 top-2 flex h-7 w-7 items-center justify-center rounded-md bg-black/60 text-white backdrop-blur opacity-0 transition hover:bg-red-500 group-hover:opacity-100" title="删除" @click.stop="deleteAsset(TYPE_PROP, item.id)">
-                <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" /></svg>
-              </button>
-              <div class="absolute bottom-0 left-0 right-0 flex gap-1 bg-black/70 p-1.5 backdrop-blur">
-                <button class="flex flex-1 items-center justify-center gap-1 rounded bg-accent/90 py-1 text-[10px] font-medium text-black transition hover:bg-accent disabled:opacity-60" :disabled="isGenerating(item.id)" @click.stop="handleAiGenerate(TYPE_PROP, item)">
-                  <svg class="h-3 w-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z" /></svg>{{ isGenerating(item.id) ? '生成中...' : 'AI生成' }}
-                </button>
-                <button v-if="item.imageUrl" class="flex flex-1 items-center justify-center gap-1 rounded bg-white/10 py-1 text-[10px] text-white transition hover:bg-white/20 disabled:opacity-60" :disabled="isGenerating(item.id)" title="以当前图为底图调整道具细节，保持整体不变" @click.stop="handleEditAsset(TYPE_PROP, item)">
-                  <svg class="h-3 w-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 4H4a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2v-7M18.5 2.5a2.121 2.121 0 013 3L12 15l-4 1 1-4 9.5-9.5z" /></svg>改造
-                </button>
-                <button class="flex flex-1 items-center justify-center gap-1 rounded bg-white/10 py-1 text-[10px] text-white transition hover:bg-white/20" @click.stop="handleLocalUpload(TYPE_PROP, item)">
-                  <svg class="h-3 w-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" /></svg>本地上传
-                </button>
-              </div>
-            </div>
-            <div class="flex-1 p-3">
-              <div class="flex items-center gap-1.5"><span class="text-sm font-medium text-white">{{ item.name }}</span></div>
-              <p v-if="item.description" class="mt-1.5 line-clamp-2 text-[11px] leading-relaxed text-text-secondary">{{ item.description }}</p>
-            </div>
-          </div>
+          <AssetCard
+            v-for="item in store.props"
+            :key="item.id"
+            :item="item"
+            :type="TYPE_PROP"
+            :generating="isGenerating(item.id)"
+            @open="openDetail(TYPE_PROP, $event)"
+            @generate="handleAiGenerate(TYPE_PROP, $event)"
+            @edit="handleEditAsset(TYPE_PROP, $event)"
+            @upload="handleLocalUpload(TYPE_PROP, $event)"
+            @delete="deleteAsset(TYPE_PROP, $event.id)"
+            @cancel="store.cancelAssetImageGen($event.id)"
+          />
         </template>
 
         <button
@@ -2566,6 +2951,81 @@ function genDesc(item) { return item.name + '：' + (item.description || '') }
     <AssetFormDialog v-model="showAddDialog" :type="dialogType" :project-id="store.currentProjectId" @create="handleCreate" @select="handleSelect" />
     <LibraryAssetPicker v-model="showLibraryPicker" :type="libraryPickerType" :project-id="store.currentProjectId" :auto-use-on-upload="replaceMode" @select="handleLibrarySelect" />
     <AssetDetailDialog :visible="showDetailDialog" :asset="detailAsset" :type="detailType" @close="showDetailDialog=false" @save="saveDetail" />
+    <AssetAliasDialog v-model="showAliasDialog" :project-id="store.currentProjectId" @applied="handleAliasApplied" />
+
+    <!-- 资产台账弹窗：状态表 / 接线单 / M形态（服务端实时推导） -->
+    <div v-if="showLedger" class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm" @click.self="showLedger=false">
+      <div class="flex max-h-[85vh] w-[860px] max-w-[95vw] flex-col rounded-panel border border-border bg-bg-card shadow-pop">
+        <div class="flex shrink-0 items-center justify-between border-b border-border px-5 py-3.5">
+          <div class="text-sm font-medium text-white">资产台账 <span class="text-2xs font-normal text-text-muted">— 实时从当前数据生成，不过期</span></div>
+          <div class="flex items-center gap-2">
+            <button v-if="ledger" type="button" class="h-7 rounded-control border border-border px-2.5 text-2xs text-text-secondary transition hover:border-accent/50 hover:text-white" @click="exportLedgerMd">导出 Markdown</button>
+            <button type="button" class="flex h-7 w-7 items-center justify-center rounded-full text-text-secondary transition hover:bg-bg-hover hover:text-white" @click="showLedger=false">
+              <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" /></svg>
+            </button>
+          </div>
+        </div>
+        <div class="flex-1 overflow-y-auto p-5">
+          <div v-if="ledgerLoading" class="flex h-40 items-center justify-center text-2xs text-text-muted">加载中…</div>
+          <template v-else-if="ledger">
+            <div class="mb-4 flex gap-2 text-2xs">
+              <span class="rounded-pill bg-ok/15 px-2 py-0.5 text-ok">✅ 已生成 {{ ledger.summary.done }}</span>
+              <span class="rounded-pill bg-accent/15 px-2 py-0.5 text-accent">🔄 沿用 {{ ledger.summary.reused }}</span>
+              <span class="rounded-pill bg-warn/15 px-2 py-0.5 text-warn">⏳ 待生成 {{ ledger.summary.pending }}</span>
+              <span v-if="ledger.summary.unconfirmed" class="rounded-pill bg-danger/15 px-2 py-0.5 text-danger">❌ 待确认 {{ ledger.summary.unconfirmed }}</span>
+            </div>
+
+            <div class="mb-1 text-2xs font-medium text-text-secondary">一、素材清单状态汇总表</div>
+            <table class="mb-5 w-full border-collapse text-2xs">
+              <thead><tr class="text-left text-text-muted">
+                <th class="border-b border-border px-2 py-1.5 font-normal">图号</th><th class="border-b border-border px-2 py-1.5 font-normal">类型</th><th class="border-b border-border px-2 py-1.5 font-normal">内容</th><th class="border-b border-border px-2 py-1.5 font-normal">状态</th><th class="border-b border-border px-2 py-1.5 font-normal">M形态</th><th class="border-b border-border px-2 py-1.5 font-normal">备注</th>
+              </tr></thead>
+              <tbody>
+                <tr v-for="r in ledger.statusTable" :key="r.assetKey" class="text-text-secondary">
+                  <td class="border-b border-border/50 px-2 py-1.5">{{ r.assetKey }}</td>
+                  <td class="border-b border-border/50 px-2 py-1.5">{{ r.type }}</td>
+                  <td class="max-w-56 truncate border-b border-border/50 px-2 py-1.5" :title="r.content">{{ r.content }}</td>
+                  <td class="whitespace-nowrap border-b border-border/50 px-2 py-1.5">{{ r.status }}</td>
+                  <td class="border-b border-border/50 px-2 py-1.5">{{ r.form || '—' }}</td>
+                  <td class="max-w-40 truncate border-b border-border/50 px-2 py-1.5 text-text-muted" :title="r.note">{{ r.note }}</td>
+                </tr>
+              </tbody>
+            </table>
+
+            <div class="mb-1 text-2xs font-medium text-text-secondary">二、素材接线单（每张图喂给出片时管什么）</div>
+            <table class="w-full border-collapse text-2xs">
+              <thead><tr class="text-left text-text-muted">
+                <th class="border-b border-border px-2 py-1.5 font-normal">图号</th><th class="border-b border-border px-2 py-1.5 font-normal">资产</th><th class="border-b border-border px-2 py-1.5 font-normal">参考图</th><th class="border-b border-border px-2 py-1.5 font-normal">只控制</th><th class="border-b border-border px-2 py-1.5 font-normal">不控制</th>
+              </tr></thead>
+              <tbody>
+                <tr v-for="w in ledger.wiringSheet" :key="w.assetKey" class="text-text-secondary">
+                  <td class="border-b border-border/50 px-2 py-1.5">{{ w.assetKey }}</td>
+                  <td class="border-b border-border/50 px-2 py-1.5">{{ w.name }}</td>
+                  <td class="whitespace-nowrap border-b border-border/50 px-2 py-1.5" :class="w.refReady ? 'text-ok' : 'text-warn'">{{ w.refReady ? '有图' : '无图' }}</td>
+                  <td class="border-b border-border/50 px-2 py-1.5 leading-relaxed">{{ w.controls }}</td>
+                  <td class="border-b border-border/50 px-2 py-1.5 leading-relaxed text-text-muted">{{ w.notControls }}</td>
+                </tr>
+              </tbody>
+            </table>
+
+            <!-- 九宫格治理刀③：最近 H3 出片的 9 图槽实际形态（ai_calls slot-audit 回显）——
+                 九宫格/母版到底喂没喂进 H3 在台账一眼可见，不再需要查库或看服务端日志 -->
+            <template v-if="ledger.h3Feeds && ledger.h3Feeds.length">
+              <div class="mb-2 mt-5 text-2xs font-medium text-text-secondary">最近 H3 出片参考（实际喂进 9 图槽的资产）</div>
+              <div v-for="feed in ledger.h3Feeds" :key="feed.id" class="mb-2 rounded-lg border border-border/60 bg-bg-secondary px-3 py-2">
+                <div class="mb-1.5 text-2xs text-text-muted">{{ feed.createdAt }} · 出片单元 {{ feed.shotId ?? '—' }} · {{ feed.slots.length }} 张参考图</div>
+                <div class="flex flex-wrap gap-1">
+                  <span v-for="s in feed.slots" :key="feed.id + '-' + s.slot"
+                        class="rounded-pill bg-accent/10 px-2 py-0.5 text-2xs text-accent"
+                        :title="s.source">{{ s.slot }}·{{ s.kind === 'scene' ? '场景' : s.kind === 'character' ? '角色' : s.kind === 'prop' ? '道具' : s.kind === 'storyboard' ? '分镜图' : s.kind === 'continuity' ? '尾帧锚' : s.kind }}</span>
+                </div>
+              </div>
+            </template>
+            <div v-else class="mt-5 text-2xs text-text-muted">尚未有 H3 出片记录——出片后此处显示每次实际喂进 9 图槽的资产清单</div>
+          </template>
+        </div>
+      </div>
+    </div>
 
     <div v-if="showScriptConfirmDialog" class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm" @click.self="showScriptConfirmDialog=false">
       <div class="w-[400px] overflow-hidden rounded-2xl border border-border bg-bg-card shadow-2xl">

@@ -1,186 +1,161 @@
 <script setup>
-import { ref, computed, watch, nextTick } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useProjectStore } from '../stores/project'
-import { confirmDialog, toastError } from '../services/dialog'
+import { toastError, toastSuccess } from '../services/dialog'
+import { api } from '../services/api'
 import ImportScriptDialog from '../components/ImportScriptDialog.vue'
+import ScriptOutlinePanel from '../components/ScriptOutlinePanel.vue'
+import ScriptMetaLabelsDialog from '../components/ScriptMetaLabelsDialog.vue'
+import { sceneHeadingTitle } from '../utils/scriptSceneHeadings.js'
 
 const store = useProjectStore()
 const router = useRouter()
-const showReconfirmDialog = ref(false) 
-const showImportDialog = ref(false) 
+const showReconfirmDialog = ref(false)
+const showImportDialog = ref(false)
+const showMetaLabelsDialog = ref(false)
 
-const SCENE_HEADER_RE = /^场次[一二三四五六七八九十\d]+[：:\s]\s*(.*)$/
-let sceneBlockSeq = 0
-const sceneBlocks = ref([]) 
-let rebuildTimer = null
-
-function parseSceneBlocks(content) {
-  const lines = String(content || '').split('\n')
-  const blocks = []
-  let current = null
+// —— 场次解析（纯只读：统计、建议、大纲跳转都基于它，编辑始终直接作用于 store.scriptContent）——
+// 场标识别统一走 utils/scriptSceneHeadings.js（与 server matchSceneHeading 同口径，含红果）。
+function computeSceneRanges(content) {
+  const text = String(content || '')
+  const lines = text.split('\n')
+  const marks = []
+  let offset = 0
   for (const line of lines) {
-    const m = line.match(SCENE_HEADER_RE)
-    if (m) {
-      if (current) blocks.push(current)
-      current = { id: ++sceneBlockSeq, title: (m[1] || '').trim(), body: '' }
-    } else if (current) {
-      current.body += (current.body ? '\n' : '') + line
-    }
+    const title = sceneHeadingTitle(line)
+    if (title !== null) marks.push({ start: offset, title })
+    offset += line.length + 1
   }
-  if (current) blocks.push(current)
-  return blocks.map((b, i) => ({ ...b, num: i + 1 }))
+  return marks.map((m, i) => {
+    const nl = text.indexOf('\n', m.start)
+    const headerEnd = nl === -1 ? text.length : nl
+    const end = i + 1 < marks.length ? marks[i + 1].start : text.length
+    const body = text.slice(Math.min(headerEnd + 1, end), end)
+    return { num: i + 1, title: m.title, body, start: m.start, end }
+  })
 }
 
-function rebuildScript(blocks) {
-  return blocks.map((b, i) => `场次${i + 1}：${b.title}${b.body ? '\n' + b.body : ''}`).join('\n')
-}
+const parsedScenes = computed(() => computeSceneRanges(store.scriptContent))
 
-function scheduleRebuild() {
-  clearTimeout(rebuildTimer)
-  rebuildTimer = setTimeout(() => {
-    const content = rebuildScript(sceneBlocks.value)
-    if (content !== store.scriptContent) store.scriptContent = content
-  }, 300)
-}
+// 轨道判定（与后端 scriptOutlineService.isRedfruitTrack 同口径）：script_format 空/redfruit →
+// 红果轨道（新集），其余 → 平台轨道（存量）。placeholder 与自由文本转场标按轨道切换。
+const isRedfruitTrack = computed(() => {
+  const fmt = String(store.scriptOutline?.scriptFormat || '').trim()
+  return fmt === '' || fmt === 'redfruit'
+})
+const scriptPlaceholder = computed(() => {
+  if (store.scriptConfirmed) return ''
+  return isRedfruitTrack.value
+    ? '1-1 日 内 地点\n人物：名1 名2\n节拍：钩子\n△动作描述（可见可拍的内容）\n角色（提示）：台词不加引号\n\n1-2 夜 外 地点\n……\n\n支持直接粘贴整篇剧本，红果场标（1-1 日 内 地点）会自动分场；粘贴平台格式会自动转换为红果格式'
+    : '场次1：标题\n场景：…\n人物：…\n\n（舞台指示）\n角色：「台词」\n\n场次2：标题\n……\n\n支持直接粘贴整篇剧本，场次标记（场次1：）会自动分场'
+})
 
-function applyBlocks(next) {
-  sceneBlocks.value = next.map((b, i) => ({ ...b, num: i + 1 }))
-  scheduleRebuild()
-}
-
-watch(
-  () => store.scriptContent,
-  (content) => {
-    if (sceneBlocks.value.length && content === rebuildScript(sceneBlocks.value)) return
-    const next = parseSceneBlocks(content)
-    const prev = sceneBlocks.value
-    if (prev.length === next.length) {
-      next.forEach((b, i) => {
-        b.id = prev[i].id
-      })
-    }
-    sceneBlocks.value = next
+// ── 剧本提示（护栏 WARN 级）──────────────────────────────────────────────────
+// 分镜侧有 70 个 QG 码上屏，剧本侧此前零校验、也零展示位。这里补展示位——
+// 只显示三条（分镜阶段判不了的那三条，台词判据已由分镜侧覆盖，不重复）。
+// 只报不阻断：不影响剧本确认，点场次号定位到对应场次标记行。
+const scriptWarnings = ref([])
+const scriptWarnOpen = ref(false)
+const scriptWarnDismissed = ref(false)
+const scriptWarnGroups = computed(() => {
+  const map = new Map()
+  for (const w of scriptWarnings.value || []) {
+    const g = map.get(w.code) || { code: w.code, count: 0, sceneIndex: w.sceneIndex, sample: w.message }
+    g.count += 1
+    if (!g.sample) g.sample = w.message
+    if (!g.sceneIndex) g.sceneIndex = w.sceneIndex
+    map.set(w.code, g)
   }
+  return [...map.values()].sort((a, b) => b.count - a.count)
+})
+const scriptWarnTotal = computed(() => scriptWarnGroups.value.reduce((n, g) => n + g.count, 0))
+async function runScriptScan() {
+  if (!store.currentEpisodeId) return
+  try {
+    const res = await api.scanScript(store.currentEpisodeId)
+    scriptWarnings.value = res?.warnings || []
+  } catch { /* 端点不可用时静默，不打扰创作 */ }
+}
+// 剧本内容变了就重扫（防抖 600ms）：护栏是实时推导的，不必等用户点按钮。
+// immediate 让进页面就有一次结果（currentEpisodeId 未就绪时守卫跳过）。
+let scriptScanTimer = null
+watch(() => store.scriptContent, () => {
+  if (!store.currentEpisodeId) return
+  clearTimeout(scriptScanTimer)
+  scriptScanTimer = setTimeout(runScriptScan, 600)
+}, { immediate: true })
+// 「知道了」不再被同集重扫复位（否则改一个字就弹回来）；仅换剧集时重置。
+watch(() => store.currentEpisodeId, () => { scriptWarnDismissed.value = false })
+
+const scriptEditor = ref(null)
+const hasUnrecognized = computed(
+  () => !!store.scriptContent.trim() && !store.scenes.length
 )
-sceneBlocks.value = parseSceneBlocks(store.scriptContent)
 
-watch(
-  () => store.pendingRewrite,
-  (pr) => {
-    if (pr && pr.source === 'chat') showDiffDialog.value = true
+function sceneFromCaret(pos) {
+  const scenes = parsedScenes.value
+  for (const s of scenes) {
+    if (pos >= s.start && pos <= s.end) return s.num
   }
-)
+  return null
+}
 
-function updateSceneTitle(id, title) {
-  const b = sceneBlocks.value.find((x) => x.id === id)
-  if (!b) return
-  b.title = title
-  scheduleRebuild()
-}
-function updateSceneBody(id, body) {
-  const b = sceneBlocks.value.find((x) => x.id === id)
-  if (!b) return
-  b.body = body
-  scheduleRebuild()
-}
-function moveScene(id, dir) {
-  const idx = sceneBlocks.value.findIndex((x) => x.id === id)
-  const to = idx + dir
-  if (idx < 0 || to < 0 || to >= sceneBlocks.value.length) return
-  const arr = [...sceneBlocks.value]
-  const [item] = arr.splice(idx, 1)
-  arr.splice(to, 0, item)
-  applyBlocks(arr)
-  store.activeSceneId = to + 1
-}
-function addScene(afterId = null) {
-  const newBlock = { id: ++sceneBlockSeq, title: '（新场次）', body: '场景：\n人物：\n\n' }
-  const arr = [...sceneBlocks.value]
-  if (afterId == null || arr.length === 0) {
-    arr.push(newBlock)
+// 编辑器选区变化：更新 AI 改写条的选中文本 + 按光标位置同步「当前场次」
+function handleEditorSelection(e) {
+  const el = e?.target
+  if (!el || showDiffDialog.value) return
+  const start = el.selectionStart
+  const end = el.selectionEnd
+  if (start !== end) {
+    selectedText.value = el.value.slice(start, end)
+    showRewriteBar.value = true
   } else {
-    const idx = arr.findIndex((x) => x.id === afterId)
-    arr.splice(idx + 1, 0, newBlock)
+    showRewriteBar.value = false
   }
-  applyBlocks(arr)
-  nextTick(() => {
-    const num = sceneBlocks.value.find((x) => x.id === newBlock.id)?.num
-    const el = document.querySelector(`[data-scene-num="${num}"] .scene-title-input`)
-    el?.focus()
-    el?.select()
-  })
+  const num = sceneFromCaret(start)
+  if (num) store.activeSceneId = num
 }
-async function removeScene(id) {
-  const scene = sceneBlocks.value.find((x) => x.id === id)
-  const ok = await confirmDialog({
-    title: '删除场次',
-    description: '删除后不可恢复，但可以从版本历史回滚。',
-    details: scene?.title ? [{ label: '场次', value: String(scene.title).slice(0, 60) }] : [],
-    confirmText: '删除该场次',
-    cancelText: '保留',
-    tone: 'danger',
-  })
-  if (!ok) return
-  applyBlocks(sceneBlocks.value.filter((x) => x.id !== id))
-}
+
+// 大纲点击 → 编辑器定位到该场次（选中该场文本并滚到光标处）
 function focusScene(sceneId) {
+  const scene = parsedScenes.value.find((s) => s.num === sceneId)
+  if (!scene) return
   store.activeSceneId = sceneId
-  nextTick(() => {
-    const el = document.querySelector(`[data-scene-num="${sceneId}"]`)
-    el?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-  })
+  const el = scriptEditor.value
+  if (!el) return
+  el.focus()
+  el.setSelectionRange(scene.start, scene.end)
 }
 
-const vAutoGrow = {
-  mounted(el) {
-    el.style.overflowY = 'hidden'
-    const resize = () => {
-      const container = el.closest('.overflow-y-auto')
-      const savedTop = container ? container.scrollTop : 0
-      el.style.height = 'auto'
-      el.style.height = `${el.scrollHeight}px`
-      if (container && container.scrollTop !== savedTop) container.scrollTop = savedTop
+async function copyFullScript() {
+  const text = store.scriptContent || ''
+  if (!text.trim()) return
+  try {
+    await navigator.clipboard.writeText(text)
+    toastSuccess('剧本全文已复制')
+  } catch {
+    const el = scriptEditor.value
+    if (!el) return
+    el.focus()
+    el.select()
+    try {
+      document.execCommand('copy')
+      toastSuccess('剧本全文已复制')
+    } catch {
+      toastError('复制失败', { detail: '请手动全选复制（Ctrl+A → Ctrl+C）' })
     }
-    el._autoGrowResize = resize
-    resize()
-  },
-  updated(el) {
-    el._autoGrowResize?.()
-  },
-}
-
-const mainScroll = ref(null)
-let spyTimer = null
-function onMainScroll() {
-  if (spyTimer) return
-  spyTimer = setTimeout(() => {
-    spyTimer = null
-    const container = mainScroll.value
-    if (!container || !sceneBlocks.value.length) return
-    const cards = container.querySelectorAll('[data-scene-num]')
-    const line = container.getBoundingClientRect().top + 96
-    let currentNum = null
-    for (const card of cards) {
-      if (card.getBoundingClientRect().top <= line) currentNum = Number(card.dataset.sceneNum)
-      else break
-    }
-    if (currentNum && store.activeSceneId !== currentNum) store.activeSceneId = currentNum
-  }, 120)
-}
-
-watch(
-  () => store.activeSceneId,
-  () => {
-    nextTick(() => {
-      document.querySelector('.outline-list .outline-active')?.scrollIntoView({ block: 'nearest' })
-    })
   }
-)
+}
 
 function convertFreeTextToScene() {
   const text = String(store.scriptContent || '').trim()
-  store.scriptContent = '场次1：' + (text.split('\n')[0].slice(0, 16) || '新场次') + '\n' + text
+  if (isRedfruitTrack.value) {
+    // 红果轨道：场标 1-1 日 内 地点（地点取首行截断，缺槽位留待补充）
+    store.scriptContent = `1-1 日 内 ${text.split('\n')[0].slice(0, 12) || '（待补充）'}\n` + text
+  } else {
+    store.scriptContent = '场次1：' + (text.split('\n')[0].slice(0, 16) || '新场次') + '\n' + text
+  }
 }
 function ignoreFreeText() {
   if (!store.scriptContent.trim()) return
@@ -211,13 +186,13 @@ function durationOf(chars) {
 
 const sceneStats = computed(() => {
   const totalChars = store.wordCount
-  const nScenes = sceneBlocks.value.length
+  const nScenes = parsedScenes.value.length
   const roleSet = new Set()
-  for (const b of sceneBlocks.value) {
-    for (const r of parseSceneMeta(b.body).roles) roleSet.add(r)
+  for (const s of parsedScenes.value) {
+    for (const r of parseSceneMeta(s.body).roles) roleSet.add(r)
   }
   const nRoles = roleSet.size
-  const nUnknown = sceneBlocks.value.length === 0 && store.scriptContent.trim() ? 1 : 0
+  const nUnknown = nScenes === 0 && store.scriptContent.trim() ? 1 : 0
   const version = store.scriptVersions[0]?.v || 'V1'
   return {
     version,
@@ -228,6 +203,11 @@ const sceneStats = computed(() => {
     nUnknown,
   }
 })
+
+const SOURCE_LABELS = { generated: 'AI 生成', imported: '外部导入', edited: '手动编辑' }
+const FORMAT_LABELS = { platform: '平台格式', industry: '行业标准场标', mixed: '混合格式', none: '未识别', 'production-info': '作品信息' }
+const sourceLabel = computed(() => SOURCE_LABELS[store.scriptOutline?.scriptSource] || SOURCE_LABELS.edited)
+const formatLabel = computed(() => FORMAT_LABELS[store.scriptOutline?.scriptFormat] || '待解析')
 
 const downstreamStats = computed(() => {
   const assets = store.characters.length + store.assetScenes.length + store.props.length
@@ -241,36 +221,21 @@ const downstreamStats = computed(() => {
   return { assets, storyboards, videos }
 })
 
-function aiRewriteScene(id) {
-  const b = sceneBlocks.value.find((x) => x.id === id)
-  if (!b) return
-  store.activeSceneId = b.num
-  selectedText.value = b.body.trim()
-  if (!selectedText.value) return
-  showRewriteBar.value = true
-}
-
 const showRewriteBar = ref(false)
 const rewriteInstruction = ref('')
 const rewriteLoading = ref(false)
 const rewriteError = ref('')
 const selectedText = ref('')
 const showDiffDialog = ref(false)
-const lockedJustNow = ref(false) 
-const aiRewrittenIds = ref(new Set()) 
+const lockedJustNow = ref(false)
+const aiRewrittenIds = ref(new Set())
 
-function detectSelection(e) {
-  const el = e?.target
-  if (!el || showDiffDialog.value) return
-  const start = el.selectionStart
-  const end = el.selectionEnd
-  if (start !== end) {
-    selectedText.value = el.value.slice(start, end)
-    showRewriteBar.value = true
-  } else {
-    showRewriteBar.value = false
+watch(
+  () => store.pendingRewrite,
+  (pr) => {
+    if (pr && pr.source === 'chat') showDiffDialog.value = true
   }
-}
+)
 
 async function submitRewrite() {
   if (!rewriteInstruction.value.trim()) return
@@ -291,13 +256,13 @@ async function submitRewrite() {
 }
 
 function markAiRewritten() {
-  const active = sceneBlocks.value.find((b) => b.num === store.activeSceneId)
+  const active = parsedScenes.value.find((s) => s.num === store.activeSceneId)
   if (active) {
-    aiRewrittenIds.value.add(active.id)
+    aiRewrittenIds.value.add(active.num)
     return
   }
-  const b = sceneBlocks.value.find((b) => b.body.includes(selectedText.value))
-  if (b) aiRewrittenIds.value.add(b.id)
+  const s = parsedScenes.value.find((s) => s.body.includes(selectedText.value))
+  if (s) aiRewrittenIds.value.add(s.num)
 }
 
 function acceptDiff() {
@@ -376,21 +341,22 @@ function handleLock() {
   }
 }
 
-function handleConfirm() {
+async function handleConfirm() {
   if (!store.scriptConfirmed && !lockedJustNow.value) {
     handleLock()
     return
   }
   if (!store.scriptConfirmed) {
-    store.confirmScript()
-    router.push('/art?from=script')
+    const result = await store.confirmScript()
+    if (result.success) router.push('/art?from=script')
     return
   }
   showReconfirmDialog.value = true
 }
 
-function confirmReconfirm() {
-  store.confirmScript()
+async function confirmReconfirm() {
+  const result = await store.confirmScript()
+  if (!result.success) return
   showReconfirmDialog.value = false
   router.push('/art?from=script&reconfirm=1')
 }
@@ -400,6 +366,11 @@ function cancelReconfirm() {
 }
 
 const drawerCollapsed = ref(false)
+const mobilePanel = ref(null)
+function togglePanel(panel) {
+  mobilePanel.value = mobilePanel.value === panel ? null : panel
+  if (panel === 'ai' && mobilePanel.value) drawerCollapsed.value = false
+}
 const drawerSession = computed(() => {
   const v = store.scriptVersions[0]?.v || 'V1'
   const locked = store.scriptConfirmed || lockedJustNow.value
@@ -413,14 +384,15 @@ const suggestions = [
   { label: '转场顺畅', prompt: '让当前场次与下一场的衔接更自然，减少跳跃感' },
 ]
 function applySuggestion(prompt) {
-  if (!sceneBlocks.value.length) {
+  if (!parsedScenes.value.length) {
     store.aiInput = prompt
     store.sendAiMessage()
     return
   }
-  const active = sceneBlocks.value.find((b) => b.num === store.activeSceneId) || sceneBlocks.value[0]
+  const active = parsedScenes.value.find((s) => s.num === store.activeSceneId) || parsedScenes.value[0]
   store.activeSceneId = active.num
   selectedText.value = active.body.trim()
+  if (!selectedText.value) return
   rewriteInstruction.value = prompt
   submitRewrite()
 }
@@ -439,350 +411,326 @@ function canApplyToScene(index) {
 </script>
 
 <template>
-  <div class="flex h-full w-full">
+  <div class="relative flex h-full w-full overflow-hidden bg-bg-primary">
+    <button
+      v-if="mobilePanel === 'ai'"
+      class="fixed inset-0 z-40 bg-black/60 xl:hidden"
+      aria-label="关闭 AI 编剧"
+      @click="mobilePanel = null"
+    />
     <aside
-      class="shrink-0 flex-col border-r border-border transition-all duration-200"
-      :class="drawerCollapsed ? 'flex w-12' : 'flex w-72'"
+      class="shrink-0 flex-col border-r border-border bg-bg-primary transition-[width] duration-200"
+      :class="[
+        mobilePanel === 'ai'
+          ? 'fixed inset-y-0 left-0 z-50 flex w-[min(21rem,92vw)] shadow-pop xl:static xl:z-auto xl:shadow-none'
+          : 'hidden xl:flex',
+        drawerCollapsed ? 'xl:w-12' : 'xl:w-80',
+      ]"
+      aria-label="AI 编剧面板"
     >
-      <div class="flex items-center justify-between border-b border-border px-4 py-3">
+      <div class="flex min-h-16 shrink-0 items-center justify-between border-b border-border px-4 py-3">
         <template v-if="!drawerCollapsed">
-          <div class="flex items-center gap-2">
+          <div class="flex items-center gap-2.5">
             <span class="h-2 w-2 rounded-full bg-accent"></span>
-            <h2 class="text-sm font-medium">AI 编剧</h2>
+            <h2 class="text-base font-semibold tracking-tight text-text-primary">AI 编剧</h2>
           </div>
-          <div class="flex items-center gap-1.5">
-            <span class="rounded bg-bg-card px-1.5 py-0.5 text-[10px] text-text-secondary">{{ drawerSession }}</span>
+          <div class="flex items-center gap-2">
+            <span class="rounded-tag bg-bg-card px-2 py-1 text-micro text-text-secondary">{{ drawerSession }}</span>
             <button
-              class="flex h-6 w-6 items-center justify-center rounded text-text-secondary transition hover:bg-bg-hover hover:text-white"
-              title="收起抽屉"
+              class="hidden h-11 w-11 items-center justify-center rounded-control text-text-secondary transition hover:bg-bg-hover hover:text-text-primary xl:flex xl:h-8 xl:w-8"
+              title="收起 AI 编剧"
+              aria-label="收起 AI 编剧"
               @click="drawerCollapsed = true"
             >
-              <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 18l-6-6 6-6" /></svg>
+              <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 18l-6-6 6-6" /></svg>
+            </button>
+            <button
+              class="flex h-11 w-11 items-center justify-center rounded-control text-text-secondary transition hover:bg-bg-hover hover:text-text-primary xl:hidden"
+              title="关闭 AI 编剧"
+              aria-label="关闭 AI 编剧"
+              @click="mobilePanel = null"
+            >
+              <svg class="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" /></svg>
             </button>
           </div>
         </template>
         <template v-else>
           <button
-            class="flex w-full flex-col items-center gap-2 py-1 text-text-secondary transition hover:text-white"
+            class="flex min-h-11 w-full flex-col items-center gap-3 py-2 text-text-secondary transition hover:text-text-primary"
             title="展开 AI 编剧"
             @click="drawerCollapsed = false"
           >
             <span class="h-2 w-2 rounded-full bg-accent"></span>
-            <span class="text-[10px] [writing-mode:vertical-lr]">AI 编剧</span>
+            <span class="text-xs [writing-mode:vertical-lr]">AI 编剧</span>
           </button>
         </template>
       </div>
 
       <template v-if="!drawerCollapsed">
-        <div class="border-b border-border p-3">
-          <div class="mb-2 flex items-center justify-between">
-            <span class="text-[10px] text-text-muted">改稿建议</span>
-            <span class="text-[10px] text-text-secondary">{{ sceneBlocks.length ? `当前：S${String(store.activeSceneId || 1).padStart(2, '0')}` : '无场次' }}</span>
+        <section class="shrink-0 border-b border-border px-4 py-4" aria-labelledby="rewrite-suggestions">
+          <div class="mb-3 flex items-center justify-between gap-3">
+            <h3 id="rewrite-suggestions" class="text-xs font-medium text-text-secondary">改稿建议</h3>
+            <span class="text-micro text-text-muted">{{ parsedScenes.length ? `当前 S${String(store.activeSceneId || 1).padStart(2, '0')}` : '暂无场次' }}</span>
           </div>
           <div class="grid grid-cols-2 gap-2">
             <button
               v-for="s in suggestions"
               :key="s.label"
-              class="rounded-lg border border-border bg-bg-card px-2 py-1.5 text-left transition hover:border-accent/50 hover:bg-accent/5"
+              class="min-h-[4.5rem] rounded-control border border-border bg-bg-secondary p-3 text-left transition hover:border-accent/50 hover:bg-accent/5"
               @click="applySuggestion(s.prompt)"
             >
-              <span class="block text-[11px] font-medium text-white">{{ s.label }}</span>
-              <span class="block truncate text-[9px] text-text-muted">{{ s.prompt }}</span>
+              <span class="block text-sm font-medium text-text-primary">{{ s.label }}</span>
+              <span class="truncate-2 mt-1 block text-micro leading-4 text-text-muted">{{ s.prompt }}</span>
             </button>
           </div>
-        </div>
+        </section>
 
-        <div class="flex-1 overflow-y-auto px-4 py-4">
-          <div v-if="!store.aiMessages.length" class="flex h-full items-center justify-center px-4 text-center text-xs leading-relaxed text-text-muted">
-            开始一段创作对话吧
+        <div class="min-h-0 flex-1 overflow-y-auto px-4 py-5">
+          <div v-if="!store.aiMessages.length" class="flex h-full items-center justify-center px-6 text-center text-sm leading-6 text-text-muted">
+            输入创作想法，或选中正文段落让我改稿
           </div>
 
           <div
             v-for="(msg, i) in store.aiMessages"
             :key="i"
-            class="mb-3 flex items-end gap-2"
+            class="mb-4 flex items-start gap-2"
             :class="msg.role === 'user' ? 'justify-end' : 'justify-start'"
           >
             <div
               v-if="msg.role === 'assistant'"
-              class="mb-1 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-accent/15 text-[9px] text-accent"
+              class="mt-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-accent/15 text-micro font-medium text-accent"
               aria-label="AI"
             >AI</div>
 
-            <div
-              class="max-w-[calc(100%-2rem)] rounded-xl border px-3 py-2 text-xs leading-relaxed"
-              :class="
-                msg.role === 'assistant'
-                  ? 'rounded-bl-sm border-border bg-bg-secondary text-text-secondary'
-                  : 'rounded-br-sm border-border bg-accent/10 text-white'
-              "
-            >
-              {{ msg.content }}
-            </div>
-            <div
-              v-if="msg.role === 'assistant' && canApplyToScene(i)"
-              class="mt-1 flex flex-wrap gap-1.5 pl-7"
-            >
+            <div class="flex min-w-0 flex-col" :class="msg.role === 'user' ? 'items-end' : 'items-start'">
+              <div
+                class="max-w-[calc(100vw-7rem)] rounded-control border px-3 py-2.5 text-sm leading-6 xl:max-w-[15rem]"
+                :class="
+                  msg.role === 'assistant'
+                    ? 'rounded-bl-sm border-border bg-bg-secondary text-text-primary'
+                    : 'rounded-br-sm border-accent/20 bg-accent/10 text-text-primary'
+                "
+              >
+                {{ msg.content }}
+              </div>
               <button
-                class="rounded border border-border px-1.5 py-0.5 text-[10px] text-text-secondary transition hover:border-accent/50 hover:text-white"
+                v-if="msg.role === 'assistant' && canApplyToScene(i)"
+                class="mt-2 min-h-9 rounded-control border border-border px-3 text-xs text-text-secondary transition hover:border-accent/50 hover:text-text-primary"
                 @click="applySuggestion('按上面的建议改当前场次')"
               >应用到当前场次</button>
             </div>
 
             <div
               v-if="msg.role === 'user'"
-              class="mb-1 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-bg-hover text-[9px] text-text-secondary"
+              class="mt-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-bg-hover text-micro text-text-secondary"
               aria-label="用户"
             >我</div>
           </div>
 
-          <div v-if="store.aiLoading" class="mb-3 flex items-end gap-2">
-            <div class="mb-1 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-accent/15 text-[9px] text-accent">AI</div>
-            <div class="rounded-xl rounded-bl-sm border border-border bg-bg-secondary px-3 py-2 text-xs text-text-secondary">
+          <div v-if="store.aiLoading" class="mb-4 flex items-start gap-2">
+            <div class="mt-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-accent/15 text-micro text-accent">AI</div>
+            <div class="rounded-control rounded-bl-sm border border-border bg-bg-secondary px-3 py-2.5 text-sm text-text-secondary">
               <span>{{ store.aiProgressMessage || '思考中' }}</span><span class="thinking-dots ml-0.5" aria-hidden="true">...</span>
             </div>
           </div>
         </div>
 
-        <div class="border-t border-border p-3">
+        <div class="shrink-0 border-t border-border p-4">
           <textarea
             v-model="store.aiInput"
-            class="h-20 w-full resize-none rounded-lg border border-border bg-bg-secondary p-2.5 text-xs text-white placeholder-text-muted outline-none focus:border-accent/50"
+            class="h-24 w-full resize-none rounded-control border border-border bg-bg-secondary p-3 text-base leading-6 text-text-primary placeholder-text-muted outline-none transition focus:border-accent/60 sm:text-sm"
             :placeholder="store.scriptConfirmed ? '例：把开头改成雨夜场景，增加悬疑氛围……' : '输入想法，或选中正文段落让我改稿……'"
+            aria-label="发给 AI 编剧的消息"
             @keydown="handleKeydown"
           />
-          <div class="mt-2 flex items-center justify-between gap-3">
-            <span class="text-[10px] text-text-muted">
-              {{ store.aiLoading ? 'AI 正在整理你的想法...' : 'Ctrl/Cmd + Enter 发送' }}
+          <div class="mt-3 flex items-center justify-between gap-3">
+            <span class="text-micro text-text-muted">
+              {{ store.aiLoading ? 'AI 正在整理你的想法…' : 'Ctrl/Cmd + Enter 发送' }}
             </span>
             <button
-              class="rounded-lg bg-accent px-4 py-1.5 text-xs font-medium text-black transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
+              class="min-h-11 rounded-control bg-accent px-5 text-sm font-semibold text-black transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-10"
               :disabled="store.aiLoading"
               @click="store.sendAiMessage"
             >
-              {{ store.aiLoading ? '思考中...' : '发送' }}
+              {{ store.aiLoading ? '思考中…' : '发送' }}
             </button>
           </div>
         </div>
 
-        <div v-if="store.scriptVersions.length" class="max-h-44 overflow-y-auto border-t border-border p-3">
-          <div class="mb-2 text-[10px] text-text-muted">版本历史 · 点击可回到该版本</div>
+        <section v-if="store.scriptVersions.length" class="max-h-44 shrink-0 overflow-y-auto border-t border-border p-4" aria-labelledby="version-history">
+          <h3 id="version-history" class="mb-3 text-xs font-medium text-text-secondary">版本历史 <span class="font-normal text-text-muted">· 点击回到该版本</span></h3>
           <button
             v-for="ver in store.scriptVersions"
             :key="ver.v"
-            class="mb-1.5 flex w-full items-center gap-2 rounded-lg border border-border bg-bg-card px-2.5 py-1.5 text-left transition hover:border-border-light"
+            class="mb-2 flex min-h-11 w-full items-center gap-2 rounded-control border border-transparent px-2 py-2 text-left transition hover:border-border hover:bg-bg-secondary"
             @click="store.revertToVersion(ver.v)"
           >
-            <span class="shrink-0 rounded bg-accent/20 px-1 text-[10px] font-medium text-accent">{{ ver.v }}</span>
-            <span class="shrink-0 text-[10px] text-text-muted">{{ ver.time }}</span>
-            <span class="min-w-0 flex-1 truncate text-[10px] text-text-secondary">{{ ver.note }}</span>
+            <span class="shrink-0 rounded-tag bg-accent/15 px-1.5 py-0.5 text-micro font-medium text-accent">{{ ver.v }}</span>
+            <span class="shrink-0 text-micro text-text-muted">{{ ver.time }}</span>
+            <span class="min-w-0 flex-1 truncate text-xs text-text-secondary">{{ ver.note }}</span>
           </button>
-        </div>
+        </section>
       </template>
     </aside>
 
-    <section class="mx-auto flex w-full max-w-[900px] flex-1 flex-col">
-      <div class="flex items-center justify-between border-b border-border px-6 py-3">
-        <h2 class="text-sm font-medium">剧本正文</h2>
-        <div class="flex items-center gap-4 text-[11px] text-text-muted">
-          <span>版本 <b class="text-text-secondary">{{ sceneStats.version }}</b></span><span class="text-border">·</span>
-          <span>字数 <b class="text-text-secondary">{{ sceneStats.totalChars }}</b></span><span class="text-border">·</span>
-          <span>场次 <b class="text-text-secondary">{{ sceneStats.nScenes }}</b></span><span class="text-border">·</span>
-          <span>预估时长 <b class="text-text-secondary">{{ sceneStats.totalDur }}s</b></span><span class="text-border">·</span>
-          <span>角色 <b class="text-text-secondary">{{ sceneStats.nRoles }}</b></span><span class="text-border">·</span>
-          <span>未识别 <b class="text-text-secondary">{{ sceneStats.nUnknown }}</b></span>
-          <span class="text-[10px] text-text-muted">1000 字 ≈ 60 秒</span>
+    <section class="flex min-w-0 flex-1 flex-col" aria-label="剧本编辑工作区">
+      <header class="shrink-0 border-b border-border px-4 py-4 sm:px-6">
+        <div class="flex items-center justify-between gap-3">
+          <div class="flex min-w-0 items-center gap-3">
+            <h1 class="shrink-0 text-lg font-semibold tracking-tight text-text-primary">剧本正文</h1>
+            <span
+              class="rounded-tag px-2 py-1 text-micro font-medium"
+              :class="store.scriptConfirmed || lockedJustNow ? 'bg-ok/15 text-ok' : 'bg-bg-card text-text-secondary'"
+            >{{ store.scriptConfirmed || lockedJustNow ? '已锁定' : '草稿' }}</span>
+          </div>
+          <div class="flex shrink-0 items-center gap-2">
+            <button
+              class="min-h-11 rounded-control border px-3 text-xs font-medium transition xl:hidden"
+              :class="mobilePanel === 'ai' ? 'border-accent/50 bg-accent/10 text-accent' : 'border-border text-text-secondary hover:border-border-light hover:text-text-primary'"
+              @click="togglePanel('ai')"
+            >AI 编剧</button>
+            <button
+              class="min-h-11 rounded-control border px-3 text-xs font-medium transition lg:hidden"
+              :class="mobilePanel === 'outline' ? 'border-accent/50 bg-accent/10 text-accent' : 'border-border text-text-secondary hover:border-border-light hover:text-text-primary'"
+              @click="togglePanel('outline')"
+            >大纲 <span class="text-text-muted">{{ sceneStats.nScenes }}</span></button>
+            <button
+              class="hidden min-h-11 items-center rounded-control border border-border px-3 text-xs text-text-secondary transition hover:border-accent/50 hover:text-text-primary md:flex"
+              title="配置哪些词是舞台说明，不应被当成角色或台词"
+              @click="showMetaLabelsDialog = true"
+            >舞台说明标签</button>
+            <button
+              class="flex min-h-11 items-center gap-1.5 rounded-control border border-border px-3 text-xs text-text-secondary transition hover:border-border-light hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-40"
+              :disabled="!store.scriptContent.trim()"
+              title="复制整篇剧本"
+              @click="copyFullScript"
+            >
+              <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" /></svg>
+              <span class="hidden sm:inline">复制全文</span>
+            </button>
+          </div>
         </div>
+        <div class="mt-4 flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-text-muted">
+          <span>来源 <b class="ml-1 font-medium text-text-secondary">{{ sourceLabel }}</b></span>
+          <span>格式 <b class="ml-1 font-medium text-text-secondary">{{ formatLabel }}</b></span>
+          <span>正文版本 <b class="ml-1 font-medium text-text-secondary">{{ sceneStats.version }}</b></span>
+          <span>大纲 <b class="ml-1 font-medium text-text-secondary">V{{ store.outlineVersion || '—' }} · {{ store.outlineConfirmed ? '已确认' : '待确认' }}</b></span>
+          <span>字数 <b class="ml-1 font-medium text-text-secondary">{{ sceneStats.totalChars }}</b></span>
+          <span>场次 <b class="ml-1 font-medium text-text-secondary">{{ sceneStats.nScenes }}</b></span>
+          <span title="按 1000 字约 60 秒估算">预估 <b class="ml-1 font-medium text-text-secondary">{{ sceneStats.totalDur }}s</b></span>
+          <span>角色 <b class="ml-1 font-medium text-text-secondary">{{ sceneStats.nRoles }}</b></span>
+          <span>未识别 <b class="ml-1 font-medium text-text-secondary">{{ sceneStats.nUnknown }}</b></span>
+        </div>
+      </header>
+
+      <div v-if="hasUnrecognized" class="flex shrink-0 flex-wrap items-center gap-2 border-b border-warn/20 bg-warn/5 px-4 py-3 sm:px-6">
+        <span class="shrink-0 rounded-tag bg-warn/15 px-2 py-1 text-micro font-medium text-warn">格式未识别</span>
+        <span class="min-w-[12rem] flex-1 text-xs leading-5 text-text-secondary">未识别到有效场标题，无法拆分分场；请补充场标，或使用导入流程的 AI 修复</span>
+        <button
+          class="min-h-9 shrink-0 rounded-control border border-border px-3 text-xs text-text-secondary transition hover:border-accent/50 hover:text-text-primary"
+          title="把当前文本转为第一场"
+          @click="convertFreeTextToScene"
+        >转为新场次</button>
+        <button
+          class="min-h-9 shrink-0 rounded-control border border-border px-3 text-xs text-text-secondary transition hover:border-danger/50 hover:text-danger"
+          title="清空当前未分场文本"
+          @click="ignoreFreeText"
+        >忽略</button>
       </div>
 
-      <div ref="mainScroll" class="flex-1 overflow-y-auto px-6 py-4" @scroll="onMainScroll">
-        <template v-if="!sceneBlocks.length">
-          <div class="mb-3 overflow-hidden rounded-xl border border-border bg-bg-secondary">
-            <div class="flex items-center justify-between border-b border-border bg-bg-card/60 px-4 py-2">
-              <span class="text-xs font-medium">未分场</span>
-              <div class="flex items-center gap-2">
-                <span class="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-400">格式未识别</span>
-                <button
-                  class="rounded border border-border px-2 py-0.5 text-[10px] text-text-secondary transition hover:border-accent/50 hover:text-white"
-                  title="把当前文本转为第一场"
-                  @click="convertFreeTextToScene"
-                >转为新场次</button>
-                <button
-                  class="rounded border border-border px-2 py-0.5 text-[10px] text-text-secondary transition hover:border-red-500/50 hover:text-red-400"
-                  title="清空当前未分场文本"
-                  @click="ignoreFreeText"
-                >忽略</button>
-              </div>
-            </div>
-            <textarea
-              v-model="store.scriptContent"
-              v-auto-grow
-              class="block w-full bg-transparent px-4 py-3 text-[17px] leading-[1.9] text-white outline-none"
-              :placeholder="store.scriptConfirmed ? '' : '请输入剧本正文，支持多场景、对白与舞台指示……'"
-              spellcheck="false"
-              @mouseup="detectSelection"
-              @keyup="detectSelection"
-            />
-            <p class="border-t border-border/50 px-4 py-1.5 text-[10px] text-text-muted">
-              未识别到标准场次标记（如「场次1：标题」）。可点击「转为新场次」手动切分，或确认剧本时自动转换。
-            </p>
-          </div>
-        </template>
-
-        <template v-else>
-          <div
-            v-for="(scene, index) in sceneBlocks"
-            :key="scene.id"
-            :data-scene-num="scene.num"
-            class="scene-card mb-3 overflow-hidden rounded-xl border bg-bg-secondary transition"
-            :class="{
-              'active': store.activeSceneId === scene.num,
-              'border-border hover:border-border-light': store.activeSceneId !== scene.num,
-            }"
-          >
-            <div class="card-head flex items-center gap-2 border-b border-border bg-bg-card/60 px-4 py-2">
-              <span class="shrink-0 font-mono text-[11px] font-medium text-accent">S{{ String(scene.num).padStart(2, '0') }}</span>
-              <span
-                v-if="aiRewrittenIds.has(scene.id)"
-                class="shrink-0 rounded bg-accent/15 px-1 py-0.5 text-[10px] font-medium text-accent"
-                title="该场次已被 AI 改写"
-              >AI 已改写</span>
-              <input
-                :value="scene.title"
-                class="scene-title-input min-w-0 flex-1 bg-transparent text-sm font-medium text-white outline-none"
-                placeholder="场次标题"
-                spellcheck="false"
-                @input="updateSceneTitle(scene.id, $event.target.value)"
-              />
-              <div class="flex shrink-0 items-center gap-1">
-                <button
-                  class="flex h-6 items-center rounded border border-border px-1.5 text-[10px] text-text-secondary transition hover:border-accent/50 hover:text-white disabled:cursor-not-allowed disabled:opacity-30"
-                  title="整场交给 AI 改写（diff 可回退）"
-                  @click="aiRewriteScene(scene.id)"
-                >AI 改写</button>
-                <button
-                  class="flex h-6 w-6 items-center justify-center rounded text-text-secondary transition hover:bg-bg-hover hover:text-white disabled:cursor-not-allowed disabled:opacity-30"
-                  title="上移（调整叙事顺序）"
-                  :disabled="scene.num === 1"
-                  @click="moveScene(scene.id, -1)"
-                >↑</button>
-                <button
-                  class="flex h-6 w-6 items-center justify-center rounded text-text-secondary transition hover:bg-bg-hover hover:text-white disabled:cursor-not-allowed disabled:opacity-30"
-                  title="下移（调整叙事顺序）"
-                  :disabled="scene.num === sceneBlocks.length"
-                  @click="moveScene(scene.id, 1)"
-                >↓</button>
-                <button
-                  class="flex h-6 w-6 items-center justify-center rounded text-text-secondary transition hover:bg-bg-hover hover:text-white"
-                  title="在此场后新增场次"
-                  @click="addScene(scene.id)"
-                >＋</button>
-                <button
-                  class="flex h-6 w-6 items-center justify-center rounded text-text-secondary transition hover:bg-red-500/20 hover:text-red-400"
-                  title="删除场次"
-                  @click="removeScene(scene.id)"
-                >✕</button>
-              </div>
-            </div>
-
-            <div class="meta-row flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-border/50 px-4 py-1.5">
-              <span class="flex items-center gap-1.5 text-[10px] text-text-muted">
-                摘要
-                <span class="max-w-[220px] truncate text-[10px] text-text-secondary">{{ parseSceneMeta(scene.body).summary || '—' }}</span>
-              </span>
-              <span class="flex items-center gap-1.5 text-[10px] text-text-muted">
-                氛围
-                <span class="max-w-[160px] truncate text-[10px] text-text-secondary">{{ parseSceneMeta(scene.body).mood || '—' }}</span>
-              </span>
-              <span class="flex items-center gap-1 text-[10px] text-text-muted">
-                角色
-                <template v-if="parseSceneMeta(scene.body).roles.length">
-                  <span
-                    v-for="r in parseSceneMeta(scene.body).roles"
-                    :key="r"
-                    class="rounded bg-accent/10 px-1 py-0.5 text-[10px] text-accent"
-                  >{{ r }}</span>
-                </template>
-                <span v-else class="text-[10px] text-text-muted">—</span>
-              </span>
-            </div>
-
-            <textarea
-              :value="scene.body"
-              v-auto-grow
-              class="scene-body block w-full bg-transparent px-4 py-3 text-[17px] leading-[1.9] text-white outline-none"
-              placeholder="场景：…&#10;人物：…&#10;（舞台指示）&#10;角色：&quot;台词&quot;"
-              spellcheck="false"
-              @input="updateSceneBody(scene.id, $event.target.value)"
-              @mouseup="detectSelection"
-              @keyup="detectSelection"
-            />
-
-            <div class="scene-foot flex items-center gap-3 border-t border-border/50 px-4 py-1.5 text-[10px] text-text-muted">
-              <span><b class="text-text-secondary">{{ scene.body.replace(/\s/g, '').length }}</b> 字</span>
-              <span>约 <b class="text-text-secondary">{{ durationOf(scene.body.replace(/\s/g, '').length) }}</b> 秒</span>
-            </div>
-          </div>
-          <button
-            class="mb-2 flex w-full items-center justify-center gap-1 rounded-xl border border-dashed border-border py-3 text-xs text-text-secondary transition hover:border-accent/50 hover:text-white"
-            @click="addScene()"
-          >
-            ＋ 新增场次
+      <section v-if="scriptWarnTotal && !scriptWarnDismissed" class="shrink-0 border-b border-border bg-bg-secondary px-4 py-3 sm:px-6" aria-label="剧本提示">
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="shrink-0 text-xs font-medium text-text-primary">剧本提示 <span class="ml-1 text-warn">{{ scriptWarnTotal }}</span></span>
+          <span class="text-micro text-text-muted">参考级 · 不影响确认</span>
+          <button class="min-h-9 shrink-0 px-2 text-xs text-accent transition hover:text-accent-hover" @click="scriptWarnOpen = !scriptWarnOpen">
+            {{ scriptWarnOpen ? '收起' : '展开' }}
           </button>
-        </template>
+          <button class="flex h-9 w-9 shrink-0 items-center justify-center rounded-control text-text-muted transition hover:bg-bg-hover hover:text-text-primary" title="重新扫描" aria-label="重新扫描" @click="runScriptScan">
+            <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h5M20 20v-5h-5M5.6 15a7 7 0 0011.8 2.4M18.4 9A7 7 0 006.6 6.6" /></svg>
+          </button>
+          <button class="ml-auto flex h-9 w-9 shrink-0 items-center justify-center rounded-control text-text-muted transition hover:bg-bg-hover hover:text-text-primary" title="知道了" aria-label="关闭剧本提示" @click="scriptWarnDismissed = true">
+            <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" /></svg>
+          </button>
+        </div>
+        <div v-if="scriptWarnOpen" class="mt-2 max-h-44 space-y-2 overflow-y-auto border-t border-border/60 pt-3">
+          <div v-for="g in scriptWarnGroups" :key="g.code" class="flex items-baseline gap-2 text-xs">
+            <span class="shrink-0 font-mono text-micro text-text-muted">{{ g.code }}</span>
+            <span class="shrink-0 text-text-secondary">×{{ g.count }}</span>
+            <button
+              v-if="g.sceneIndex"
+              class="shrink-0 text-accent transition hover:text-accent-hover"
+              @click="focusScene(g.sceneIndex)"
+            >第 {{ g.sceneIndex }} 场</button>
+            <span class="min-w-0 truncate text-text-muted" :title="g.sample">{{ g.sample }}</span>
+          </div>
+        </div>
+      </section>
+
+      <div class="min-h-0 flex-1 overflow-hidden">
+        <textarea
+          ref="scriptEditor"
+          v-model="store.scriptContent"
+          class="script-editor mx-auto block h-full w-full max-w-[84ch] resize-none bg-transparent px-5 py-6 text-text-primary outline-none sm:px-8 sm:py-8"
+          :placeholder="scriptPlaceholder"
+          aria-label="剧本正文编辑器"
+          spellcheck="false"
+          @mouseup="handleEditorSelection"
+          @keyup="handleEditorSelection"
+        />
       </div>
 
       <div
         v-if="showRewriteBar"
-        class="flex items-center gap-2 border-t border-border bg-bg-secondary px-6 py-2.5"
+        class="flex shrink-0 flex-wrap items-center gap-2 border-t border-border bg-bg-secondary px-4 py-3 sm:px-6"
       >
-        <span class="shrink-0 text-[10px] text-text-muted">已选中 {{ selectedText.length }} 字</span>
+        <span class="shrink-0 text-xs text-text-muted">已选中 {{ selectedText.length }} 字</span>
         <input
           v-model="rewriteInstruction"
-          class="h-8 min-w-0 flex-1 rounded-lg border border-border bg-bg-primary px-3 text-xs text-white placeholder-text-muted outline-none focus:border-accent/50"
+          class="h-11 min-w-[12rem] flex-1 rounded-control border border-border bg-bg-primary px-3 text-base text-text-primary placeholder-text-muted outline-none transition focus:border-accent/60 sm:h-10 sm:text-sm"
           placeholder="输入改写要求，如：把这段改成雨夜氛围，加强悬疑"
           @keyup.enter="submitRewrite"
         />
-        <span v-if="rewriteError" class="shrink-0 text-[10px] text-red-400">{{ rewriteError }}</span>
+        <span v-if="rewriteError" class="w-full text-xs text-danger sm:w-auto">{{ rewriteError }}</span>
         <button
-          class="shrink-0 rounded-lg border border-border px-3 py-1.5 text-xs text-text-secondary transition hover:border-border-light hover:text-white"
+          class="min-h-11 shrink-0 rounded-control border border-border px-4 text-sm text-text-secondary transition hover:border-border-light hover:text-text-primary sm:min-h-10"
           @click="showRewriteBar = false"
         >
           取消
         </button>
         <button
-          class="shrink-0 rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-black transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
+          class="min-h-11 shrink-0 rounded-control bg-accent px-4 text-sm font-semibold text-black transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-10"
           :disabled="rewriteLoading || !rewriteInstruction.trim()"
           @click="submitRewrite"
         >
-          {{ rewriteLoading ? '改写中...' : 'AI 改写' }}
+          {{ rewriteLoading ? '改写中…' : 'AI 改写' }}
         </button>
       </div>
 
-      <div class="flex items-center justify-between border-t border-border px-6 py-3">
-        <span class="text-xs text-text-muted">
+      <footer class="flex shrink-0 flex-col gap-3 border-t border-border px-4 py-3 sm:px-6 md:flex-row md:items-center md:justify-between">
+        <p class="text-xs leading-5 text-text-muted">
           <template v-if="store.scriptConfirmed || lockedJustNow">
             剧本已锁定（{{ sceneStats.version }}），内容冻结。下一步：选择画风 → 设定页提取资产
           </template>
           <template v-else>
-            锁定快照 = 保存当前版本，<b class="text-text-secondary">零费用</b>，可随时回到本版本
+            锁定快照会保存当前版本，<b class="font-medium text-text-secondary">零费用</b>，可随时回到本版本
           </template>
-        </span>
-        <div class="flex items-center gap-2">
+        </p>
+        <div class="flex flex-wrap items-center gap-2 md:justify-end">
           <button
-            class="rounded-lg border border-border px-4 py-1.5 text-xs text-text-secondary transition hover:border-border-light hover:text-white"
+            class="min-h-11 rounded-control border border-border px-4 text-sm text-text-secondary transition hover:border-border-light hover:text-text-primary max-md:flex-1 sm:min-h-10"
+            title="把外部剧本（粘贴文本或 .txt 文件）导入当前剧集，自动识别场次、备份旧稿；只有小说/大纲时可先走文本转换器"
             @click="showImportDialog = true"
           >
             导入剧本
           </button>
           <button
-            class="rounded-lg border border-border px-4 py-1.5 text-xs text-text-secondary transition hover:border-border-light hover:text-white"
+            class="min-h-11 rounded-control border border-border px-4 text-sm text-text-secondary transition hover:border-border-light hover:text-text-primary max-md:flex-1 sm:min-h-10"
             @click="store.saveDraft"
           >
             保存草稿
           </button>
           <button
-            class="rounded-lg bg-accent px-5 py-1.5 text-xs font-medium text-black transition hover:bg-accent-hover"
+            class="min-h-11 rounded-control bg-accent px-5 text-sm font-semibold text-black transition hover:bg-accent-hover max-md:w-full sm:min-h-10"
             @click="handleConfirm"
           >
             {{
@@ -794,78 +742,40 @@ function canApplyToScene(index) {
             }}
           </button>
         </div>
-      </div>
+      </footer>
     </section>
 
-    <aside class="flex w-64 shrink-0 flex-col border-l border-border">
-      <div class="border-b border-border px-4 py-3">
-        <h2 class="text-sm font-medium">分场大纲</h2>
+    <button
+      v-if="mobilePanel === 'outline'"
+      class="fixed inset-0 z-40 bg-black/60 lg:hidden"
+      aria-label="关闭分场大纲"
+      @click="mobilePanel = null"
+    />
+    <aside
+      class="shrink-0 flex-col border-l border-border bg-bg-primary lg:flex lg:w-64 xl:w-72"
+      :class="mobilePanel === 'outline'
+        ? 'fixed inset-y-0 right-0 z-50 flex w-[min(20rem,92vw)] shadow-pop lg:static lg:z-auto lg:shadow-none'
+        : 'hidden'"
+      aria-label="分场大纲面板"
+    >
+      <div class="flex min-h-16 shrink-0 items-center justify-between border-b border-border px-4 py-3 lg:hidden">
+        <div class="flex items-center gap-2">
+          <h2 class="text-base font-semibold tracking-tight text-text-primary">分场生产台</h2>
+          <span class="rounded-tag bg-bg-card px-2 py-1 text-micro text-text-secondary">{{ sceneStats.nScenes }} 场</span>
+        </div>
+        <button
+          class="flex h-11 w-11 items-center justify-center rounded-control text-text-secondary transition hover:bg-bg-hover hover:text-text-primary"
+          title="关闭分场生产台"
+          aria-label="关闭分场生产台"
+          @click="mobilePanel = null"
+        >
+          <svg class="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" /></svg>
+        </button>
       </div>
 
-      <div
-        v-if="!store.scenes.length"
-        class="flex flex-1 items-center justify-center p-6"
-      >
-        <p v-if="store.scriptContent.trim()" class="text-xs text-text-muted">
-          未识别到标准场次标记（如「场次1：标题」），
-          确认剧本时将自动转换为标准格式
-        </p>
-        <p v-else class="text-xs text-text-muted">编写或粘贴剧本后，将自动解析分场大纲</p>
+      <div class="min-h-0 flex-1">
+        <ScriptOutlinePanel @focus-scene="focusScene" />
       </div>
-
-      <template v-else>
-        <div class="outline-list flex-1 overflow-y-auto p-3">
-          <button
-            v-for="scene in store.scenes"
-            :key="scene.id"
-            class="mb-1.5 flex w-full items-center gap-2 rounded-lg border px-3 py-2 text-left transition"
-            :class="[
-              store.activeSceneId === scene.id
-                ? 'outline-active border-accent/60 bg-accent/5'
-                : 'border-border bg-bg-card hover:border-border-light',
-            ]"
-            :title="'跳转到该场次（锚点）'"
-            @click="focusScene(scene.id)"
-          >
-            <span class="shrink-0 font-mono text-[10px] text-accent">S{{ String(scene.id).padStart(2, '0') }}</span>
-            <span class="min-w-0 flex-1 truncate text-xs font-medium text-white">{{ scene.title }}</span>
-            <span class="shrink-0 text-[10px] text-text-muted">{{ scene.summary.length }} 字</span>
-          </button>
-        </div>
-
-        <div class="grid grid-cols-3 gap-px border-t border-border bg-border">
-          <div class="bg-bg-primary px-3 py-2">
-            <div class="text-[10px] text-text-muted">版本</div>
-            <div class="text-sm font-medium text-text-secondary">{{ sceneStats.version }}</div>
-          </div>
-          <div class="bg-bg-primary px-3 py-2">
-            <div class="text-[10px] text-text-muted">字数</div>
-            <div class="text-sm font-medium text-text-secondary">{{ sceneStats.totalChars }}</div>
-          </div>
-          <div class="bg-bg-primary px-3 py-2">
-            <div class="text-[10px] text-text-muted">场次</div>
-            <div class="text-sm font-medium text-text-secondary">{{ sceneStats.nScenes }}</div>
-          </div>
-          <div class="bg-bg-primary px-3 py-2">
-            <div class="text-[10px] text-text-muted">预估时长</div>
-            <div class="text-sm font-medium text-text-secondary">{{ sceneStats.totalDur }}s</div>
-          </div>
-          <div class="bg-bg-primary px-3 py-2">
-            <div class="text-[10px] text-text-muted">角色</div>
-            <div class="text-sm font-medium text-text-secondary">{{ sceneStats.nRoles }}</div>
-          </div>
-          <div class="bg-bg-primary px-3 py-2">
-            <div class="text-[10px] text-text-muted">未识别</div>
-            <div class="text-sm font-medium text-text-secondary">{{ sceneStats.nUnknown }}</div>
-          </div>
-        </div>
-
-        <div class="flex items-center gap-3 border-t border-border px-4 py-2.5 text-[10px] text-text-muted">
-          <span>设定 <b class="text-text-secondary">{{ downstreamStats.assets }}</b></span>
-          <span>分镜 <b class="text-text-secondary">{{ downstreamStats.storyboards }}</b></span>
-          <span>视频 <b class="text-text-secondary">{{ downstreamStats.videos }}</b></span>
-        </div>
-      </template>
     </aside>
 
     <Teleport to="body">
@@ -874,9 +784,9 @@ function canApplyToScene(index) {
         class="fixed inset-0 z-[70] flex items-center justify-center bg-black/60 p-4"
         @click.self="rejectDiff"
       >
-        <div class="flex max-h-[80vh] w-[640px] flex-col overflow-hidden rounded-2xl border border-border bg-bg-secondary shadow-2xl">
-          <div class="border-b border-border px-6 py-4">
-            <h3 class="text-base font-medium text-white">AI 改写预览</h3>
+        <div class="flex max-h-[85vh] w-full max-w-[640px] flex-col overflow-hidden rounded-panel border border-border bg-bg-secondary shadow-pop">
+          <div class="border-b border-border px-4 py-4 sm:px-6">
+            <h3 class="text-base font-semibold text-text-primary">AI 改写预览</h3>
             <p class="mt-1 text-xs text-text-muted">
               {{ store.pendingRewrite.source === 'chat'
                 ? '定点修改，未涉及内容保持原样；接受后当前版本会先存入历史，可随时回滚'
@@ -907,8 +817,8 @@ function canApplyToScene(index) {
               </div>
             </div>
           </div>
-          <div class="flex items-center justify-between border-t border-border px-6 py-4">
-            <span class="text-[10px] text-text-muted">改写说明：{{ store.pendingRewrite.instruction }}</span>
+          <div class="flex flex-col gap-3 border-t border-border px-4 py-4 sm:px-6 md:flex-row md:items-center md:justify-between">
+            <span class="text-xs leading-5 text-text-muted">改写说明：{{ store.pendingRewrite.instruction }}</span>
             <div class="flex gap-3">
               <button
                 class="rounded-lg border border-border px-4 py-1.5 text-xs text-text-secondary transition hover:border-border-light hover:text-white"
@@ -940,8 +850,8 @@ function canApplyToScene(index) {
     />
 
     <Teleport to="body">
-      <div v-if="showReconfirmDialog" class="fixed inset-0 z-50 flex items-center justify-center bg-black/60" @click.self="cancelReconfirm">
-        <div class="w-[440px] rounded-xl border border-border bg-bg-secondary p-6 shadow-2xl">
+      <div v-if="showReconfirmDialog" class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" @click.self="cancelReconfirm">
+        <div class="w-full max-w-[440px] rounded-panel border border-border bg-bg-secondary p-5 shadow-pop sm:p-6">
           <div class="flex items-center gap-2">
             <span class="text-lg text-yellow-500">⚠️</span>
             <h3 class="text-base font-semibold text-white">重新确认剧本</h3>
@@ -966,28 +876,36 @@ function canApplyToScene(index) {
         </div>
       </div>
     </Teleport>
+
+    <ScriptMetaLabelsDialog
+      v-model="showMetaLabelsDialog"
+      :project-id="store.currentProjectId"
+      @saved="store.loadScriptOutline({ syncText: false, silent: true })"
+    />
   </div>
 </template>
 
 <style scoped>
-.scene-body,
-.scene-title-input,
-.meta-row {
+.script-editor {
   font-family: 'Noto Serif SC', 'Songti SC', 'STSong', serif;
+  font-size: 1rem;
+  line-height: 1.9;
+  letter-spacing: 0.01em;
+  caret-color: var(--brand);
 }
-.scene-body {
-  min-height: 96px;
+
+.script-editor::placeholder {
+  color: var(--fg-faint);
+  opacity: 0.72;
 }
-.scene-card {
-  scroll-margin-top: 12px;
-}
-.scene-card.active {
-  border-left: 3px solid var(--accent, #c8f542);
-  border-left-color: #c8f542;
+
+@media (min-width: 640px) {
+  .script-editor {
+    font-size: 1.0625rem;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .scene-card,
   aside {
     transition: none !important;
     animation: none !important;

@@ -19,6 +19,15 @@ export function normalizeReferenceSet(refs = [], audioRefs = [], continuity = {}
       kind: String(ref?.kind || ''),
       label: String(ref?.label || ''),
       labelEn: String(ref?.labelEn || ''),
+      // L3①：与 referenceSet.js normalizeMedia 同口径，描述文字进指纹（改文必重拼）
+      descEn: String(ref?.descEn || ''),
+      lightingEn: String(ref?.lightingEn || ''),
+      stateEn: String(ref?.stateEn || ''),
+      // 场景结构化字段（2026-10-24）：已进出片提示词，必须进指纹——否则设定页改介质/时段
+      // 后快照仍命中旧值，「改了不生效」。与 lightingEn 同纪律（一次性失配，与本次
+      // templateVersion 变更合并成同一次重拼，不额外增加成本）。
+      airMediumEn: String(ref?.airMediumEn || ''),
+      timeOfDayEn: String(ref?.timeOfDayEn || ''),
       image: String(ref?.image || ''),
       version: String(ref?.version || ref?.imageVersion || ''),
     })),
@@ -46,8 +55,14 @@ export function fingerprintPromptSnapshotInput(input = {}) {
   return crypto.createHash('sha256').update(JSON.stringify(canonical)).digest('hex')
 }
 
-export function buildPromptSnapshotInput({ shot, semantic, referenceSet, prompt, providerId, workflowId, templateVersion, generationParams, retryFeedback }) {
-  const semanticFingerprint = String(semantic?.sourceFingerprint || shot?.video_semantics_source_fingerprint || '')
+// styleFingerprint（2026-10-09 C 方案）：画风声明指纹，由调用方（compileShotCard）计算后传入。
+// 为什么必须有：画风挂在 projects/episodes 上、不在 shots 行里，semanticFingerprint（只算
+// shot 列）与 templateVersion（只算 buildShotVideoPromptV4 源码）都不覆盖它——改画风预设
+// 或改画风解析代码后指纹不变，findPromptSnapshot 仍命中旧快照，「改了没生效」。
+// 注意：字段一经加入，全部存量快照的 input_fingerprint 即刻失配（旧值算的是无此字段的
+// 输入集）——这是**一次性有意失效**：下次出片时逐镜重拼一次，此后画风变更都会正确触发。
+export function buildPromptSnapshotInput({ shot, semantic, referenceSet, prompt, providerId, workflowId, templateVersion, generationParams, retryFeedback, styleFingerprint }) {
+  const semanticFingerprint = String(semantic?.sourceFingerprint || '')
   const input = {
     shotId: shot?.id ?? null,
     shotVersion: Number(shot?.version) || 1,
@@ -61,6 +76,7 @@ export function buildPromptSnapshotInput({ shot, semantic, referenceSet, prompt,
     templateVersion: String(templateVersion || ''),
     generationParams: generationParams || {},
     retryFeedback: String(retryFeedback || ''),
+    styleFingerprint: String(styleFingerprint || ''),
   }
   return { ...input, inputFingerprint: fingerprintPromptSnapshotInput(input) }
 }

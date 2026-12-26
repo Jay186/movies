@@ -135,15 +135,6 @@ export const FIELD_DEFS = [
     probe: (vals) => ratio(vals, (v) => /[“”"'].+[“”"']/.test(v) || /^[^：:]{1,8}[：:]/.test(v)),
   },
   {
-    key: 'integrated',
-    label: 'AI 视频提示词',
-    aliases: ['视频提示词', '多模态描述', 'ai提示词', '提示词', 'integrated multimodal description', 'integrated', 'multimodal', 'prompt'],
-    probe: (vals) => {
-      const avg = avgLen(vals)
-      return avg > 60 ? 1 : avg > 25 ? 0.6 : 0
-    },
-  },
-  {
     key: 'finalFrame',
     label: '最终画面',
     aliases: ['最终画面', '结尾画面', '定格', '尾帧', 'final frame', 'end frame'],
@@ -156,7 +147,6 @@ export const FIELD_DEFS = [
 
 const SHOT_FIELD_OF = {
   camera: 'cameraMovement',
-  integrated: 'integratedMultimodalDescription',
   props: 'propAssets',
 }
 const shotFieldOf = (field) => SHOT_FIELD_OF[field] || field
@@ -574,7 +564,7 @@ function buildShotsFromRows(rows, mapping, { hasHeader, knownAssets, sections } 
     if (description) shot.description = description
     for (const key of [
       'duration', 'timecode', 'shotType', 'camera', 'cameraAngle', 'actionNote', 'soundEffects',
-      'overallSoundscape', 'nonDiegeticMusic', 'dialogue', 'integrated', 'finalFrame',
+      'overallSoundscape', 'nonDiegeticMusic', 'dialogue', 'finalFrame',
       'characters', 'sceneAssets', 'props',
     ]) {
       const v = cell(key)
@@ -698,7 +688,7 @@ function parseJson(text, knownAssets) {
       const shots = node[childKey]
         .filter((s) => s && typeof s === 'object')
         .map((s) => objectToShot(s))
-        .filter((s) => s.description || s.duration || s.integrated)
+        .filter((s) => s.description || s.duration)
       if (shots.length) scenes.push({ title: String(title || `场次${scenes.length + 1}`), shots })
     }
     if (scenes.length) {
@@ -711,7 +701,7 @@ function parseJson(text, knownAssets) {
     .filter((a) => a.score >= 2)
     .sort((a, b) => b.score - a.score)
   if (!shotCandidates.length) return null
-  const shots = shotCandidates[0].arr.map((o) => objectToShot(o)).filter((s) => s.description || s.duration || s.integratedMultimodalDescription)
+  const shots = shotCandidates[0].arr.map((o) => objectToShot(o)).filter((s) => s.description || s.duration)
   if (!shots.length) return null
   return { ...groupIntoScenes(shots, knownAssets), structure: 'flat' }
 }
@@ -742,7 +732,7 @@ function objectToShot(obj) {
     applyField(shot, field, v)
   }
   if ((!shot.duration || shot.duration <= 0) && Number.isFinite(startAt) && Number.isFinite(endAt) && endAt > startAt) {
-    shot.duration = Math.round((endAt - startAt) * 10) / 10
+    shot.duration = Math.round((endAt - startAt) * 1000) / 1000
   }
   if (!shot.description && unknown.length) shot.description = unknown[0]
   if (shot.description && shot.description.includes('：')) absorbInlineFields(shot, shot.description)
@@ -961,7 +951,6 @@ function emptyShot() {
     endTime: 0,
     duration: 0,
     description: '',
-    integratedMultimodalDescription: '',
     finalFrame: '',
     actionNote: '',
     cameraMovement: '',
@@ -1013,9 +1002,9 @@ function postProcess(scenes, knownAssets) {
         warnings.push(`第 ${shotIndex} 镜时长 ${d}s 异常（可能是总时长误填），已按 5s 处理`)
         d = 5
       }
-      shot.duration = Math.round(d * 10) / 10
-      shot.startTime = Math.round(cursor * 10) / 10
-      shot.endTime = Math.round((cursor + shot.duration) * 10) / 10
+      shot.duration = Math.round(d * 1000) / 1000
+      shot.startTime = Math.round(cursor * 1000) / 1000
+      shot.endTime = Math.round((cursor + shot.duration) * 1000) / 1000
       cursor += shot.duration
 
       const tagged = extractTagged(shot.description)
@@ -1119,7 +1108,6 @@ function combineShots(a, b) {
     soundEffects: joinField(a.soundEffects, b.soundEffects, '、'),
     overallSoundscape: a.overallSoundscape || b.overallSoundscape || '',
     nonDiegeticMusic: joinField(a.nonDiegeticMusic, b.nonDiegeticMusic, '、'),
-    integratedMultimodalDescription: joinField(a.integratedMultimodalDescription, b.integratedMultimodalDescription, '\n\n'),
     finalFrame: b.finalFrame || a.finalFrame || '',
     characters: [...new Set([...(a.characters || []), ...(b.characters || [])])],
     sceneAssets: [...new Set([...(a.sceneAssets || []), ...(b.sceneAssets || [])])],
