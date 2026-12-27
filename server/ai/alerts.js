@@ -58,17 +58,28 @@ export function clearStoryboardVersionAlerts(episodeId, beforeId = Infinity) {
 // 载荷组装与文案在此收口，路由只负责在「重生成功清旧告警」之后落库。
 // 同一镜的多项降级**聚合成一条**，避免前端告警面板被刷屏。
 const PROMPT_DEGRADE_LABEL = {
-  'worldstate-in-lost': '开场 0.00s 构图约束缺失（world_state_in 需 LLM 翻译，库内无英文副本）',
-  'worldstate-out-lost': '收尾构图约束缺失（world_state_out 需 LLM 翻译，库内无英文副本）',
-  'soundscape-lost': '声景段缺失（overall_soundscape 需 LLM 翻译，库内无英文副本）',
+  'worldstate-in-lost': '开场 0.00s 物理承接约束缺失（world_state_in 英文译文为空，主翻译与独立兜底均未产出合规英文）',
+  'worldstate-out-lost': '收尾末态约束缺失（末帧状态英文译文为空，未写入出片稿）',
+  'soundscape-lost': '声景段缺失（overall_soundscape 英文译文为空，未写入出片稿）',
 }
 
 export function buildPromptDegradeAlert(degrades = [], { episodeId = null, shotId = null, shotNumber = '', unitLabel = '' } = {}) {
   const list = Array.isArray(degrades) ? degrades : []
-  const kinds = [...new Set(list.map((d) => String(d?.kind || '')).filter(Boolean))]
-  if (!kinds.length) return null
-  // 未登记的 kind 回退成原名：不丢信息、不崩，方便新降级项上线时先跑通再补文案
-  const items = kinds.map((k) => PROMPT_DEGRADE_LABEL[k] || k)
+  if (!list.length) return null
+  // 按「降级类型 + 触发镜号」去重（旧版只按 kind 聚合，段内任一镜缺失都挂到段首镜号标签下，
+  // 曾把段内后镜的 world_state_in 丢失误导成「首镜 1-7 丢失」）。未登记的 kind 回退原名。
+  const seen = new Set()
+  const items = []
+  for (const d of list) {
+    const k = String(d?.kind || '').trim()
+    if (!k) continue
+    const sn = String(d?.shotNumber || '').trim()
+    const key = `${k}@@${sn}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    items.push(`${sn ? `镜 ${sn} ` : ''}${PROMPT_DEGRADE_LABEL[k] || k}`)
+  }
+  if (!items.length) return null
   return {
     episodeId,
     shotId,
@@ -77,9 +88,8 @@ export function buildPromptDegradeAlert(degrades = [], { episodeId = null, shotI
     level: 'warn',
     // unitLabel（任务#6，2026-10-14）：段出片传段语义标签（如「段 3（首镜 1-5）」），
     // 镜出片不传保持「镜 X」原文案。
-    message: `${unitLabel || `镜 ${shotNumber}`} 出片 prompt 降级（LLM 无产出）：${items.join('；')}。建议恢复 LLM 或跑离线代理后重出${unitLabel ? '本段' : '本镜'}。`,
-    // 现行降级项（world_state / 声景缺失）没有可核对文本，detail 恒空。
-    detail: '',
+    message: `${unitLabel || `镜 ${shotNumber}`} 出片提示词部分约束缺失（未写入英文出片稿）：${items.join('；')}。建议核对翻译服务可用后重出${unitLabel ? '本段' : '本镜'}。`,
+    detail: JSON.stringify({ degrades: list.map((d) => ({ kind: d.kind || '', shotId: d.shotId ?? null, shotNumber: d.shotNumber || '', source: d.source || '' })) }).slice(0, 2000),
   }
 }
 

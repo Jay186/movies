@@ -48,8 +48,10 @@ export function parseIdArr(v) {
 // 镜级道具状态触发（2026-10-25 补链）：分镜契约的 shot.propStates（{"道具名": "状态key"}）
 // → shots.asset_states_json（{"prop": {"道具名": "state_key"}}，compileShot.propStateDescEn
 // 的消费格式）。校验口径：道具名按 resolvePropName 对到本集道具表；state_key 必须在该道具
-// 的 asset_states 行里真实存在（大小写不敏感，落库规范化为库内原键）；完整/默认态
-//（intact / __default__）不触发——propStateDescEn 对无 entry 的道具自动回退母版描述。
+// 的 asset_states 行里真实存在（大小写不敏感，落库规范化为库内原键）。
+// 2026-12-27 状态机修正：显式声明默认态（如 intact / __default__）必须保留！旧版把 intact 直接过滤丢弃，
+// 导致道具从「非默认开启态」切回「默认闭合态」时无法显式合回（Opened 会一直滞留）。
+// __default__ 解析为该道具 is_default=1 的真实 state_key；显式 {} 仍返回 json:''（清空状态标注）。
 // 返回 { json, dropped }：dropped 为未匹配项（调用方告警，不静默）。
 export function resolveShotPropStates(episodeId, raw) {
   const dropped = []
@@ -60,12 +62,7 @@ export function resolveShotPropStates(episodeId, raw) {
       const key = (k && typeof k === 'object' && !Array.isArray(k)) ? k.state : k
       return [String(n || '').trim(), String(key ?? '').trim()]
     })
-    .filter(([n, k]) => {
-      if (!n || !k) return false
-      const kl = k.toLowerCase()
-      if (kl === '__default__' || kl === 'intact') return false
-      return true
-    })
+    .filter(([n, k]) => Boolean(n && k))
   if (!entries.length) return { json: '', dropped }
   const propNames = query('SELECT name FROM props WHERE episode_id = ?', [episodeId]).map((r) => r.name)
   const out = {}
@@ -73,10 +70,13 @@ export function resolveShotPropStates(episodeId, raw) {
     const matched = resolvePropName(name, propNames)
     if (!matched) { dropped.push({ name, key, reason: 'prop-not-found' }); continue }
     const rows = query(
-      "SELECT state_key FROM asset_states WHERE asset_type = 'prop' AND asset_key = ?",
+      "SELECT state_key, is_default FROM asset_states WHERE asset_type = 'prop' AND asset_key = ?",
       [matched]
     )
-    const hit = rows.find((r) => String(r.state_key || '').toLowerCase() === key.toLowerCase())
+    const defaultRow = rows.find((r) => r.is_default === 1 || r.is_default === true) || rows[0]
+    const hit = key.toLowerCase() === '__default__'
+      ? defaultRow
+      : rows.find((r) => String(r.state_key || '').toLowerCase() === key.toLowerCase())
     if (!hit) { dropped.push({ name: matched, key, reason: 'state-not-found' }); continue }
     out[matched] = hit.state_key
   }

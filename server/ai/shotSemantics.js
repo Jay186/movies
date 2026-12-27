@@ -9,7 +9,7 @@
 // 剧本合同最常见的关系链（背对→趋近→接触→拥抱→叠合，facing 为正向面对）。
 import { parseDialogue } from './dialogue.js'
 
-export const RELATION_TYPES = Object.freeze(['back_to', 'approaching', 'contact', 'embracing', 'stacked', 'facing'])
+export const RELATION_TYPES = Object.freeze(['back_to', 'approaching', 'contact', 'embracing', 'stacked', 'facing', 'occluded_by'])
 export const POSTURE_TYPES = Object.freeze(['standing', 'seated', 'kneeling', 'prone', 'lying'])
 export const FACT_KINDS = Object.freeze(['relation', 'posture', 'action', 'state'])
 export const PRESENCE_MODES = Object.freeze(['full', 'partial', 'offscreen'])
@@ -26,10 +26,10 @@ offscreen 示例：{"name":"角色名","mode":"offscreen"}`
 }
 
 const RELATION_ZH = Object.freeze({
-  back_to: '背对', approaching: '蹭近', contact: '接触', embracing: '拥抱', stacked: '叠合', facing: '面对',
+  back_to: '背对', approaching: '蹭近', contact: '接触', embracing: '拥抱', stacked: '叠合', facing: '面对', occluded_by: '被遮挡（仅局部可见）',
 })
 const RELATION_EN = Object.freeze({
-  back_to: 'with their back to', approaching: 'edging closer to', contact: 'touching', embracing: 'embracing', stacked: 'stacked on', facing: 'facing',
+  back_to: 'with their back to', approaching: 'edging closer to', contact: 'touching', embracing: 'embracing', stacked: 'stacked on', facing: 'facing', occluded_by: 'partially behind',
 })
 const POSTURE_ZH = Object.freeze({ standing: '站姿', seated: '坐姿', kneeling: '跪姿', prone: '趴姿', lying: '躺姿' })
 const POSTURE_EN = Object.freeze({ standing: 'standing', seated: 'seated', kneeling: 'kneeling', prone: 'lying prone', lying: 'lying' })
@@ -244,10 +244,32 @@ export function renderRelationsZh(relations) {
   }).join('；')
 }
 
+// 遮挡窥见可见部位英文词域（ snake_case → 自然英文短语；未列入键按通用下划线转空格处理，零 LLM 翻译）。
+export const OCCLUSION_PART_EN = Object.freeze({
+  robe_hem: 'hem of the garment',
+  hem: 'hem edge',
+  garment_edge: 'edge of the garment',
+  sleeve_cuff: 'sleeve cuff',
+  sleeve: 'sleeve',
+  collar: 'collar edge',
+  shoulder_edge: 'shoulder edge',
+  silhouette_edge: 'outer edge of the silhouette',
+  side_profile: 'side outline of the head',
+  back_of_head: 'back of the head',
+  hand: 'hand',
+})
+const occlusionPartEn = (part) => OCCLUSION_PART_EN[part] || String(part || '').trim().replace(/_/g, ' ')
+
 export function renderRelationsEn(relations) {
   const list = Array.isArray(relations) ? relations : []
   if (!list.length) return ''
   return list.map((r) => {
+    if (r.type === 'occluded_by') {
+      // 纯正向物理遮挡句（避免 not/no 等负向词与 frame/composition 等 H13 禁用词根）：
+      // 遮挡物置于主体与镜头之间，仅声明可见的部位出现在画面中。
+      const partEn = r.aPart ? occlusionPartEn(r.aPart) : 'a small visible portion of the garment'
+      return `${r.b} sits between the viewer and ${r.a}, and only the ${partEn} of ${r.a} is visible behind ${r.b}`
+    }
     const aPart = r.aPart ? `${r.a}'s ${r.aPart}` : r.a
     const bPart = r.bPart ? `${r.b}'s ${r.bPart}` : r.b
     return `${aPart} ${RELATION_EN[r.type] || r.type} ${bPart}`

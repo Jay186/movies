@@ -106,6 +106,9 @@ export const config = {
     autoTimingPlan: process.env.STORYBOARD_AUTO_TIMING_PLAN !== 'false',
     // 自动排布时单个动作/反应事件的默认时长（秒）；镜长仍由事件总时长推导，不另设镜长下限。
     autoActionSeconds: Math.max(0.1, Number(process.env.STORYBOARD_AUTO_ACTION_SECONDS) || 1.2),
+    // 非触发主动作与首句台词并行时的开口缓冲（秒）：首句台词在镜首 + 本值即起声、与动作同步推进，
+    // 不再默认串行 after act_main（旧版让四句台词全部晚 1.2s 起声并产生镜首死寂）。仅留短促换气缓冲。
+    dialogueLeadInSeconds: Math.max(0, Number(process.env.STORYBOARD_DIALOGUE_LEAD_IN_SECONDS ?? 0.2) || 0),
     // 无角色、无台词、无主动作的空镜/物证静帧/字幕卡：没有主体可「保持」，排成「停顿」事件的默认时长（秒）。
     // 比动作默认略长——这类镜要留给观众看清画面/读完字幕的时间；仍是数据可调，不写死业务判断。
     autoPauseSeconds: Math.max(0.1, Number(process.env.STORYBOARD_AUTO_PAUSE_SECONDS) || 2),
@@ -499,6 +502,19 @@ export const config = {
     // segmentHoldMad：判定"这一帧还在动"的相邻帧平均绝对差阈值（64x36 灰度、0~255 尺度，
     // 实测标定 1.2）。调大 → 定格起点判得更早 → 保留更长（更保守）；调小则相反。
     segmentHoldMad: Math.max(0.05, Number(process.env.SEGMENT_HOLD_MAD) || 1.2),
+    // 切点检测改用现代 scdet 过滤器的 lavfi.scd.score（0–100 量纲），替代旧 scene（0–1 量纲）。
+    // 实测标定（ep55 段1-1/段1-2 全帧扫描）：真切点 scd.score 在 10.1~17.7，常规运动噪声最高 2.8；
+    // 旧 select=gt(scene,0.3) 漏检同色调真切点（3.75s、12.92s）造成 -3.9s 假超差与 QC 帧镜对齐连锁失败。
+    cutDetectScdThreshold: Math.max(1, Number(process.env.CUT_DETECT_SCD_THRESHOLD) || 8),
+    // 部分切点未检出时，插值切点之间的最小间隔秒数（保证时间轴严格递增）。
+    cutMinPairGapSeconds: Math.max(0.04, Number(process.env.CUT_MIN_PAIR_GAP_SECONDS) || 0.1),
+    // 合成硬切接缝音频微淡变秒数（两侧对称微淡，不改总时长、不引起下一段音画偏移）。
+    composeSeamAudioFadeSec: Math.min(0.2, Math.max(0.01, Number(process.env.COMPOSE_SEAM_AUDIO_FADE_SEC) || 0.06)),
+    // 合成段间软接续 xfade 重编码时的 x264 preset（旧写死 veryfast 易涂抹纹理细节）。
+    composeX264Preset: process.env.COMPOSE_X264_PRESET || 'medium',
+    // 死寂滑动 RMS 窗判据：单段 silencedetect 易被 0.05s 小声响切断漏报（实测 1s 死寂被中途一声 -38dB 切短不报）。
+    composeSilenceRmsWindowSec: Math.max(0.2, Number(process.env.COMPOSE_SILENCE_RMS_WINDOW_SEC) || 0.4),
+    composeSilenceRmsThresholdDb: Math.max(-70, Math.min(-25, Number(process.env.COMPOSE_SILENCE_RMS_THRESHOLD_DB) || -46)),
     // 合成尾音保护：非定格段源片比声明时长长时，若声明切点仍落在人声活跃区，向后延长到第一处
     // 连续静音并加尾音衰减余量（上限 composeSpeechTailMaxExtra 秒），避免硬砍人声尾字。
     composeSpeechTailMaxExtra: Math.min(4, Math.max(0, Number(process.env.COMPOSE_SPEECH_TAIL_MAX_EXTRA) || 1.5)),

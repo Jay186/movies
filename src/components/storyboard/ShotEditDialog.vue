@@ -25,6 +25,11 @@ const shotTypeOptions = computed(() => {
   if (form.value.shotType && !base.includes(form.value.shotType)) base.push(form.value.shotType)
   return base
 })
+const transitionOptions = computed(() => {
+  const base = [...STORYBOARD_EDIT_OPTIONS.transitionIns]
+  if (form.value.transitionIn && !base.includes(form.value.transitionIn)) base.push(form.value.transitionIn)
+  return base
+})
 
 const initPresence = () => [...new Set([
   ...(props.shot.characters || []),
@@ -45,6 +50,18 @@ const form = ref({
   finalFrame: props.shot.finalFrame || props.shot.worldStateOut || '',
   humanVoice: props.shot.humanVoice || '',
   soundEffects: props.shot.soundEffects || '',
+  transitionIn: props.shot.transitionIn || '',
+  propStates: (() => {
+    const raw = props.shot.propStates
+    const out = {}
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      for (const [name, v] of Object.entries(raw)) {
+        const key = (v && typeof v === 'object') ? v.state : v
+        if (String(key || '').trim()) out[name] = String(key)
+      }
+    }
+    return out
+  })(),
   characterPresence: initPresence(),
   dialogue: parseDialogueRows(props.shot.dialogue).map((d) => ({
     ...d,
@@ -57,7 +74,27 @@ const form = ref({
   infoPointsText: (props.shot.infoPoints || []).join('；'),
 })
 const presenceEdited = ref(false)
+const initialPropStates = JSON.stringify(form.value.propStates)
 const initialSnapshot = JSON.stringify(form.value)
+// 道具状态下拉：本镜在场道具 ∪ 已选状态里的道具；只列库内登记过的状态（store.props[].states，
+// 与后端 resolveShotPropStates 校验同一份 asset_states）。
+const propStateRows = computed(() => {
+  const names = [...new Set([
+    ...(Array.isArray(props.shot.propAssets) ? props.shot.propAssets : []),
+    ...Object.keys(form.value.propStates || {}),
+  ].map((n) => String(n || '').trim()).filter(Boolean))]
+  return names.map((name) => {
+    const prop = (store.props || []).find((p) => p.name === name || p.nameEn === name)
+    const states = Array.isArray(prop?.states) ? prop.states : []
+    return {
+      name,
+      states: states.map((st) => ({
+        key: st.state_key,
+        label: `${st.label_zh || st.state_key}${st.is_default ? '（默认态）' : ''}`,
+      })),
+    }
+  }).filter((row) => row.states.length)
+})
 const hasUnsavedChanges = () => JSON.stringify(form.value) !== initialSnapshot
 async function guardLeave(fn) {
   if (!hasUnsavedChanges()) { fn(); return }
@@ -115,6 +152,11 @@ async function save() {
   error.value = ''
   try {
     const infoPoints = form.value.infoPointsText.split(/[；;\n]/).map((s) => s.trim()).filter(Boolean)
+    const propStates = {}
+    for (const [name, key] of Object.entries(form.value.propStates || {})) {
+      const k = String(key || '').trim()
+      if (k) propStates[name] = k
+    }
     const payload = {
       description: form.value.description,
       shot_type: form.value.shotType,
@@ -127,6 +169,8 @@ async function save() {
       purpose: form.value.purpose.trim(),
       goal: form.value.goal.trim(),
       emotion_tone: form.value.emotionTone.trim(),
+      transitionIn: form.value.transitionIn || '',
+      ...(JSON.stringify(propStates) !== initialPropStates ? { propStates } : {}),
       ...(form.value.shotRole.trim() || !props.shot.shotRole ? { shot_role: form.value.shotRole.trim() } : {}),
       ...(infoPoints.length || !(props.shot.infoPoints || []).length ? { info_points: infoPoints } : {}),
       ...(presenceEdited.value ? {
@@ -185,6 +229,15 @@ async function save() {
     <div class="form-row">
       <label class="form-label">运镜（带方向；固定镜头填「固定」）</label>
       <input v-model="form.cameraMovement" class="input" placeholder="如：缓慢右摇 / 跟拍人物走近 / 固定" />
+    </div>
+
+    <div class="form-row">
+      <label class="form-label">衔接声明（transitionIn，指本镜如何接入上一镜）</label>
+      <select v-model="form.transitionIn" class="select">
+        <option value="">未声明（不推断承接）</option>
+        <option v-for="opt in transitionOptions" :key="opt" :value="opt">{{ opt }}</option>
+      </select>
+      <div class="pos-hint">「承接」/对位类手法会挂上一镜尾帧锚并按规则走短叠化；「硬切」与吞接缝类手法直接切镜。</div>
     </div>
 
     <div class="form-row">
@@ -249,6 +302,18 @@ async function save() {
         <textarea v-model="form.humanVoice" class="textarea" style="min-height:64px" placeholder="说明谁发声、何时发生；没有则留空"></textarea>
       </div>
     </div>
+
+    <details v-if="propStateRows.length" class="sb-fold" style="margin-top:12px">
+      <summary>道具状态（propStates，可选）</summary>
+      <p class="muted" style="font-size:11.5px;margin:0 0 8px">只给本镜发生状态变化的道具选当前状态（合回默认态也要显式选）；不选=不写状态句，平台自动保持此前状态。</p>
+      <div v-for="row in propStateRows" :key="row.name" class="presence-row">
+        <span style="width:110px;font-weight:500">{{ row.name }}</span>
+        <select v-model="form.propStates[row.name]" class="select" style="width:220px">
+          <option value="">不指定（不写状态句）</option>
+          <option v-for="st in row.states" :key="st.key" :value="st.key">{{ st.label }} · {{ st.key }}</option>
+        </select>
+      </div>
+    </details>
 
     <details class="sb-fold" style="margin-top:12px">
       <summary>角色入画方式与「谁入画」核对（一般不用点开）</summary>

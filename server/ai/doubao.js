@@ -40,11 +40,11 @@ import { reviewDirectorPlan, reviewCreativeScene } from './storyboardSemanticRev
 import { storyboardReviewOptions, semanticReviewNotes, prepareSceneReview, stampSceneReview, semanticReviewIssue, temporaryReviewBeats, currentBeatsForSource } from './storyboardReviewFlow.js'
 import { ensureRegenerationPlan } from './storyboardPlanRepair.js'
 import { computeSpanCoverageGaps } from './spanCoverage.js'
-import { normalizeShotSemantics, normalizePresence, factLabelZh, parseSemanticArray, characterPresenceOutputRule } from './shotSemantics.js'
+import { normalizeShotSemantics, normalizePresence, normalizeRelations, OCCLUSION_PART_EN, factLabelZh, parseSemanticArray, characterPresenceOutputRule } from './shotSemantics.js'
 import { findFrameSideMirrors, fixFrameSideMirrors } from './blockingDirection.js'
 import { computeRunFingerprint, saveSceneCheckpoint, loadSceneCheckpoints } from './storyboardCheckpoint.js'
 import { completeCarriedState } from './worldStateCarry.js'
-import { isContinuityTransition, hasExplicitTailHold, canInheritWorldState, parseTransition } from './postHooks.js'
+import { isContinuityTransition, hasExplicitTailHold, canInheritWorldState, parseTransition, normalizeTransitionValue } from './postHooks.js'
 import { toneSpeedTier } from './toneLexicon.js'
 import { sceneHasCombat, sceneCombatStyle } from './shotClassifier.js'
 import { antiPraiseRule as _antiPraiseRule } from './scriptAntiPraise.js'
@@ -1294,16 +1294,16 @@ export function buildAssetListPrompt(assets, scriptText = '', opts = {}) {
     const label = name
     let line = desc ? `- ${label}：${desc}` : `- ${label}`
     if (owner) line += `（专属角色：${owner}，其他角色不持有此道具）`
-    // 把道具非默认状态列给模型作为理解参考；分镜创作契约不产 propStates，状态由画面文字承载。
+    // 列出全部已登记状态（含默认态）供 propStates 枚举选择器选用：显式选默认态可表达「合回默认状态」，未选则平台自动保持此前状态。
     const states = (typeof p !== 'string' && Array.isArray(p.states) ? p.states : [])
       .map((st) => ({
         key: String(st?.state_key || '').trim(),
         label: String(st?.label_zh || '').trim(),
         isDefault: Number(st?.is_default) === 1,
       }))
-      .filter((st) => st.key && !st.isDefault && st.key.toLowerCase() !== 'intact')
+      .filter((st) => st.key)
     if (states.length) {
-      line += `【可用状态：${states.map((st) => `${st.key}=${st.label || '（未命名状态）'}`).join(' / ')}——供把握该道具当前状态参考；本镜若出现其中非默认状态，用画面描述文字写出即可，不要输出 propStates 字段】`
+      line += `【可用状态：${states.map((st) => `${st.key}=${st.label || '（未命名状态）'}${st.isDefault ? '(默认态)' : ''}`).join(' / ')}——propStates 枚举选择器只能从这里选 key：本镜若某道具状态相对此前发生变化，在创作 JSON 附带 "propStates":{"道具名":"key"}（也可显式选默认态 key 表示合回）；未发生变化的道具不要写进 propStates（平台自动保持此前状态）。propStates 只是机器标签，物理变化仍照常写进 description/actionNote 文字】`
     }
     // 同角色清单：英文权威指令仅在 description_en 真实存在时挂，缺失不挂（中英同步根治 2026-10-24）。
     if (hasRef && String(p.description_en || '').trim() && !CJK_DIRTY_RE.test(p.description_en)) line += '【该道具已有参考图（由本 description 生成），道具外观以本条描述为唯一权威，禁止增删改】'
@@ -1414,7 +1414,7 @@ export function buildFinalStateRetryNote(skips = []) {
   const issues = skips
     .map((s) => `镜 ${s.shotNumber || '?'}：${(s.errors || []).join('；') || '末帧内容不符合契约'}`)
     .join('；')
-  return `\n\n【纠错重试 · 末帧结构】你上一次输出的镜头末帧不符合平台契约（${issues}）。${storyboardCreativeScopeRule()}请将 finalFrame 写成本镜最后一刻的中文一句话画面，逐个写清实际可见角色的位置、姿态、朝向、持物和稳定光位。请只重新输出单镜创作 JSON（${creativeTextFieldsText()}），锁定骨架不变，不补写另一份结构状态。`
+  return `\n\n【纠错重试 · 末帧结构】你上一次输出的镜头末帧不符合平台契约（${issues}）。${storyboardCreativeScopeRule()}请将 finalFrame 写成本镜最后一刻的中文一句话画面，逐个写清实际可见角色的位置、姿态、朝向、持物和稳定光位。请只重新输出单镜创作 JSON（${creativeTextFieldsText()}；可选枚举选择器 propStates/characterPresence/relations 按需保留），锁定骨架不变，不补写另一份结构状态。`
 }
 
 // 剧本合同化（批次2b · 2026-11-12）：语义结构失手的定向纠偏注记——与
@@ -1426,7 +1426,7 @@ export function buildSemanticRetryNote(skips = [], { beatFacts = [] } = {}) {
     .map((s) => `镜 ${s.shotNumber || '?'}：${(s.errors || []).join('；') || '未按契约输出语义结构'}`)
     .join('；')
   return `\n\n【纠错重试 · 剧本合同】你上一次输出的镜头创作不符合平台契约（${issues}）。要求：${storyboardCreativeScopeRule()}${storyboardCharacterScopeRule()}按本镜机位建立开场画面；硬切、换空间、换机位和匹配切不能复制旧画面侧位与旧空间依托物，同空间只保留上一镜已完成的动作结果。
-本镜承接的剧本事实必须全部表达在 description / actionNote 的文字里，不得改写或省略；不得新增剧本没有的角色、角色实例或接触关系。请只重新输出单镜创作 JSON（${creativeTextFieldsText()}），锁定骨架与已合格字段保持不变。`
+本镜承接的剧本事实必须全部表达在 description / actionNote 的文字里，不得改写或省略；不得新增剧本没有的角色、角色实例或接触关系。请只重新输出单镜创作 JSON（${creativeTextFieldsText()}；可选枚举选择器 propStates/characterPresence/relations 按需保留），锁定骨架与已合格字段保持不变。`
 }
 
 // Fix3（2026-11-10 门禁前移）：计划层覆盖缺口的纠偏注记。缺口来自
@@ -1445,7 +1445,7 @@ export function buildFrameSideRetryNote(mismatches = []) {
   if (!Array.isArray(mismatches) || !mismatches.length) return ''
   const lines = mismatches.map((m) =>
     `@${m.name}：调度卡绝对方位「${m.absDir}」，按方位基机位锚换算应在${m.expected === 'L' ? '画面左' : '画面右'}，上一稿写成了${m.got === 'L' ? '画面左' : '画面右'}`).join('；')
-  return `\n\n【纠错重试 · 画面方位镜像】你上一次输出的首镜 worldStateIn/description 画面侧与【本段调度卡】方位基+机位锚矛盾——画面左/右必须由调度卡机械换算（机位换侧映射随之反转），禁止脑补：${lines}。逐条改正 description 与 finalFrame 文字中的画面侧写法，进镜态由平台派生，调度卡本身不改。其余创作内容保持不变，只重新输出单镜创作 JSON（${creativeTextFieldsText()}）。`
+  return `\n\n【纠错重试 · 画面方位镜像】你上一次输出的首镜 worldStateIn/description 画面侧与【本段调度卡】方位基+机位锚矛盾——画面左/右必须由调度卡机械换算（机位换侧映射随之反转），禁止脑补：${lines}。逐条改正 description 与 finalFrame 文字中的画面侧写法，进镜态由平台派生，调度卡本身不改。其余创作内容保持不变，只重新输出单镜创作 JSON（${creativeTextFieldsText()}；可选枚举选择器 propStates/characterPresence/relations 按需保留）。`
 }
 
 // 同场判据（2026-11-22 补正）：sceneAssets 数组归一后逐项相等才算「同场」。
@@ -1469,6 +1469,14 @@ function sameSceneAssets(a, b) {
 // history = 同场更早的镜头（按时间顺序），供继承上镜收尾画面时补全本镜入画、但上镜画面里没有的角色。
 function lockedWorldStateIn(current, prev, blockingPlan, characters = [], creative = {}, { segmentHead = false, history = [] } = {}) {
   const planInitial = markOffscreenStateEntries(String(blockingPlan || '').match(/【人物初始位】([\s\S]*?)(?=【[^】]+】|$)/)?.[1]?.trim() || '', toNameArr(characters))
+  // 段首镜显式声明「纯承接」且与上一段尾镜同场：跨段继承上一段末镜物理末态并用 completeCarriedState
+  // 补回本镜入画但上一镜特写里没出现的角色（修复段首只拿调度卡初始位而丢掉段末「棺盖微启/护片在手」的断链）。
+  const rawTrIn = String(current?.transitionIn ?? current?.transition_in ?? '').trim()
+  const pureCarryIn = /^(continue|continuity|carry|soft.?continuity|承接|连续承接|软接续)$/i.test(rawTrIn)
+  if (segmentHead && prev && pureCarryIn && sameSceneAssets(current?.sceneAssets ?? current?.scene_assets, prev.sceneAssets ?? prev.scene_assets)) {
+    const carried = String(prev.worldStateOut || prev.world_state_out || '').trim()
+    if (carried) return completeCarriedState(carried, characters, history, planInitial)
+  }
   if (segmentHead && planInitial) return planInitial
   // 计划层 schema 不含 transitionIn（p.transitionIn 恒空）→ canInheritWorldState 恒 false，
   // 只靠它会令同段第 2 镜起全部回落【人物初始位】、开场态倒回段首、连续性断言失效。
@@ -1494,6 +1502,9 @@ function lockedWorldStateIn(current, prev, blockingPlan, characters = [], creati
 export function mergeCreativeFields(base = {}, creative = {}) {
   return {
     ...base,
+    // 道具状态选择器：仅当创作给出合法纯对象时写入（未给出不返回该键，保存端 COALESCE 保留原值）
+    ...(creative.propStates && typeof creative.propStates === 'object' && !Array.isArray(creative.propStates)
+      ? { propStates: creative.propStates } : {}),
     description: String(creative.description || '').trim(),
     actionNote: String(creative.actionNote || '').trim(),
     humanVoice: String(creative.humanVoice || '').trim(),
@@ -1586,7 +1597,7 @@ function buildShotCreativeMessages({ current: p = {}, shotNumber = '', blockingP
 ${antiMorphDriftRule()}
 ${renderMediumRule}
 ${combatBlock}
-【锁定纪律】镜界、时长、时间轴、景别、机位、俯仰、资产、叙事任务与台词原文由平台锁定；你只输出 ${creativeTextFieldsText('、')} 共 ${CREATIVE_TEXT_FIELDS.length} 个字段，禁止输出其他镜头字段。**不再输出 initialState / finalState / finalLight / characterPresence / actionIntent.stateChanges 等结构表**——开场进镜态与末帧状态由平台按你的文字派生，你只负责把画面写成文字。
+【锁定纪律】镜界、时长、时间轴、景别、机位、俯仰、资产、叙事任务与台词原文由平台锁定；你输出 ${creativeTextFieldsText('、')} 共 ${CREATIVE_TEXT_FIELDS.length} 个文字字段，以及按需附带的可选枚举选择器（普通镜头不需要时一律不输出这些可选键；禁止输出除此之外的其他字段）：① "propStates"：只写本镜发生状态变化的道具对象（如 {"道具名":"key"}，key 取道具【可用状态】里的 key，含默认态 key）；② "characterPresence"：只给非完整画内形态的角色标注，数组元素 {"name":"角色名","mode":"partial","parts":["back_of_head"],"sameInstance":true} 或 {"name":"角色名","mode":"offscreen"}（mode 只取 partial/offscreen/full；partial 必须给非空 parts 与 sameInstance:true；正常画内角色不必列）；③ "relations"：仅当本镜有角色被场景物/道具遮挡只露局部时输出 [{"a":"被遮挡角色名","type":"occluded_by","phase":"start","b":"遮挡物名称","aPart":"可见局部标识"}]（type 这里只用 occluded_by；b 用场景/道具中实际存在的遮挡物名；aPart 从 ${Object.keys(OCCLUSION_PART_EN).join('、')} 中选）。**不再输出 initialState / finalState / finalLight / actionIntent.stateChanges 等结构表**——开场进镜态与末帧状态由平台按你的文字派生；上述三个可选键只是机器可读的枚举选择器，物理与画面事实仍必须完整写进 description/actionNote/finalFrame 文字。
 【开场结构】本镜开场（进镜态）由平台按上镜末帧与【本段调度卡】派生，你不输出结构。${storyboardCreativeScopeRule()}转场=${p.transitionIn || p.transition_in || '原稿未填'}。${segmentHead && /【人物初始位】/.test(blockingPlan) ? '本镜是本段第一镜：开场状态以调度卡【人物初始位】为准，description 第一帧里每个角色的位置、姿态与持物都必须与它一致；本镜要发生的动作（捡起、拿起、走到、转身等）在第一帧尚未发生，不要提前写进 description，过程由 actionNote 写出。' : canInheritWorldState(p, prev) ? '本镜为同空间同机位的完整承接，开场沿用上镜动作末态。' : '按本镜机位建立开场画面。硬切、换空间、换机位和匹配切不能复制旧画面侧位与旧空间依托物；同空间只保留上一镜已完成的动作结果，不把人物重置到调度卡初始姿态。'}故事仍在场但当前不可见的角色可在文字里注明画外，不因此新增 characters。
 【在场形态】${storyboardCharacterScopeRule()}名单中的每个名字必须来自资产清单，不得新增角色。
 【画面】description 用 3-6 句写本镜**第一帧正在进行中的画面**——不是摆好姿势等人拍照的静态清单。写每个画内角色此刻**正在做什么**、手与身体停在哪个位置、脸上什么表情、光从哪个方向落在什么位置、背景里有什么在动或有层次。❌「两人保持静止的睡姿，面部表情平和放松」「双手自然放在身侧」—✅「一二的脸正压着布布的脸颊，被子随呼吸轻微起伏，床头墙上是深色阴影」。不写镜内动作的起点与终点（动作过程归 actionNote），也不写「营造出…氛围／画面充满…张力」这类观感总结——只写屏幕上看得见的东西。资产名用 @点名；不得新增资产。description/actionNote 必须使用与剧本片段相同的语言；中文剧本禁止写成英文。
@@ -1834,8 +1845,11 @@ export async function generateStoryboard(script, style = config.defaultArtStyle,
                 // 显式空语义数组（2026-11-22 第二刀）：保存端对语义三列走 COALESCE，
                 // 缺键会连同名旧列一起保留（原地重生成实测：presence/facts/relations 残留旧结构）。
                 // 显式 [] 落 '[]' = 按既有约定「显式清空」。
-                relations: [],
-                characterPresence: [],
+                // 枚举选择器：只落经校验的合法条目；未提供则 []（显式清空残留旧结构）
+                relations: normalizeRelations(creative.relations).relations,
+                characterPresence: normalizePresence(creative.characterPresence, {
+                  characters: toNameArr(p.characters), knownCharacters: knownCharNames, requireComplete: false,
+                }).presence,
                 factBindings: [],
               }
               if (p.timingPlan) {
@@ -2147,10 +2161,11 @@ ${storyboardCharacterScopeRule()} 资产名单纪律：characters/sceneAssets/pr
 5. shotRole 标「主镜/辅助镜」；每镜必须明确 shotType/cameraAngle/cameraElevation/cameraMovement。cameraAngle 必须从 ${CAMERA_ANGLE_VALUES.join('、')} 中选择一个单值，俯仰单独写 cameraElevation，不得将角度、方位或多个机位拼进 cameraAngle。cameraMovement 从上文《运镜枚举》中选；其中本身不带方向的运镜必须写明方向——${cameraMovementDirectionText()}——不得只写不带方向的词（出片引擎需要方向，缺方向时成片的运镜方向会与设计不符）。机位由你直接选型落地，逐镜层不得重新选型。shotType 必须装得下本镜调度：同一镜内有角色走位或位移（走到、跑向、起身、退开、被打飞）、要在两个角色之间递送或接触、或要看清脚下与重心时，用中景或更松的景别；近景/特写只承载不改变位置的小幅动作（表情、视线、手部细节），既要走位又要紧景别细节时拆成前后两镜。「情绪越强景别越紧」只适用于没有位移的镜。每镜必须输出 spaceType（S1~S4/O1/O2/X 之一；默认与本镜所挂场景资产标注的空间类型一致，本镜视点跨入其他空间时按实际空间选并让 sceneAssets 挂对应空间条目）与 spaceEvidence（写一句客观物理特征依据，如「约20㎡客厅」「两侧高墙夹持仅容一人」，不必硬抄原文，但须与 spaceType 自洽：O2 须写明受限/夹持，室内 S 类不要写成露天/街道）。
 6. ${locationRefsOutputRule()}场级 locationRefs 仅登记实际需要的局部支撑位置；sourceSceneId 取下方已注册场景ID，sourceFingerprint 留空由平台绑定，证据逐字引自场景说明或本场原文。有主要动作时输出 actionIntent：subject=发起者、action=主动作、target=作用对象（无则空）、causeSpan=诱因的剧本原文逐字片段（无则空）。反应由 goal 的反应段承载（点名接收者），动作结果写进 actionIntent.action，不重复输出结构状态。接触、支撑或持物是本镜关键事实时，composition 须说明画面如何让观众辨认该关系；不能只写情绪或意图。反应不得早于诱因，靠近目标的动作方向必须与站位一致。
 7. ${scopeBeats.length ? `【剧本拍点】每镜必须输出 scriptBeatIds（本场拍点序号，如 [1,2]）；每个拍点至少被一镜承接，且镜序与原文一致。` : ''}director.viewpoint 写观众随谁或从哪里观察，composition 写优先看清什么以及如何避免遮挡，revealAfterBeatOrdinals 只填前镜必须已发生的本场拍点序号，无则 []。同镜内的因果用 actionIntent.causeSpan（逐字引原文）表达，不要写事件依赖。
-【时间排布·不要输出 timingPlan】时间排布由平台按你给的内容自动生成，你**不要**输出 timingPlan / events / 任何秒数或时间戳，也**不要**写单镜 duration。平台排布规则：先放本镜主动作（actionIntent），再按原文顺序放全部台词，最后放 goal 反应段点名的接收者反应；若 actionIntent.causeSpan 逐字落在某句台词里，说明该动作由这句台词触发，平台会把该台词排在动作之前。你要做的是把内容写准：① actionIntent.subject/action 写清谁做了什么（无动作的静态镜可留空）；② dialogue 逐句保留原文与顺序（每句恰好一次，说话人逐字照抄原文）；③ goal 的「反应」段必须点名接收者并写他在本镜内可见的反应（未回应/停顿/保持也要写），下一镜才发生的反应不得写进本镜；④ 每镜 scriptBeatIds 写全本镜承接的拍点序号。
+【衔接选择器 transitionIn 与初始位静态纪律】每镜必须输出 transitionIn：只填 "硬切" 或 "承接"（本场第一镜填 "硬切"；确需技巧转场时填技巧标准名如 相似动作转场/视线匹配，不要留空字符串）。同空间连续动作延续、紧接上一镜动作结果或对话回合顺承时填 "承接"；换空间/换时间、跳切、或刻意景别机位跳变制造冲击时填 "硬切"。调度卡 blockingPlan 的【人物初始位】只写本段开场 t=0 静态站位/姿态/朝向/持物，禁写「由X转为Y」过程词。
+【时间排布·不要输出 timingPlan】时间排布由平台按你给的内容自动生成，你**不要**输出 timingPlan / events / 任何秒数或时间戳，也**不要**写单镜 duration。平台排布规则：非触发主线首句台词与主动作并行推进（首句台词在镜首留短促换气缓冲后即开口，主动作同步开始，不再空等动作做完才说话）；同镜多句台词按原文顺序依次发声；goal 反应段点名的接收者反应排在动作与发言落定之后。若 actionIntent.causeSpan 逐字落在某句台词里，说明该动作由这句台词触发，平台会把该台词排在动作之前。你要做的是把内容写准：① actionIntent.subject/action 写清谁做了什么（无动作的静态镜可留空）；② dialogue 逐句保留原文与顺序（每句恰好一次，说话人逐字照抄原文）；③ goal 的「反应」段必须点名接收者并写他在本镜内可见的反应（未回应/停顿/保持也要写），下一镜才发生的反应不得写进本镜；④ 每镜 scriptBeatIds 写全本镜承接的拍点序号。
 【主体与依据】动作主体写在 actionIntent.subject；接收者反应主体写在 goal 反应段（点名角色名，用资产清单里的名字）。不要写事件表，也不要写 subjects / sourceRefs / visibleEvidence / reason —— 这些由平台派生。自动候选事实是对原文的待核对解释，原文与资产 description 高于候选，不得复制候选中的明显错误。
 【外观红线】动作、visibleEvidence 及一切可见证据描述只能使用对应资产 description 已声明的身体结构与部位；description 明确否定的部位（如「无四肢分指」）禁止出现对应的独立活动词汇（如手指、指节、握拳、分指动作）。角色没有的部位不得成为动作主体或可见证据——语义复核员会按资产 description 逐条比对外观事实，此类违规直接导致整单计划被毙。
-8. 输出结构：{"title":"场次标题","locationRefs":[],"segments":[{"overallSoundscape":"环境底噪","nonDiegeticMusic":"","blockingPlan":"六段式调度卡（见调度规则）：【场景坐标系】方位基必须写明机位在哪一侧（如「南=床尾，也是本段机位所在」）——不写机位锚，下游镜级的画面左/右无换算基准，只能脑补，实测会整段镜像；【人物初始位】用绝对方位+依托物+朝向+姿态，禁画面左/右","shots":[{"scriptSpan":"原文片段"${scopeBeats.length ? ',"scriptBeatIds":[1]' : ''},"visualIntent":"一句拍摄意图","director":{"viewpoint":"观察视点","composition":"让关键变化可见的构图","revealAfterBeatOrdinals":[]},"dialogue":[{"character":"说话人","tone":"声学语气","text":"原文台词","offscreen":false}],"purpose":"一句叙事任务（不含目标/障碍/战术/反应）","goal":"目标{及物动词·指向对手，写他要从具体某个人身上拿到什么；非对抗场景（亲密/安抚/守护）用给予与维持型及物动词（哄…安心入睡/让…放松下来/护着…不被惊醒），同样必须指向具体对手；禁止状态词或展示类动词（${PERF_DISPLAY_VERBS.join('/')}），否则计划被拒} | 障碍{什么挡着·代价} | 战术{动作动词} | 反应{接收者的可见反应}","emotionTone":"情绪基调","shotRole":"主镜","shotType":"中景","cameraAngle":"侧45度","cameraElevation":"微俯","cameraMovement":"固定","lens":"标准 35mm","colorLighting":"主色调/高光与阴影色/色温/光源方向（供逐镜画面与末帧光位使用）。色温与光源方向必须与对应场景资产描述里已声明的光位一致，不得自造冷暖基调、不得给资产已声明的光源改色（如资产声明冷白光，禁止写成暖光）","spaceType":"S2","spaceEvidence":"室内客厅约20㎡","actionIntent":{"subject":"发起者","action":"主动作","target":"作用对象或空","causeSpan":"诱因剧本原文或空"},"characters":["画面内角色"],"sceneAssets":["场景"],"propAssets":[]}]}]}`,
+8. 输出结构：{"title":"场次标题","locationRefs":[],"segments":[{"overallSoundscape":"环境底噪","nonDiegeticMusic":"","blockingPlan":"六段式调度卡（见调度规则）：【场景坐标系】方位基必须写明机位在哪一侧（如「南=床尾，也是本段机位所在」）——不写机位锚，下游镜级的画面左/右无换算基准，只能脑补，实测会整段镜像；【人物初始位】用绝对方位+依托物+朝向+姿态，禁画面左/右","shots":[{"scriptSpan":"原文片段"${scopeBeats.length ? ',"scriptBeatIds":[1]' : ''},"visualIntent":"一句拍摄意图","director":{"viewpoint":"观察视点","composition":"让关键变化可见的构图","revealAfterBeatOrdinals":[]},"dialogue":[{"character":"说话人","tone":"声学语气","text":"原文台词","offscreen":false}],"purpose":"一句叙事任务（不含目标/障碍/战术/反应）","goal":"目标{及物动词·指向对手，写他要从具体某个人身上拿到什么；非对抗场景（亲密/安抚/守护）用给予与维持型及物动词（哄…安心入睡/让…放松下来/护着…不被惊醒），同样必须指向具体对手；禁止状态词或展示类动词（${PERF_DISPLAY_VERBS.join('/')}），否则计划被拒} | 障碍{什么挡着·代价} | 战术{动作动词} | 反应{接收者的可见反应}","emotionTone":"情绪基调","shotRole":"主镜","transitionIn":"硬切","shotType":"中景","cameraAngle":"侧45度","cameraElevation":"微俯","cameraMovement":"固定","lens":"标准 35mm","colorLighting":"主色调/高光与阴影色/色温/光源方向（供逐镜画面与末帧光位使用）。色温与光源方向必须与对应场景资产描述里已声明的光位一致，不得自造冷暖基调、不得给资产已声明的光源改色（如资产声明冷白光，禁止写成暖光）","spaceType":"S2","spaceEvidence":"室内客厅约20㎡","actionIntent":{"subject":"发起者","action":"主动作","target":"作用对象或空","causeSpan":"诱因剧本原文或空"},"characters":["画面内角色"],"sceneAssets":["场景"],"propAssets":[]}]}]}`,
       },
       { role: 'user', content: `本场剧本（第 ${scope.index}/${scope.total} 场「${scope.title || ''}」）：\n${scope.text}${beatListBlock}${parseScriptDurationHint(scope.text, { scope: 'scene' }) ? `\n本场时长标注：${JSON.stringify(parseScriptDurationHint(scope.text, { scope: 'scene' }))}。预估仅供参考；目标允许核对，明确上限不可超出，不为凑秒数删事件或拉长空镜。` : ''}${wholeBudget ? `\n全集时长标注：${JSON.stringify(wholeBudget)}。它属于全集，不能每场重复套用；估计值不强制锚定。` : ''}${Number.isFinite(scope.secondsRemaining) ? `\n全集硬预算当前剩余可用：${scope.secondsRemaining}s（本场计划总时长不得超过此剩余值）。` : ''}${Number.isFinite(scope.budgetTargetSeconds) ? `\n本场时长参考配额：约 ${scope.budgetTargetSeconds}s（按剩余场次均摊的建议目标，可在全集剩余预算内按剧情轻重前后浮动；不删减剧本事件与完整台词）。` : ''}${String(scope.prevFinalFrame || '').trim() ? `\n上一场末镜收尾画面（供本场开场站位与承接参考，不替代本场原文）：${String(scope.prevFinalFrame).trim()}` : ''}${extraNote}` },
     ]
@@ -2717,7 +2732,7 @@ ${storyboardCharacterScopeRule()} 资产名单纪律：characters/sceneAssets/pr
           const creativeIssues = creativeIssuesOf(shot)
           if (creativeIssues.length) {
             report({ phase: PHASE.ENRICH, done, total: plannedShots.length, currentLabel: shotNumber, message: `镜 ${shotNumber} 创作机检发现 ${creativeIssues.length} 项问题，正在定向修正…` })
-            const note = `\n\n【创作机检纠偏】只重新输出单镜创作 JSON（${creativeTextFieldsText()}）；锁定骨架不变。逐项修复：${creativeIssues.map((issue) => `[${issue.code}] ${issue.message}`).join('；')}。动作过密时把第二个主动作让给相邻切点；节拍过紧时拆镜或用起幅/收势措辞补变化点（不要新增 At 时间戳或「N秒」时长字样——动作栏只写动作过程，时间由时间计划统一管理，平台会自动去戳降级）；不得改时长；缺末帧光位时在 finalFrame 文字中补清色温与方向。`
+            const note = `\n\n【创作机检纠偏】只重新输出单镜创作 JSON（${creativeTextFieldsText()}；可选枚举选择器 propStates/characterPresence/relations 按需保留）；锁定骨架不变。逐项修复：${creativeIssues.map((issue) => `[${issue.code}] ${issue.message}`).join('；')}。动作过密时把第二个主动作让给相邻切点；节拍过紧时拆镜或用起幅/收势措辞补变化点（不要新增 At 时间戳或「N秒」时长字样——动作栏只写动作过程，时间由时间计划统一管理，平台会自动去戳降级）；不得改时长；缺末帧光位时在 finalFrame 文字中补清色温与方向。`
             const repaired = await buildAndRun(note, singleCtx)
             const candidate = !repaired.parseError && repaired.storyboard?.scenes?.[0]?.shots?.[0]
             // 采纳前提是「末帧成果仍在」，不是「末帧结构仍在」（2026-11-22 治本）：
@@ -2753,7 +2768,7 @@ ${storyboardCharacterScopeRule()} 资产名单纪律：characters/sceneAssets/pr
             const driftFields = creativeLanguageIssuesOf(shot, scene.locationRefs)
               .map((i) => String(i.message || '').slice(0, 80)).join('；')
             report({ phase: PHASE.ENRICH, done, total: plannedShots.length, currentLabel: shotNumber, message: `镜 ${shotNumber} 中文创作栏漂成英文，正在强制中文重试…` })
-            const langNote = `\n\n【纠错重试 · 中文创作栏】你上一次输出的镜头创作稿把中文栏整栏写成了英文（${driftFields}）。description、actionNote 与 finalFrame 是中文创作栏：中文界面直接展示它们，英文版在出片编译期另行翻译；资产名引用保留原名。请把画面描述、动作注记和末帧文字全部改用中文重写，锁定骨架与已合格字段保持不变，只重新输出单镜创作 JSON（${creativeTextFieldsText()}）。\n格式红线（与语言无关，违反同样被拒）：动作栏只写完整动作过程，禁止写入任何秒数/时长/时间戳（如「2秒」「At 0s」）——镜长与时间轴由平台时间计划统一管理，锁定骨架里的时长仅供核对，不得抄进动作栏；保持静态时写「全程保持…姿态，仅呼吸微动」即可，无需标注时长；finalFrame 必须完整保留末态可见事实。`
+            const langNote = `\n\n【纠错重试 · 中文创作栏】你上一次输出的镜头创作稿把中文栏整栏写成了英文（${driftFields}）。description、actionNote 与 finalFrame 是中文创作栏：中文界面直接展示它们，英文版在出片编译期另行翻译；资产名引用保留原名。请把画面描述、动作注记和末帧文字全部改用中文重写，锁定骨架与已合格字段保持不变，只重新输出单镜创作 JSON（${creativeTextFieldsText()}；可选枚举选择器 propStates/characterPresence/relations 按需保留）。\n格式红线（与语言无关，违反同样被拒）：动作栏只写完整动作过程，禁止写入任何秒数/时长/时间戳（如「2秒」「At 0s」）——镜长与时间轴由平台时间计划统一管理，锁定骨架里的时长仅供核对，不得抄进动作栏；保持静态时写「全程保持…姿态，仅呼吸微动」即可，无需标注时长；finalFrame 必须完整保留末态可见事实。`
             // 最多两轮（2026-11-22）：首轮只带语言约束，模型重写时可能引入格式问题
             // （ep48 镜1-2 实证：中文已改好，但把锁定骨架的「2s」抄成动作栏「2秒」→
             // 解析失败被当成纠偏失败整单中止）。第二轮带首轮失败诊断，格式波动不再一票否决。
@@ -2966,7 +2981,7 @@ export async function generateStoryboardFromFile(fileContent, style = config.def
 5. ${assetNameRule()}清单外出现的 @名 一律不要写进资产数组，改为在输出末尾的 __unmatched 里列出（见下方格式）。清单里没有的角色/道具/场景，宁可不列也不要编造新名。
 6. 时间轴：若用户给了每镜时长，按 startTime 累加（首镜 startTime=0，后续=上一镜 endTime），连续不重叠；否则从 0 起按估算时长累加。
 7. 【伪台词识别】原文中"台词：音效(...)「...」""台词：字幕淡入(...)「...」""台词：题材(...)「...」"这类行【不是任何角色的台词】——音效内容并入该镜 soundEffects 字段；字幕内容写入 description 末尾（前缀"片尾字幕："）或直接丢弃；题材/角色表/风格等元信息直接丢弃。绝不能把 character 写成"音效/字幕/题材"塞进 dialogue——对话生成模型会把它们当成台词念出来，属于严重缺陷。
-8. 【字段保真】保留原文件已有的 transitionIn/transitionOut。开场、动作变化及末帧事实分别写入 description/actionNote/finalFrame，进出镜状态由平台派生；不输出另一份结构状态，不为了补字段改写原镜头语义。
+8. 【字段保真】保留原文件已有的 transitionIn/transitionOut、propStates、characterPresence、relations 枚举选择器原值（未含这些键时不凭空编造）。开场、动作变化及末帧事实分别写入 description/actionNote/finalFrame，进出镜状态由平台派生；不输出另一份结构状态，不为了补字段改写原镜头语义。
 9. 【时间轴保真】原文件已有的动作、台词、声音和时长语义必须保留；非中文文件的画面、动作和末帧只做必要的中文适配，台词原文与说话人不变，不为了平台自定义格式删除、合并或改写事件。
 
 每个镜头必须输出以下字段（缺失字段填空字符串或 null，不要省略键）：
@@ -3299,9 +3314,9 @@ export async function regenerateShot(ctx, assets, style = '', opts = {}) {
           finalFrame,
           worldStateOut: finalFrame,
           worldStateIn: lockedWorldStateIn(current, prev, blockingPlan, current.characters, creative, { segmentHead: ctx?.segmentHead === true, history: ctx?.previousShots || (prev ? [prev] : []) }),
-          // 显式空语义数组：清掉该镜可能残留的旧结构列（保存端 COALESCE 只认显式写入）。
-          relations: [],
-          characterPresence: [],
+          // 枚举选择器：模型显式给出则用校验后合法条目；未给出时保留 current 原值（避免单镜重写误清手工标注）
+          relations: creative.relations !== undefined ? normalizeRelations(creative.relations).relations : (Array.isArray(current.relations) ? current.relations : []),
+          characterPresence: creative.characterPresence !== undefined ? normalizePresence(creative.characterPresence, { characters: toNameArr(current.characters), knownCharacters: knownCharNames, requireComplete: false }).presence : (Array.isArray(current.characterPresence) ? current.characterPresence : []),
           factBindings: [],
         }
       }
@@ -4114,7 +4129,7 @@ export function normalizeStoryboard(storyboard, { minDuration = config.storyboar
         colorLighting: String(shot.colorLighting || shot.color_lighting || '').trim(),
         humanVoice: String(shot.humanVoice || shot.human_voice || '').trim(),
         // 接续字段必须在规整时保真，否则下游会把原本声明的硬切/离场降级成软接续。
-        transitionIn: String(shot.transitionIn || shot.transition_in || '').trim(),
+        transitionIn: normalizeTransitionValue(shot.transitionIn || shot.transition_in),
         transitionOut: String(shot.transitionOut || shot.transition_out || '').trim(),
         worldStateIn: String(shot.worldStateIn || shot.world_state_in || '').trim(),
         // 镜级道具状态（2026-11-04 断链修复）：契约/提示词/落库三段本就齐全

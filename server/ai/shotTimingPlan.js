@@ -73,8 +73,8 @@ export function renderTimingPlan(shot, { cjk = false, compact = false, clipOffse
   if (!result) return ''
   if (result.errors.length) throw Object.assign(new Error(result.errors.join('；')), { code: 'TIMING_PLAN_INVALID' })
   const labels = cjk
-    ? { dialogue: '台词演绎', preparation: '动作准备', execution: '所述主要动作的执行', result: '所述动作结果', reaction: '对所述动作的反应', pause: '停顿', hold: '保持所述姿态并延续允许的微动' }
-    : { dialogue: 'dialogue delivery', preparation: compact ? 'prepare' : 'Preparation for the described action', execution: compact ? 'action' : 'Execution of the described primary action', result: compact ? 'result' : 'Result of the described action', reaction: compact ? 'reaction' : 'Reaction to the described action', pause: 'pause', hold: compact ? 'hold + micro-movement' : 'Maintain the established pose with declared micro-movements continuing' }
+    ? { dialogue: '台词演绎', preparation: '动作准备', execution: compact ? '所述动作' : '所述主要动作的执行', result: '所述动作结果', reaction: compact ? '反应' : '对所述动作的反应', pause: '停顿', hold: compact ? '保持姿态' : '保持所述姿态并延续允许的微动', actionDialogue: '所述动作与台词演绎同步进行' }
+    : { dialogue: 'dialogue delivery', preparation: compact ? 'prepare' : 'Preparation for the described action', execution: compact ? 'action' : 'Execution of the described primary action', result: compact ? 'result' : 'Result of the described action', reaction: compact ? 'reaction' : 'Reaction to the described action', pause: 'pause', hold: compact ? 'hold + micro-movement' : 'Maintain the established pose with declared micro-movements continuing', actionDialogue: 'the described action continuing together with dialogue delivery' }
   const offset = Math.max(0, Number(clipOffsetSeconds) || 0)
   const clipStart = mmssMmm(offset)
   const clipEnd = mmssMmm(offset + result.duration)
@@ -87,26 +87,47 @@ export function renderTimingPlan(shot, { cjk = false, compact = false, clipOffse
 
   const tail = Math.max(0, Number(result.plan?.tailHoldSeconds) || 0)
   const contentEnd = result.contentSeconds
-  const rows = pool.map((w) => ({ ...w }))
-  // 仅作者显式声明的 tailHoldSeconds 渲染为保持；整数取整余量（roundingHoldSeconds）不伪造 hold，
-  // 而是并回末尾动作窗口延续到镜尾，避免「内容已结束只剩 hold」诱导模型提前切镜。
+  const rows = pool.map((w) => ({ ...w, start: Math.round(w.start * 1000) / 1000, end: Math.round(w.end * 1000) / 1000 }))
   if (tail > 0) rows.push({ kind: 'hold', start: contentEnd, end: result.duration })
-  rows.sort((a, b) => a.start - b.start || a.end - b.end)
-  const lastRow = rows[rows.length - 1]
-  if (lastRow && lastRow.end < result.duration) {
-    if (lastRow.kind === 'hold' || lastRow.kind === 'pause') rows.push({ kind: 'continue', start: lastRow.end, end: result.duration })
-    else lastRow.end = result.duration
+  const maxEnd = Math.max(0, ...rows.map((w) => w.end))
+  if (maxEnd < result.duration - 0.0005) {
+    rows.push({ kind: 'continue', start: Math.round(maxEnd * 1000) / 1000, end: result.duration })
+  }
+
+  // 时间切点扫描合并（2026-12-27 治本）：支持并行事件（台词与动作重叠推进）渲染为严格单调、
+  // 无重叠区间的连续片段时间轴——每个小区间标注该时段内所有活跃行为，相邻同标签区间自动合并。
+  // 旧版只按 start 排序拼接，遇并行事件会输出「00:00-01.200 action; 00:00.2-02.2 dialogue」重叠区间。
+  const labelOfWindow = (w) => labels[w.phase || w.kind] || labels.execution
+  const bounds = [...new Set([0, result.duration, ...rows.flatMap((w) => [w.start, w.end])]
+    .map((n) => Math.round(Number(n) * 1000) / 1000))].filter((t) => t >= 0 && t <= result.duration).sort((a, b) => a - b)
+  const segments = []
+  for (let i = 0; i < bounds.length - 1; i++) {
+    const s = bounds[i], e = bounds[i + 1]
+    if (!(e > s + 0.0005)) continue
+    const active = rows.filter((w) => w.start < e - 0.0005 && w.end > s + 0.0005)
+    if (!active.length) continue
+    const kinds = new Set(active.map((w) => w.kind))
+    const phases = new Set(active.map((w) => w.phase || w.kind))
+    let text
+    if ((kinds.has('action') && kinds.has('dialogue'))) {
+      text = labels.actionDialogue
+    } else {
+      const uniq = [...new Set(active.map(labelOfWindow))]
+      text = uniq.join(cjk ? '与' : ' with ')
+    }
+    const last = segments[segments.length - 1]
+    if (last && last.text === text && Math.abs(last.end - s) < 0.0015) last.end = e
+    else segments.push({ start: s, end: e, text, isActionTail: kinds.has('action') || phases.has('continue') })
   }
   const cutTarget = isLastInClip ? (cjk ? `至 ${clipEnd}` : `until ${clipEnd}`) : (cjk ? `直至切点 ${clipEnd}` : `until the cut at ${clipEnd}`)
-  const parts = rows.map((w, i) => {
+  const parts = segments.map((w, i) => {
     const range = `${mmssMmm(offset + w.start)}-${mmssMmm(offset + w.end)}`
-    const isLastAction = i === rows.length - 1 && (w.kind === 'action' || w.kind === 'continue')
-    if (isLastAction) {
+    if (i === segments.length - 1) {
       return cjk
-        ? `${range} 按自然从容的节奏延续所述动作与反应，${cutTarget}`
-        : `${range} the described action and reaction continuing at a measured natural pace ${cutTarget}`
+        ? `${range} ${w.text}，延续自然节奏${cutTarget}`
+        : `${range} ${w.text} continuing at a measured natural pace ${cutTarget}`
     }
-    return `${range} ${labels[w.phase || w.kind] || labels.execution}`
+    return `${range} ${w.text}`
   })
   if (!parts.length) return ''
   return cjk

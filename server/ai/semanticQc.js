@@ -11,7 +11,7 @@ import { getEffectiveLlm } from '../modelConfig.js'
 import { recordAlert } from './alerts.js'
 import { query } from '../db.js'
 import { resolveCharacterVisibility } from './shotSemantics.js'
-import { buildRenderedTimeline, describeEvidenceFrame, selectEventSamples, videoDurationFromLog } from './semanticQcTimeline.js'
+import { buildRenderedTimeline, describeEvidenceFrame, selectEventSamples, videoDurationFromLog, frameToRenderedShot } from './semanticQcTimeline.js'
 
 export const SEMANTIC_QC_SOURCE = 'semanticQc'
 const TEMP_DIR = path.join(serverDir, 'generated', 'semantic-qc')
@@ -20,9 +20,11 @@ function localImage(abs) {
   return { buf: fs.readFileSync(abs), mime: abs.endsWith('.png') ? 'image/png' : 'image/jpeg' }
 }
 
-async function extractFrames(abs, shots, renderedCuts, tempFiles) {
+async function extractFrames(abs, shots, renderedCuts, tempFiles, cutAlignment = null) {
   const duration = videoDurationFromLog(await runFfmpeg(['-hide_banner', '-i', abs]))
-  const timeline = buildRenderedTimeline(shots, renderedCuts, duration)
+  // 优先用严格全配对时间轴（renderedCuts 非 null 时与 buildBestEffort 全配对一致）；
+  // 严格切点未全中时回退到部分对齐时间轴（实测切点锚 + 未检出切点插值），按帧实际 PTS 归属到镜。
+  const timeline = buildRenderedTimeline(shots, renderedCuts, duration) || cutAlignment?.timeline || null
   const framesByTime = new Map()
   let missingFrames = 0
   fs.mkdirSync(TEMP_DIR, { recursive: true })
@@ -41,17 +43,20 @@ async function extractFrames(abs, shots, renderedCuts, tempFiles) {
       continue
     }
     const { shot, event, offscreen } = describeEvidenceFrame(sample, t, timeline)
+    const span = frameToRenderedShot(t, timeline)
+    const confident = Boolean(shot && span && span.confident !== false)
     const key = Number.isFinite(t) ? t : out
     const frame = framesByTime.get(key)
     if (frame) {
       if (event && !frame.events.some(({ id }) => id === event.id)) frame.events.push(event)
     } else {
-      framesByTime.set(key, { ...localImage(out), t, shot, events: event ? [event] : [], offscreen })
+      framesByTime.set(key, { ...localImage(out), t, shot, confident, events: event && confident ? [event] : [], offscreen })
     }
   }
   const frames = [...framesByTime.values()]
-  const aligned = Boolean(timeline && frames.every((frame) => frame.shot))
-  return { frames, aligned, missingFrames }
+  const confidentFrames = frames.filter((frame) => frame.shot && frame.confident)
+  const aligned = Boolean(timeline && frames.length > 0 && confidentFrames.length === frames.length)
+  return { frames, confidentFrames, aligned, partial: confidentFrames.length > 0 && !aligned, missingFrames }
 }
 
 function labelFrame(frame, i) {
@@ -69,7 +74,7 @@ function labelSemanticFrame(frame, i) {
   return parts.join('；')
 }
 
-export async function qcSemanticAfterRender({ resultUrl, absPath, episodeId, shotId, shotNumber, videoRefs = [], shots = [], renderedCuts } = {}) {
+export async function qcSemanticAfterRender({ resultUrl, absPath, episodeId, shotId, shotNumber, videoRefs = [], shots = [], renderedCuts, cutAlignment = null } = {}) {
   const tempFiles = []
   try {
     const llm = getEffectiveLlm()
@@ -84,8 +89,13 @@ export async function qcSemanticAfterRender({ resultUrl, absPath, episodeId, sho
     const selected = [...characters, ...props, ...(scene ? [scene] : [])]
     if (!selected.length) return { skipped: true, reason: '无角色/场景/道具参考图可比对' }
 
-    const { frames, aligned, missingFrames } = await extractFrames(abs, shots, renderedCuts, tempFiles)
-    if (!frames.length) return { skipped: true, reason: '抽帧失败' }
+    const extracted = await extractFrames(abs, shots, renderedCuts, tempFiles, cutAlignment)
+    // 只把「归属到高置信镜区间」的帧交给视觉模型判定动作/道具事件；插值边界未确认的帧不送审、不硬评事件，
+    // 其归属缺失在下方 reason 里如实声明为覆盖不完整（degraded）。
+    const frames = extracted.confidentFrames
+    if (!frames.length) return { skipped: true, reason: '抽帧失败或没有高置信归属的实测帧', degraded: true }
+    const aligned = extracted.aligned
+    const missingFrames = extracted.missingFrames
     const refImages = []
     for (const r of selected) {
       const img = await readFrameBuffer(r.image || r.url)
@@ -143,7 +153,8 @@ export async function qcSemanticAfterRender({ resultUrl, absPath, episodeId, sho
         detail: JSON.stringify({ resultUrl, code: issue.code, evidence, t: frame.t, shotNumber: findingShotNumber, eventId: event?.id }).slice(0, 2000),
       })
     }
-    const degradedReason = [!aligned ? '实测帧与镜头未能可靠对齐' : '', missingFrames > 0 ? `有 ${missingFrames} 个事件没有抽到对应帧` : '', (!verdict.ok && !issues.length) ? '视觉判定未通过但没有给出可定位的问题' : ''].filter(Boolean).join('；')
+    const skippedUnaligned = Math.max(0, (extracted.frames?.length || 0) - frames.length)
+    const degradedReason = [skippedUnaligned > 0 ? `有 ${skippedUnaligned} 帧落在切点未确认区间未纳入语义判定（已审高置信帧 ${frames.length} 帧）` : (!aligned ? '实测帧与镜头未能全部可靠对齐' : ''), missingFrames > 0 ? `有 ${missingFrames} 个事件没有抽到对应帧` : '', (!verdict.ok && !issues.length) ? '视觉判定未通过但没有给出可定位的问题' : ''].filter(Boolean).join('；')
     return { ok: true, alerts: issues.length, frames: frames.length, refs: refImages.length, degraded: Boolean(degradedReason), ...(degradedReason ? { reason: degradedReason } : {}) }
   } catch (e) {
     return { skipped: true, reason: String(e?.message || e), degraded: true }
@@ -203,7 +214,7 @@ async function auditOneFrame(frameBuf, refImages, tLabel) {
   return null
 }
 
-export async function qcIdentityAfterRender({ resultUrl, absPath, episodeId, shotId, shotNumber, shots = [], videoRefs = [], renderedCuts } = {}) {
+export async function qcIdentityAfterRender({ resultUrl, absPath, episodeId, shotId, shotNumber, shots = [], videoRefs = [], renderedCuts, cutAlignment = null } = {}) {
   const tempFiles = []
   try {
     const llm = getEffectiveLlm()
@@ -215,9 +226,14 @@ export async function qcIdentityAfterRender({ resultUrl, absPath, episodeId, sho
     const charRefs = (videoRefs || []).filter((r) => r && r.kind === 'character')
     if (!charRefs.length) return { skipped: true, reason: '无角色参考图可比对' }
 
-    const { frames, aligned, missingFrames } = await extractFrames(abs, shots, renderedCuts, tempFiles)
-    if (!frames.length) return { skipped: true, reason: '抽帧失败' }
-    if (!aligned) return { skipped: true, reason: '实测帧无法可靠匹配镜头，逐镜身份待复核', degraded: true }
+    const extracted = await extractFrames(abs, shots, renderedCuts, tempFiles, cutAlignment)
+    // 逐镜身份比对只需知道「该帧属于哪一镜」：对高置信归属帧正常审，不再因个别切点未检出就整段连坐罢工。
+    // 完全没有任何可归属帧时才跳过（不调视觉模型）。插值未确认区间在 reason 里如实说明未覆盖。
+    const frames = extracted.confidentFrames
+    const missingFrames = extracted.missingFrames
+    if (!extracted.frames.length) return { skipped: true, reason: '抽帧失败', degraded: true }
+    if (!frames.length) return { skipped: true, reason: '实测帧无法可靠匹配镜头，逐镜身份待复核', degraded: true }
+    const unconfirmedCount = Math.max(0, extracted.frames.length - frames.length)
 
     // 集级角色档案（判据的事实源），按名索引
     let faceRows = []
@@ -289,8 +305,8 @@ export async function qcIdentityAfterRender({ resultUrl, absPath, episodeId, sho
       alerts: failures.length + minorHits.length,
       minor: minorHits.length,
       frames: auditedFrames,
-      degraded: auditedFrames === 0 || missingFrames > 0,
-      reason: [auditedFrames === 0 ? '没有可审核的实测帧' : '', missingFrames > 0 ? `有 ${missingFrames} 帧未能匹配到镜头` : ''].filter(Boolean).join('；'),
+      degraded: auditedFrames === 0 || missingFrames > 0 || unconfirmedCount > 0,
+      reason: [auditedFrames === 0 ? '没有可审核的实测帧' : '', unconfirmedCount > 0 ? `另有 ${unconfirmedCount} 帧处于切点未确认区间未完成逐镜身份复核（已完成高置信帧 ${auditedFrames} 帧）` : '', missingFrames > 0 ? `有 ${missingFrames} 帧未能抽取` : ''].filter(Boolean).join('；'),
     }
   } catch (e) {
     return { skipped: true, reason: String(e?.message || e), degraded: true }

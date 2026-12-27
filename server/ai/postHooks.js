@@ -3,12 +3,24 @@
 import { explicitHoldWindows } from '../../shared/storyboardTiming.js'
 export { explicitHoldWindows }
 
-export const HARD_CUT_TERMS = Object.freeze(['cut', '切', '切镜', '跳切', 'hardcut', 'hard cut'])
+export const HARD_CUT_TERMS = Object.freeze(['cut', '切', '切镜', '硬切', '硬切转场', '跳切', 'hardcut', 'hard cut'])
 const escapeRegExp = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 const HARD_CUT_TRANSITION_RE = new RegExp(`^(?:${HARD_CUT_TERMS.map(escapeRegExp).join('|')})$`, 'i')
 // 只识别分镜规则明确表达的视觉承接语义。
 // 音桥属于声音先行，不代表画面沿用上一镜尾帧，因此不在此列。
 const CONTINUITY_TRANSITION_RE = /^(continue|continuity|carry|match.?cut|soft.?continuity|action.?match|eyeline.?match|graphic.?match|visual.?bridge|承接|连续承接|软接续|视桥|动作匹配(?:切)?|视线匹配|图形匹配|匹配切)$/i
+
+// transition_in 统一归一（受控声明值）：硬切 / 承接 / 已知技巧手法标准名；空保持空（存量兼容），未识别文本保留原值。
+// 与生产端「计划层必填硬切/承接枚举」配合，消除拼写漂移导致 parseTransition 判 unknown 而静默不承接。
+export function normalizeTransitionValue(value) {
+  const raw = String(value || '').trim()
+  if (!raw) return ''
+  const p = parseTransition(raw)
+  if (p.className === 'hard-cut') return '硬切'
+  if (p.className === 'continuity') return '承接'
+  if (p.className === 'technique' && p.technique?.label) return p.technique.label
+  return raw
+}
 
 export function isHardCutTransition(value) {
   return HARD_CUT_TRANSITION_RE.test(String(value || '').trim())
@@ -84,6 +96,9 @@ export const EMPTY_SHOT_MAX_PER_EPISODE = 3
 
 const TECHNIQUE_BY_TERM = new Map()
 for (const t of TRANSITION_TECHNIQUES) {
+  // 标准名也要可解析：normalizeTransitionValue 落库的就是 label，不登记会导致归一后的值
+  // 再次 parseTransition 判 unknown → 承接/手法行为丢失。
+  TECHNIQUE_BY_TERM.set(t.label.trim().toLowerCase(), t)
   for (const term of t.terms) TECHNIQUE_BY_TERM.set(term.trim().toLowerCase(), t)
 }
 
@@ -100,7 +115,9 @@ export function parseTransition(value) {
   return { className: 'unknown', technique: null, raw }
 }
 
-// 完整状态继承比视觉匹配严格：匹配切只保证一个动作/形状/视线，不能搬运整张画面。
+// 完整快照原样继承判据（用于「直接复制上一镜末态全文、不补角色」场景）：
+// 保留纯承接词表（不含视线/形状等视觉匹配切——匹配切只对位动作或视线，不搬全态）与同场景/同角色集合/
+// 同在场形态约束；2026-12-27 去掉「cameraAngle 与 shotType 必须完全相同」的反物理限制（换机位/换景别物理状态照样延续）。
 export function canInheritWorldState(current = {}, previous = null) {
   if (!previous || !/^(continue|continuity|carry|soft.?continuity|承接|连续承接|软接续)$/i.test(String(current.transitionIn ?? current.transition_in ?? '').trim())) return false
   const names = (value) => {
@@ -118,14 +135,7 @@ export function canInheritWorldState(current = {}, previous = null) {
       return Array.isArray(entries) ? JSON.stringify(entries.map((entry) => [entry?.name, entry?.mode, [...(entry?.parts || [])].sort()]).sort((a, b) => String(a[0]).localeCompare(String(b[0])))) : null
     } catch { return null }
   }
-  const currentPresence = presenceSignature(current)
-  const previousPresence = presenceSignature(previous)
-  if (currentPresence !== previousPresence) return false
-  for (const [camel, snake] of [['cameraAngle', 'camera_angle'], ['cameraElevation', 'camera_elevation'], ['shotType', 'shot_type']]) {
-    const a = String(current[camel] ?? current[snake] ?? '').trim()
-    const b = String(previous[camel] ?? previous[snake] ?? '').trim()
-    if (a !== b || (camel !== 'cameraElevation' && !a)) return false
-  }
+  if (presenceSignature(current) !== presenceSignature(previous)) return false
   return true
 }
 

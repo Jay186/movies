@@ -55,6 +55,15 @@ export const STORYBOARD_EDIT_OPTIONS = {
   // 视觉误导可能导致误改。俯拍/仰拍在服务端归一属俯仰维，保留选项以正确回显存量值。
   cameraAngles: ['正面', '侧45度', '侧面', '正侧', '背面', '过肩', '主观', '俯拍', '仰拍'],
   cameraElevations: ['', '微俯', '俯拍', '大俯角', '微仰', '仰拍', '大仰角'],
+  // 衔接声明（transitionIn）枚举：与后端 postHooks.normalizeTransitionValue 归一后的受控值一致
+  // （硬切 / 承接 / TRANSITION_TECHNIQUES 标准名）。空值=未声明，不推断承接。
+  transitionIns: [
+    '硬切', '承接',
+    '相似动作转场', '形状匹配转场', '视线匹配转场',
+    '前景遮挡转场', '甩镜转场', '闪白闪黑转场', '叠化转场', '画中画转场',
+    'J-cut 声先画后', 'L-cut 画先声后', '音桥', '时间省略转场', '反差错位切',
+    '情绪空镜', '音效桥空镜', '时空转场空镜',
+  ],
 }
 
 export const ASPECT_RATIO_OPTIONS = [

@@ -128,18 +128,21 @@ export function collectSegmentReferences({ segment, shots, engine = '', ctx: pre
   const transitionIn = String(firstShot.transition_in || firstShot.transitionIn || '').trim().toLowerCase()
   const segStart = segmentStartOf(shots)
   if (!isHardCutTransition(transitionIn) && shouldCarryContinuityToNextShot(firstShot)) {
-    const candidates = query(
-      `SELECT g.id, g.video_url, g.video_generated,
-              (SELECT MAX(t.end_time) FROM shots t WHERE t.segment_id = g.id) AS seg_end,
-              (SELECT t.shot_number FROM shots t WHERE t.segment_id = g.id ORDER BY t.end_time DESC, t.id DESC LIMIT 1) AS tail_number
+    // 严格只取「时间轴上紧邻的上一段」（candidates 第一条即 seg_end 最大的前段），绝不跨过未出片的中段
+    // 去拿更早段的尾帧错配（旧版 LIMIT 5 再 .find(video_generated) 会跨缺段抓更早尾帧，与镜级 M1 缺镜不跨接同理）。
+    const prevCandidates = query(
+      `SELECT g.id, g.segment_number, ss.scene_number AS scene_no, g.video_url, g.video_generated,
+              (SELECT MAX(t.end_time) FROM shots t WHERE t.segment_id = g.id) AS seg_end
        FROM segments g JOIN storyboard_scenes ss ON g.storyboard_scene_id = ss.id
        WHERE ss.episode_id = ? AND g.id != ? AND seg_end IS NOT NULL AND seg_end <= ?
-       ORDER BY seg_end DESC LIMIT 5`,
+       ORDER BY seg_end DESC, g.id DESC LIMIT 1`,
       [episodeId, segment.id, segStart]
     )
-    const ready = candidates.find((c) => c.video_generated === 1
-      && String(c.video_url || '').trim() !== ''
-      && fs.existsSync(continuityTailImagePath(c.id)))
+    const prevOnly = prevCandidates[0] || null
+    const ready = prevOnly && prevOnly.video_generated === 1
+      && String(prevOnly.video_url || '').trim() !== ''
+      && fs.existsSync(continuityTailImagePath(prevOnly.id))
+      ? prevOnly : null
     if (ready) {
       const tailAbs = continuityTailImagePath(ready.id)
       const tailBase = continuityTailImageUrl(ready.id)
@@ -156,7 +159,9 @@ export function collectSegmentReferences({ segment, shots, engine = '', ctx: pre
       recordAlert({
         episodeId: Number(episodeId), shotId: firstShot.id, shotNumber: firstShot.shot_number,
         source: 'continuityBreak', level: 'warn',
-        message: `段 ${segment.segment_number} 首镜声明了「承接」，但上一段还没有成片或尾帧锚：本段按无锚自主构图出片，接缝可能跳变。建议先出上一段，再重出本段恢复软接续`,
+        message: prevOnly
+          ? `段 ${segment.segment_number} 首镜声明了「承接」，但紧邻上一段（场 ${prevOnly.scene_no}-段 ${prevOnly.segment_number}）还没有成片或尾帧锚：平台不跨缺段错配更早尾帧。请先出紧邻上一段，再重出本段恢复尾帧接力`
+          : `段 ${segment.segment_number} 首镜声明了「承接」，但时间轴上未找到可作为上一段的前置段（可能上方存在缺失段）：请先补齐并生成上方紧邻段，再重出本段`,
       })
     }
   }
@@ -371,6 +376,7 @@ export async function compileSegmentCard({ segment, shots, params = {}, updatePr
     refs,
     audioRefs,
     propStatesByShot: collector.propStatesByShot,
+    propStateTransitionsByShot: collector.propStateTransitionsByShot,
     stylePrompt: ctx.stylePrompt,
     stylePromptEn: ctx.stylePromptEn,
     styleLabelEn: ctx.styleLabelEn,

@@ -92,6 +92,61 @@ export async function detectSilences(file, opts = {}) {
   }
 }
 
+/**
+ * 死寂段检测（滑动 RMS 窗版，2026-12-27）：单段 silencedetect 会被 0.05s 的小声响（如 -38dB）切断，
+ * 把 1s 死寂切短成两段漏报。这里解码 16k 单声道 PCM，按 50ms 块算均方能量，对滑窗（默认 0.4s）
+ * 内的平均功率判静音，滑窗能平滑短促小声响；连续静音窗合并为区间，返回时长 ≥ minDur 的段。
+ * @returns {Promise<Array<{start:number,end:number,dur:number}>|null>} 探测失败返回 null（调用方回退 silencedetect）
+ */
+export async function detectSilencesRms(file, opts = {}) {
+  const minDur = Number(opts.minDur) || 0.8
+  const winSec = Math.max(0.1, Number(opts.windowSec) || 0.4)
+  const hopSec = 0.05
+  const sr = 16000
+  const thresholdDb = Number.isFinite(Number(opts.thresholdDb)) ? Math.max(-70, Math.min(-25, Number(opts.thresholdDb))) : -46
+  try {
+    const { stdout } = await runFfmpeg([
+      '-hide_banner', '-loglevel', 'error', '-i', file,
+      '-vn', '-ac', '1', '-ar', String(sr), '-f', 'f32le', '-',
+    ], { encoding: 'buffer' })
+    const buf = Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout || [])
+    const f32 = new Float32Array(buf.buffer, buf.byteOffset, Math.floor(buf.length / 4))
+    const hopLen = Math.round(sr * hopSec)
+    const blocks = Math.floor(f32.length / hopLen)
+    if (blocks < 1) return null
+    const winBlocks = Math.max(1, Math.round(winSec / hopSec))
+    if (blocks < winBlocks) return []
+    const prefix = new Float64Array(blocks + 1)
+    for (let b = 0; b < blocks; b++) {
+      let s = 0
+      const off = b * hopLen
+      for (let j = 0; j < hopLen; j++) s += f32[off + j] * f32[off + j]
+      prefix[b + 1] = prefix[b] + s / hopLen
+    }
+    const out = []
+    const flush = (runStart, endBlock) => {
+      const start = runStart * hopSec
+      const end = Math.min(blocks, endBlock) * hopSec
+      if (end - start >= minDur - 1e-6) out.push({ start: +start.toFixed(2), end: +end.toFixed(2), dur: +(end - start).toFixed(2) })
+    }
+    let runStart = -1
+    for (let i = 0; i + winBlocks <= blocks; i++) {
+      const mean = (prefix[i + winBlocks] - prefix[i]) / winBlocks
+      const quiet = 10 * Math.log10(mean + 1e-12) < thresholdDb
+      if (quiet) {
+        if (runStart < 0) runStart = i
+      } else if (runStart >= 0) {
+        flush(runStart, i - 1 + winBlocks)
+        runStart = -1
+      }
+    }
+    if (runStart >= 0) flush(runStart, blocks)
+    return out
+  } catch {
+    return null
+  }
+}
+
 // ── 合成尾音人声保护（2026-12-23）──────────────────────────────────────
 // 非定格段源片常比声明时长多出 0.3~0.7s，而模型实际说话位置晚于分镜计划台词时间；按声明时长
 // 硬砍 -t 会把尾字切掉（实测段在 13.0s 切点后仍有 -12.6dB 人声）。本函数从头解码 16k 单声道

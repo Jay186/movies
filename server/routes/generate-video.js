@@ -1,5 +1,5 @@
 import { Router } from 'express'
-import { uploadsUrl, uploadsDir, shotVideoRelName, segmentVideoRelName } from '../paths.js'
+import { uploadsUrl, uploadsDir, shotVideoRelName, segmentVideoRelName, continuityTailImagePath } from '../paths.js'
 import path from 'node:path'
 import fs from 'node:fs'
 import { query, queryOne, execute } from '../db.js'
@@ -17,10 +17,11 @@ import { runFfmpeg } from '../ai/ffmpeg.js'
 import { validateStoryboardImport, validateContinuityGovernance } from '../ai/storyboardContractValidator.js'
 import { isUserActionable } from '../ai/contractUserView.js'
 import { loadContinuityContext } from '../ai/continuityContext.js'
+import { shouldCarryContinuityToNextShot, isHardCutTransition } from '../ai/postHooks.js'
 import { recordQualitySnapshot } from '../ai/qualitySnapshots.js'
 import { qcRenderAfterRender } from '../ai/qcRender.js'
 import { qcSemanticAfterRender, qcIdentityAfterRender } from '../ai/semanticQc.js'
-import { CUT_TOLERANCE_SECONDS, matchRenderedCuts } from '../ai/semanticQcTimeline.js'
+import { CUT_TOLERANCE_SECONDS, matchRenderedCuts, alignDeclaredCuts, buildBestEffortRenderedTimeline } from '../ai/semanticQcTimeline.js'
 import { qcDialogueAudioAfterRender } from '../ai/audioSyncQc.js'
 import { runFeedGate } from '../ai/feedGate.js'
 import { loadSceneSpatialGroups } from '../ai/sceneAnchors.js'
@@ -390,6 +391,34 @@ async function executeSegmentV4Job(job, { updateProgress }) {
   const check = validateVideoSubmission(shots[0], { forceRetry: params.forceRetry, segmentData: loaded })
   if (!check.ok) return { ...check, success: false }
 
+  // 声明「承接」的跨段接力前置门（2026-12-27）：在 LLM 编译与云端提交之前校验紧邻上一段成片与尾帧已就绪。
+  // 未就绪直接失败返回（零 LLM 翻译费、零云端视频生成扣费、不挂起不占并发槽），不静默降级为无锚扣费出片，
+  // 也不跨缺段抓更早段尾帧。批量并发时紧邻承接段须先出前段再出本段（避免靠尾帧锚的镜段在未就绪时裸奔）。
+  const headShotForCarry = shots[0]
+  const carryTrIn = headShotForCarry?.transition_in ?? headShotForCarry?.transitionIn ?? ''
+  if (headShotForCarry && !isHardCutTransition(carryTrIn) && shouldCarryContinuityToNextShot(headShotForCarry)) {
+    const segStartSec = Number(headShotForCarry.start_time ?? headShotForCarry.startTime) || 0
+    const prevSegRow = queryOne(
+      `SELECT g.id, g.segment_number, ss.scene_number AS scene_no, g.video_url, g.video_generated,
+              (SELECT MAX(t.end_time) FROM shots t WHERE t.segment_id = g.id) AS seg_end
+         FROM segments g JOIN storyboard_scenes ss ON g.storyboard_scene_id = ss.id
+        WHERE ss.episode_id = ? AND g.id != ? AND seg_end IS NOT NULL AND seg_end <= ?
+        ORDER BY seg_end DESC, g.id DESC LIMIT 1`,
+      [segment.episode_id, segmentId, segStartSec],
+    )
+    const prevTailReady = prevSegRow && prevSegRow.video_generated === 1
+      && String(prevSegRow.video_url || '').trim() !== ''
+      && fs.existsSync(continuityTailImagePath(prevSegRow.id))
+    if (!prevTailReady) {
+      const prevDesc = prevSegRow ? `紧邻上一段（场 ${prevSegRow.scene_no}-段 ${prevSegRow.segment_number}）` : '时间轴上方的前置段（上方存在缺失段）'
+      return {
+        success: false,
+        phase: '承接前置检查未通过',
+        error: `段 ${segment.segment_number} 首镜声明了「承接」，但${prevDesc}尚未出片或尾帧未就绪。平台已在扣费前拦截无锚出片：请先生成上一段视频，待其成片落地后再重出本段（不会跨缺段错配更早段尾帧）。`,
+      }
+    }
+  }
+
   try {
     const compiled = await compileSegmentCard({ segment, shots, params, updateProgress, engine })
     // 投喂前门禁（2026-10-23）：对编译好的英文稿跑一遍机检，全部 WARN、只报不拦。
@@ -447,7 +476,7 @@ async function executeSegmentV4Job(job, { updateProgress }) {
 async function checkSegmentCutPoints(absVideoPath, shots) {
   const k = shots.length
   if (k < 2) return null
-  let declared = []
+  const declared = []
   let acc = 0
   for (let i = 0; i < k; i++) {
     if (i > 0) declared.push(acc)
@@ -455,25 +484,51 @@ async function checkSegmentCutPoints(absVideoPath, shots) {
     acc += Math.max(0.1, Math.round((Number(shots[i].duration) || 0) * 1000) / 1000)
     acc = Math.round(acc * 1000) / 1000
   }
+  const scdThreshold = Number(config.video?.cutDetectScdThreshold) || 8
+  const durationApprox = acc
   try {
-    const { stderr } = await runFfmpeg(['-hide_banner', '-copyts', '-start_at_zero', '-i', absVideoPath, '-map', '0:v:0', '-an', '-vf', "select='gt(scene,0.3)',showinfo", '-f', 'null', '-'])
+    // 用现代 scdet 的 lavfi.scd.score（0–100 量纲）替代旧 scene（0–1 量纲）单阈值。
+    // metadata=print:key=...:file=- 输出到 stdout；按行序配对学生 (pts_time, lavfi.scd.score)。
+    const { stdout } = await runFfmpeg([
+      '-hide_banner', '-nostats', '-copyts', '-start_at_zero', '-i', absVideoPath,
+      '-map', '0:v:0', '-an', '-vf', `scdet=threshold=${scdThreshold},metadata=mode=print:key=lavfi.scd.score:file=-`, '-f', 'null', '-',
+    ])
+    const lines = String(stdout || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
     const detected = []
-    for (const m of String(stderr || '').matchAll(/pts_time:([\d.]+)/g)) detected.push(Number(m[1]))
-    if (!detected.length) {
-      return { ok: false, detail: `未检测到任何场景切换（声明切点 ${declared.length} 个）——段内切可能全部未执行`, declared, detected }
+    for (let i = 0; i < lines.length; i++) {
+      const pm = lines[i].match(/pts_time:([\d.]+)/)
+      if (!pm) continue
+      for (let j = i + 1; j < Math.min(lines.length, i + 4); j++) {
+        const sm = lines[j].match(/lavfi\.scd\.score=([\d.]+)/)
+        if (sm) {
+          if (Number(sm[1]) >= scdThreshold) detected.push(Number(Number(pm[1]).toFixed(4)))
+          break
+        }
+        if (/pts_time:/.test(lines[j])) break
+      }
     }
-    const deviations = declared.map((cut) => {
-      const nearest = detected.reduce((best, d) => Math.abs(d - cut) < Math.abs(best - cut) ? d : best, detected[0])
-      return { cut, nearest, deviation: Math.round((nearest - cut) * 1000) / 1000 }
-    })
+    const uniqueDetected = [...new Set(detected.map((t) => Number(t.toFixed(4))))].sort((a, b) => a - b)
+    const aligned = alignDeclaredCuts(declared, uniqueDetected, { tolerance: CUT_TOLERANCE_SECONDS })
+    // deviations 只对一对一保序匹配成功的切点对计算（杜绝把多个声明切点 nearest 到同一个实测切点）。
+    const deviations = aligned.pairs.map((p) => ({ cut: p.cut, nearest: p.nearest, deviation: p.deviation }))
     const bad = deviations.filter((d) => Math.abs(d.deviation) > CUT_TOLERANCE_SECONDS)
-    const renderedCuts = matchRenderedCuts(declared, detected)
-    const detail = bad.length
-      ? `切点偏差超 ${CUT_TOLERANCE_SECONDS}s：${bad.map((d) => `声明 ${d.cut}s / 实测 ${d.nearest}s（${d.deviation > 0 ? '+' : ''}${d.deviation}s）`).join('；')}`
-      : renderedCuts
-        ? `切点全部命中（最大偏差 ${Math.max(...deviations.map((d) => Math.abs(d.deviation)))}s）`
-        : `声明切点 ${declared.length} 个与实测 ${detected.length} 个无法一一对应，逐镜画面待复核`
-    return { ok: Boolean(renderedCuts), detail, declared, detected, deviations, renderedCuts }
+    const renderedCuts = matchRenderedCuts(declared, uniqueDetected)
+    const ok = Boolean(renderedCuts)
+    const maxDev = deviations.length ? Math.max(...deviations.map((d) => Math.abs(d.deviation))) : 0
+    const unmatchedTexts = aligned.unmatchedDeclared.map((u) => `${u.cut}s`)
+    const detail = ok
+      ? `切点全部命中（一对一匹配 ${aligned.pairs.length} 个，最大偏差 ${maxDev}s）`
+      : !uniqueDetected.length
+        ? `未检测到场景切换（声明切点 ${declared.length} 个）——段内切可能未执行或同色调不可分，需人工看片核对`
+        : [
+            `切点部分匹配（一对一命中 ${aligned.pairs.length}/${declared.length} 个，已匹配最大偏差 ${maxDev}s）`,
+            unmatchedTexts.length ? `未检出独立切换的声明切点：${unmatchedTexts.join('、')}（需人工看片确认是否合并）` : '',
+            bad.length ? `超偏切点：${bad.map((d) => `声明 ${d.cut}s / 实测 ${d.nearest}s（${d.deviation > 0 ? '+' : ''}${d.deviation}s）`).join('；')}` : '',
+          ].filter(Boolean).join('；')
+    // 供 QC 帧归属用的部分对齐时间轴（未配对切点用插值 + 置信度标记），与 renderedCuts 严格口径分离。
+    const fallback = buildBestEffortRenderedTimeline(shots, declared, uniqueDetected, durationApprox, { tolerance: CUT_TOLERANCE_SECONDS, minGap: Number(config.video?.cutMinPairGapSeconds) || 0.1 })
+    const alignment = { timeline: fallback.timeline, matchedCount: fallback.matchedCount, unmatchedCuts: fallback.unmatchedCuts }
+    return { ok, detail, declared, detected: uniqueDetected, deviations, unmatchedCuts: unmatchedTexts, unmatchedDetected: aligned.unmatchedDetected, renderedCuts, alignment }
   } catch (e) {
     return { ok: false, detail: `切点检测失败，逐镜画面待复核：${e.message}` }
   }
@@ -483,7 +538,7 @@ async function checkSegmentCutPoints(absVideoPath, shots) {
 // 成片落地 → pending → 三道 QC 并行跑完 → 终态回写。
 // 合成门读 qc_status 列，"没有告警"不再伪装成"已验完"——pending = 正在查，空 = 没跑过。
 // 异步调用（不阻塞出片响应）；内部全 try/catch，管线自身异常标 error 不留死 pending。
-async function runQcPipeline({ episodeId, shotId = null, segmentId = null, shotNumber = '', resultUrl, absPath, videoRefs = [], shots: qcShots = [], renderedCuts }) {
+async function runQcPipeline({ episodeId, shotId = null, segmentId = null, shotNumber = '', resultUrl, absPath, videoRefs = [], shots: qcShots = [], renderedCuts, cutAlignment = null }) {
   const table = segmentId ? 'segments' : 'shots'
   const rowId = segmentId || shotId
   if (!rowId) return
@@ -493,15 +548,17 @@ async function runQcPipeline({ episodeId, shotId = null, segmentId = null, shotN
     const QC_CHECK_NAMES = ['画面质检', '语义质检', '台词音频质检', '角色身份质检']
     const results = await Promise.allSettled([
       qcRenderAfterRender({ resultUrl, absPath, episodeId, shotId, shotNumber }),
-      qcSemanticAfterRender({ resultUrl, absPath, episodeId, shotId, shotNumber, videoRefs, shots: qcShots, renderedCuts }),
+      qcSemanticAfterRender({ resultUrl, absPath, episodeId, shotId, shotNumber, videoRefs, shots: qcShots, renderedCuts, cutAlignment }),
       qcDialogueAudioAfterRender({ resultUrl, absPath, episodeId, shotId, shotNumber, shots: qcShots }),
-      qcIdentityAfterRender({ resultUrl, absPath, episodeId, shotId, shotNumber, videoRefs, shots: qcShots, renderedCuts }),
+      qcIdentityAfterRender({ resultUrl, absPath, episodeId, shotId, shotNumber, videoRefs, shots: qcShots, renderedCuts, cutAlignment }),
     ])
     // 身份门实锤（高置信角色漂移）优先于一切：判 fail，合成门默认拒收。
+    // 其次看「是否有质检项没跑完（degraded/skipped）」：此前 hasAlerts 排在 hasDegraded 前，导致
+    //「检出了几条 warn + 身份质检根本没跑成」被标成 warn 而非 degraded，绕过合成门的 qc_status 检查。
     const identityFail = results.some(r => r.status === 'fulfilled' && r.value?.identityFail)
     const hasAlerts = results.some(r => r.status === 'fulfilled' && (r.value?.alerts || 0) > 0)
     const hasDegraded = results.some(r => r.status === 'fulfilled' && (r.value?.degraded || r.value?.skipped))
-    const status = identityFail ? 'fail' : (hasAlerts ? 'warn' : (hasDegraded ? 'degraded' : 'pass'))
+    const status = identityFail ? 'fail' : (hasDegraded ? 'degraded' : (hasAlerts ? 'warn' : 'pass'))
     // 降级/跳过原因落告警（2026-12-18）：此前只写 qc_status='degraded'，原因仅进控制台，
     // 合成门对 degraded 又没有分支，等于默认通过。只提醒不拦截。
     if (hasDegraded) {
@@ -610,19 +667,19 @@ async function finalizeV4Segment({ segment, shots, segmentId, episodeId, cloudUr
   if (/^\/uploads\//i.test(String(resultUrl || ''))) {
     const abs = path.join(uploadsDir, String(resultUrl).replace(/^\/?uploads\//i, ''))
     if (fs.existsSync(abs)) {
-      let renderedCuts
+      let renderedCuts, cutAlignment = null
       try {
         const cut = await checkSegmentCutPoints(abs, shots)
         renderedCuts = cut?.renderedCuts
+        cutAlignment = cut?.alignment || null
         if (cut && !cut.ok) {
-          // 此前恒写 errors: []，等于「查出来了却记账为没问题」。本门只如实落库、
-          // 不阻断出片（用户 11-04 拍板：不要质检，从根源解决）；段级 errors 不进
-          // C 端红条计数（那是镜级 scan 的口径）。
+          // 只记录真实超差（一对一匹配后 |偏差|>容差）与未检出声明切点，不再写一对多 nearest 的假 -3.9s 偏差。
           const deviations = Array.isArray(cut.deviations) ? cut.deviations : []
           const errors = deviations.filter((d) => Math.abs(d.deviation) > CUT_TOLERANCE_SECONDS)
-            .map((d) => `切点偏差超 ${CUT_TOLERANCE_SECONDS}s：声明 ${d.cut}s / 实测 ${d.nearest}s（${d.deviation}s）`)
+            .map((d) => `切点偏差超 ${CUT_TOLERANCE_SECONDS}s：声明 ${d.cut}s / 实测 ${d.nearest}s（${d.deviation > 0 ? '+' : ''}${d.deviation}s）`)
+          const missingCutNotes = (cut.unmatchedCuts || []).map((t) => `未检出声明切点 ${t} 处的独立画面切换（可能切镜合并或同色调不可分，请人工看片核对）`)
           execute(`UPDATE segments SET contract_issues_json = ? WHERE id = ?`,
-            [JSON.stringify({ scannedAt: new Date().toISOString(), source: 'cut-point-gate', warnings: [cut.detail], errors: errors.length ? errors : [cut.detail], deviations }), segmentId])
+            [JSON.stringify({ scannedAt: new Date().toISOString(), source: 'cut-point-gate', warnings: [cut.detail], errors: [...errors, ...missingCutNotes], deviations, unmatchedCuts: cut.unmatchedCuts || [] }), segmentId])
           recordAlert({ episodeId, shotId: shots[0]?.id ?? null, shotNumber: shots[0]?.shot_number || '', source: 'cutPointGate', level: 'warn',
             message: `段 ${segment.segment_number} 切点校验：${cut.detail}` })
         } else if (cut && cut.ok) {
@@ -641,11 +698,13 @@ async function finalizeV4Segment({ segment, shots, segmentId, episodeId, cloudUr
       }
       // 出片后自动质检（2026-11-04 QC 完成态升级）：三道检测统一走 runQcPipeline，
       // 落 pending → 跑完回写终态；合成门读 qc_status，不再把"还没查完"伪装成"没有问题"。
-      runQcPipeline({ episodeId, shotId: shots[0]?.id ?? null, segmentId, shotNumber: shots[0]?.shot_number || '', resultUrl, absPath: abs, videoRefs, shots, renderedCuts })
+      runQcPipeline({ episodeId, shotId: shots[0]?.id ?? null, segmentId, shotNumber: shots[0]?.shot_number || '', resultUrl, absPath: abs, videoRefs, shots, renderedCuts, cutAlignment })
     }
   }
   try {
-    if (tailAnchorUrl) execute('UPDATE segments SET continuity_url = ? WHERE id = ?', [tailAnchorUrl, segmentId])
+    // 每次都写本次真实挂锚结果（空串=本次未用锚），不再只在非空时写——旧版重出未挂锚会残留上一版锚标记，
+    // 导致合成 decideSeamDissolve 的「锚状态双查」误信旧值而对不连续画面做叠化鬼影。
+    execute('UPDATE segments SET continuity_url = ? WHERE id = ?', [tailAnchorUrl || '', segmentId])
   } catch { }
   return { success: true, url: resultUrl, warning }
 }
@@ -799,9 +858,7 @@ async function finalizeV4Video({ shot, shotId, episodeId, cloudUrl, taskId, jobI
   // 尾帧软接续：本镜实际使用了尾帧锚（tailAnchorUrl）时回写 continuity_url，
   // 仅作本镜接力事实的记录，供后续排查与可能的续写通道使用。
   try {
-    if (tailAnchorUrl) {
-      execute('UPDATE shots SET continuity_url = ? WHERE id = ?', [tailAnchorUrl, shotId])
-    }
+    execute('UPDATE shots SET continuity_url = ? WHERE id = ?', [tailAnchorUrl || '', shotId])
   } catch (e) {
     console.warn(`[/generate/video-v4] 尾帧锚回写失败（不影响成片）: shot ${shotId}: ${e.message}`)
   }

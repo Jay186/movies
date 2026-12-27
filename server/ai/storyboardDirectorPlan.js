@@ -9,6 +9,7 @@ import { planSectionOf } from './blockingDirection.js'
 import { reactionReceiverOf } from './storyboardContractValidator.js'
 import { perfGoalSegs } from './shared.js'
 import { config } from '../config.js'
+import { normalizeTransitionValue } from './postHooks.js'
 
 const clean = (value) => typeof value === 'string' ? value.trim() : ''
 const sourceText = (value) => clean(value).replace(/\s+/g, '')
@@ -104,12 +105,13 @@ export function buildDirectorTimingPlan(shot = {}, { beatOrdinals } = {}) {
   const receiver = reactionReceiverOf(shot.goal || '', Array.isArray(shot.characters) ? shot.characters : [])
   const characters = [...new Set((Array.isArray(shot.characters) ? shot.characters : []).map((c) => clean(c)).filter(Boolean))]
 
+  const dialogueLeadIn = Math.max(0, Number(config.storyboard?.dialogueLeadInSeconds ?? 0.2) || 0)
   const events = []
-  let lastId = null
-  const push = (event) => { events.push(event); lastId = event.id; return event }
-  const dialogueEvent = (index, after) => ({
+  let lastDialogueId = null
+  const push = (event) => { events.push(event); return event }
+  const dialogueEvent = (index, after, offsetSeconds = 0, reason = '按原文顺序发声') => ({
     id: `dlg_${index + 1}`, kind: 'dialogue', dialogueIndex: index,
-    after: after ? [after] : [], offsetSeconds: 0, reason: '按原文顺序发声', sourceRefs,
+    after: after ? [after] : [], offsetSeconds, reason, sourceRefs,
   })
 
   // 动作是否由某句台词触发（causeSpan 逐字落在该句台词里）→ 该句台词排在动作之前
@@ -127,21 +129,32 @@ export function buildDirectorTimingPlan(shot = {}, { beatOrdinals } = {}) {
     }).id
   }
   lines.forEach((line, index) => {
-    const id = push(dialogueEvent(index, lastId)).id
+    // 台词并发排布（2026-12-27 治本）：
+    // 第 1 句 after=[]（无前置依赖，offset=dialogueLeadIn 换气缓冲）：非触发主动作从 0 起演，与台词并行推进，
+    // 修复旧版「dlg_1 强制 after=act_main(1.2s)」导致台词全部晚 1.2s 起声、镜首空演死寂的问题。
+    // 第 2+ 句一律 after 上一句台词（同镜多句不重叠抢话）；显式 causeSpan 触发动作 after 触发句台词（先听诱因后动作）。
+    const depends = index === 0 ? null : lastDialogueId
+    const offset = index === 0 ? dialogueLeadIn : 0
+    const reason = index === 0 && actionId
+      ? '首句台词与主动作并行推进，开场仅留换气缓冲'
+      : index === 0 ? '首句台词留短促换气缓冲后发声' : '按原文顺序接续发声'
+    const dlgId = push(dialogueEvent(index, depends, offset, reason)).id
+    lastDialogueId = dlgId
+    if (index === 0 && actionId) notes.push('首句台词与主动作并行起声（保留短促换气缓冲）')
     if (index === triggerIndex) {
       actionId = push({
-        id: 'act_main', kind: 'action', phase: 'execution', after: [id], offsetSeconds: 0,
+        id: 'act_main', kind: 'action', phase: 'execution', after: [dlgId], offsetSeconds: 0,
         durationSeconds: actionSeconds, reason: '由触发台词引出的本镜主动作', sourceRefs, subjects: [subject],
         visibleEvidence: `${subject}${action}${target ? `→${target}` : ''}`,
       }).id
     }
   })
   if (receiver && reactionText) {
-    // 没有主动作时，接收者反应就是本镜唯一的可见变化，按合同「每镜恰好一个主要动作」排为 execution
-    //（与 prepareDirectorShot 对单事件 reaction/result 的确定性提升同口径）。
+    // 接收者反应排在动作与台词都落定之后（after 同时引用 actionId 与 lastDialogueId 去重，取两者较晚完成时刻）。
+    const reactAfter = [...new Set([actionId, lastDialogueId].filter(Boolean))]
     push({
-      id: 'react_receiver', kind: 'action', phase: actionId ? 'reaction' : 'execution', after: lastId ? [lastId] : [], offsetSeconds: 0,
-      durationSeconds: actionSeconds, reason: actionId ? '接收者在本镜内的可见反应' : '本镜唯一的可见变化是接收者反应，按主要动作排布',
+      id: 'react_receiver', kind: 'action', phase: actionId ? 'reaction' : 'execution', after: reactAfter, offsetSeconds: 0,
+      durationSeconds: actionSeconds, reason: actionId ? '接收者在本镜内的可见反应（待主动作与发言落定后呈现）' : '本镜唯一的可见变化是接收者反应，按主要动作排布',
       sourceRefs, subjects: [receiver], visibleEvidence: reactionText,
     })
   }
@@ -260,7 +273,10 @@ export function prepareDirectorShot(shot, { sceneText, beatOrdinals, previousOrd
   const draft = { ...shot, dialogue, startTime: 0,
     actionNote: [shot.visualIntent || shot.purpose, ...events.map((event) => event?.visibleEvidence)].filter(Boolean).join('\n') }
   const scheduled = applyShotTimingPlan({ ...draft, timingPlan: bindDirectorTiming(draft, plan) }, { checkDerived: false })
-  return { duration: scheduled.duration, dialogue, timingPlan: plan, notes }
+  // 拍摄计划衔接选择器：显式产出受控值「硬切」/「承接」/技巧标准名；模型漏填或非法空值默认「硬切」，
+  // 消除全库 transition_in 为空导致下游 shouldCarryContinuityToNextShot 永远判 false 的断链。
+  const normalizedTransitionIn = normalizeTransitionValue(shot.transitionIn ?? shot.transition_in) || '硬切'
+  return { duration: scheduled.duration, dialogue, timingPlan: plan, transitionIn: normalizedTransitionIn, notes }
 }
 
 // 续段的【人物初始位】确定性承接声明（2026-12-26）：续段首镜承接上一段末镜的既有站位，

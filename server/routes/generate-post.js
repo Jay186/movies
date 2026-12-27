@@ -13,7 +13,7 @@ import { segmentVideoReview } from '../ai/videoReview.js'
 import { listAlerts, countUnresolved, resolveAlert, resolveAlertsByShot, resolveAlertsByScene, recordAlert } from '../ai/alerts.js'
 import { mergeMasterIntoEpisodeCharacters } from '../characterLibrary.js'
 import { measureLoudness, normalizeFinalLoudness, FINAL_TARGET } from '../audioLoudnorm.js'
-import { runFfmpeg, probeTailStillness, detectSilences, probeSpeechTailCut } from '../ai/ffmpeg.js'
+import { runFfmpeg, probeTailStillness, detectSilences, detectSilencesRms, probeSpeechTailCut } from '../ai/ffmpeg.js'
 import { qcVideoFile } from '../ai/qcRender.js'
 import { decideSeamDissolve, tailHoldTrimSafe } from '../ai/postHooks.js'
 
@@ -281,7 +281,10 @@ router.post('/video/compose', async (req, res) => {
   }
   // 未处置质检错误：黑帧/静止、语义不一致、台词窗异常会直接影响成片可用性。
   // 这里只取自动质检源，不把普通运营告警混进导出门禁。
-  const QUALITY_GATE_SOURCES = ['qc-render', 'semanticQc', 'audioSyncQc']
+  // 把真实影响成片可用性的自动质检与降级源纳入 409 确认明细（此前只有前 3 个，导致 cutPointGate /
+  // identityQc 待复核项 / prompt-degrade 缺失 / continuityBreak 尾帧断链全部在确认框里隐身）。
+  // qcStatus 不重复加入：它与 segments.qc_status 的 degraded/fail 虚拟告警同源，避免一条问题报两遍。
+  const QUALITY_GATE_SOURCES = ['qc-render', 'semanticQc', 'audioSyncQc', 'identityQc', 'cutPointGate', 'prompt-degrade', 'continuityBreak']
   const qualityAlerts = query(
     `SELECT id, level, source, shot_number, message
        FROM system_alerts
@@ -399,108 +402,12 @@ router.post('/video/compose', async (req, res) => {
     const peakCeilingRaw = Number(config.video?.composeShotPeakCeiling)
     const peakCeiling = Number.isFinite(peakCeilingRaw) ? peakCeilingRaw : -2
     const perShotLoud = { applied: 0, skipped: 0 }
-    const normList = new Array(probes.length)
-    const normDurations = new Array(probes.length)
-    // 归一化并行化：每镜一次独立 ffmpeg 转码，串行跑长剧要按分钟计；3 路并发兼顾速度与本机负载。
-    const NORM_CONCURRENCY = 3
-    let normCursor = 0
-    const normalizeOne = async () => {
-      while (normCursor < probes.length) {
-        const i = normCursor++
-        const p = probes[i]
-        const normPath = path.join(tmpDir, `${p.s.id}.mp4`)
-        // 合成时间轴以分镜 duration 为准；源片超长时只做两类安全延长（定格保留 / 人声尾音保护），
-        // 切点安静则严格按声明时长裁，不保留无意义长尾。
-        const targetDuration = Math.max(0.1, Number(p.s.duration) || p.duration || 0.1)
-        let holdCut = targetDuration
-        const tailShot = { duration: p.s.tail_duration, timing_plan_json: p.s.tail_timing_plan_json, dialogue: p.s.tail_dialogue, action_note: p.s.tail_action_note }
-        if (tailHoldTrimSafe(tailShot) && p.duration > targetDuration + 0.01) {
-          const still = await probeTailStillness(p.absSrc, { madThreshold: holdMad })
-          if (still && still.frameCount > 0) {
-            const fps = still.frameCount / p.duration
-            const holdStart = still.startFrame / fps
-            holdCut = Math.min(p.duration, Math.max(targetDuration, holdStart + holdMin))
-          } else {
-            holdCut = p.duration // 显式定格但探测失败 → 宁可不砍，也不误伤定格
-          }
-        } else if (p.hasAudio && p.duration > targetDuration + 0.01) {
-          // 人声尾音保护：仅当声明切点落在人声活跃区时延长到第一处连续静音（防切掉最后一个字）
-          const tail = await probeSpeechTailCut(p.absSrc, targetDuration, {
-            sourceDuration: p.duration,
-            maxExtra: config.video?.composeSpeechTailMaxExtra,
-            tailPad: config.video?.composeSpeechTailPad,
-          })
-          if (tail?.holdCut > targetDuration) holdCut = Math.min(p.duration, Number(tail.holdCut))
-        }
-        holdCut = Number(holdCut.toFixed(3))
-        // 无音轨镜头用 anullsrc 垫静音（输入1），保证下游 chain 的 [i:a] 引用与
-        // concat 流的音频结构一致，不会因为某镜无声而炸 filter_complex。
-        const audioMap = p.hasAudio
-          ? ['-map', '0:v:0', '-map', '0:a:0?']
-          : ['-map', '0:v:0', '-map', '1:a:0']
-        // 段级音频只做真峰值上限线性衰减（不抬升安静环境音段、不强行把耳语和怒吼拉成同响度），
-        // 整片响度交给终片单次 loudnorm；段首尾加极短微淡变消除硬切边界爆音。
-        const afChain = []
-        if (loudnorm && p.hasAudio) {
-          const lm = await measureLoudness(p.absSrc, FINAL_TARGET)
-          const tp = lm ? Number(lm.tp) : NaN
-          if (Number.isFinite(tp)) {
-            const gainDb = Math.min(0, peakCeiling - tp)
-            if (gainDb < -0.05) {
-              afChain.push(`volume=${gainDb.toFixed(2)}dB`)
-              perShotLoud.applied++
-            } else {
-              perShotLoud.skipped++
-            }
-          } else {
-            perShotLoud.skipped++
-          }
-        }
-        afChain.push('afade=t=in:st=0:d=0.008')
-        afChain.push(`afade=t=out:st=${Math.max(0, holdCut - 0.04).toFixed(4)}:d=0.04`)
-        afChain.push('aresample=48000')
-        const normArgs = [
-          '-y',
-          '-i', p.absSrc,
-          '-f', 'lavfi', '-t', '600', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000',
-          ...audioMap,
-          // M4（2026-10-09）保画幅：等比缩放 + 黑边补齐，画面内容不变形。
-          '-vf', `scale=${target.w}:${target.h}:force_original_aspect_ratio=decrease:flags=lanczos,pad=${target.w}:${target.h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1`,
-          // 逐镜归一化是硬切路径唯一一次视频重编码（拼接时视频流 -c copy），crf 20 保画质。
-          '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-r', '24', '-pix_fmt', 'yuv420p',
-          // 统一 48000Hz 立体声 AAC，消除不同段单/双声道不一致导致的下游拼接异常。
-          '-c:a', 'aac', '-b:a', '160k', '-ar', '48000', '-ac', '2',
-          '-t', String(holdCut),
-          '-shortest',
-          '-af', afChain.join(','),
-          '-movflags', '+faststart',
-        ]
-        await runFfmpeg([...normArgs, normPath])
-        normList[i] = normPath
-        normDurations[i] = (await probeMedia(normPath)).duration || holdCut
-      }
-    }
-    await Promise.all(Array.from({ length: Math.min(NORM_CONCURRENCY, probes.length) }, normalizeOne))
-
-    const outName = composeRelName(episodeId)
-    const outPath = path.join(uploadsDir, outName)
-    fs.mkdirSync(path.dirname(outPath), { recursive: true })
     const DEFAULT_FADE = 0.5
     // 同场切镜短叠化时长（transition_in 声明承接/匹配时生效，见下方 dissolvePlan）：
-    // 0.3s 软接续能平滑掉同场硬切的视觉跳变（亮度/构图/景别/姿态）。
     const SAME_SCENE_FADE = 0.3
 
-    // dissolvePlan：每个拼接处决定是否软接续 + 接续时长。
-    // C 端化改造（2026-10-08）：同场衔接不再依赖用户全局开关（C 端用户无法评估
-    // "景别/姿态跳变 vs 硬切爆发力"这种导演级权衡），改由分镜逐镜声明的 transition_in
-    // 派生——与尾帧接力（compileShot）同一判定源 shouldCarryContinuityToNextShot：
-    //   承接/匹配类声明（同场或跨场）→ 0.3s 短叠化，平滑 AI 视频亮度/构图/景别/姿态跳变；
-    //   硬切（含设计突变）与空值（契约：空值不得推断承接）→ 硬切，保住叙事爆发力。
-    // 跨场同规则（S1，2026-10-10）：跨场是否承接也由声明决定，不再按场界+武戏标记另裁。
-    // M1（2026-10-09）缺镜重配对：probes 已剔除未出片的镜，probes[i-1] 是"上一个有片的镜"，
-    // 不一定是时间轴上紧邻的上一镜。transition_in 声明的是与紧邻上一镜的承接，
-    // 拿去跨缺镜配对 = 给两个本不连续的画面做叠化（穿帮形态：鬼影/双重曝光错位）。
-    // 缺镜处的接缝一律降级硬切（即使强制 fade='all' 也不跨缺镜叠化），并显式提示。
+    // ── 先算接缝接续方案（纯内存决策，不依赖转码产物）──
+    // M1 缺镜不跨接 + S1 跨场尊重声明 + L22 锚状态双查：与出片层 shouldCarryContinuityToNextShot 同源。
     const withVideoIds = new Set(withVideo.map((s) => s.id))
     const timelinePos = new Map(allShots.map((s, idx) => [s.id, idx]))
     const gapCuts = []
@@ -511,9 +418,6 @@ router.post('/video/compose', async (req, res) => {
       const curPos = timelinePos.get(cur.id)
       const prevTimelineShot = curPos > 0 ? allShots[curPos - 1] : null
       const seamAcrossGap = !prevTimelineShot || !withVideoIds.has(prevTimelineShot.id)
-      // S1（2026-10-10）跨场尊重声明 + M1 缺镜不跨接 + L22 声明≠实际（锚状态双查）：
-      // 决策收敛到 postHooks.decideSeamDissolve 单一事实源（与出片层 compileShot 的
-      // 挂锚判定同根——shouldCarryContinuityToNextShot），此处只收集降级原因。
       const decision = decideSeamDissolve(cur, { fade, seamAcrossGap, defaultFade: DEFAULT_FADE, sameSceneFade: SAME_SCENE_FADE })
       if (decision.degraded === 'gap') gapCuts.push(cur.shot_number || String(cur.id))
       if (decision.degraded === 'unanchored') unanchoredCuts.push(cur.shot_number || String(cur.id))
@@ -536,15 +440,111 @@ router.post('/video/compose', async (req, res) => {
     const dissolveCount = dissolvePlan.filter((p) => p.dissolve).length
     const cutCount = dissolvePlan.length - dissolveCount
     const useChain = dissolveCount > 0
+
+    // ── 逐段预算切点帧数与峰值衰减（纯探测，不先转码视频）──
+    // 帧对齐：exactDur = targetFrames / 24，使音频裁剪长度与视频帧数严格相等，
+    // 消除旧版「-t + -shortest + AAC 帧填充」导致的视频被音频帧尾提前砍帧与容器时长漂移。
+    const seamFadeOutSec = Math.min(0.2, Math.max(0.01, Number(config.video?.composeSeamAudioFadeSec) || 0.06))
+    const segNormSpecs = new Array(probes.length)
+    let normCursor = 0
+    const prepareSpec = async () => {
+      while (normCursor < probes.length) {
+        const i = normCursor++
+        const p = probes[i]
+        const targetDuration = Math.max(0.1, Number(p.s.duration) || p.duration || 0.1)
+        let holdCut = targetDuration
+        const tailShot = { duration: p.s.tail_duration, timing_plan_json: p.s.tail_timing_plan_json, dialogue: p.s.tail_dialogue, action_note: p.s.tail_action_note }
+        if (tailHoldTrimSafe(tailShot) && p.duration > targetDuration + 0.01) {
+          const still = await probeTailStillness(p.absSrc, { madThreshold: holdMad })
+          if (still && still.frameCount > 0) {
+            const fps = still.frameCount / p.duration
+            const holdStart = still.startFrame / fps
+            holdCut = Math.min(p.duration, Math.max(targetDuration, holdStart + holdMin))
+          } else {
+            holdCut = p.duration
+          }
+        } else if (p.hasAudio && p.duration > targetDuration + 0.01) {
+          const tail = await probeSpeechTailCut(p.absSrc, targetDuration, {
+            sourceDuration: p.duration,
+            maxExtra: config.video?.composeSpeechTailMaxExtra,
+            tailPad: config.video?.composeSpeechTailPad,
+          })
+          if (tail?.holdCut > targetDuration) holdCut = Math.min(p.duration, Number(tail.holdCut))
+        }
+        const targetFrames = Math.max(1, Math.round(holdCut * 24))
+        const exactDur = Math.round((targetFrames / 24) * 1000000) / 1000000
+        const gains = []
+        if (loudnorm && p.hasAudio) {
+          const lm = await measureLoudness(p.absSrc, FINAL_TARGET)
+          const tp = lm ? Number(lm.tp) : NaN
+          if (Number.isFinite(tp)) {
+            const gainDb = Math.min(0, peakCeiling - tp)
+            if (gainDb < -0.05) {
+              gains.push(`volume=${gainDb.toFixed(2)}dB`)
+              perShotLoud.applied++
+            } else {
+              perShotLoud.skipped++
+            }
+          } else {
+            perShotLoud.skipped++
+          }
+        }
+        const fadeInSec = Math.min(0.012, exactDur / 4)
+        const fadeOutDur = Math.min(seamFadeOutSec, exactDur / 4)
+        const fadeOutStart = Math.max(0, exactDur - fadeOutDur)
+        segNormSpecs[i] = { targetFrames, exactDur, gains, fadeInSec, fadeOutDur, fadeOutStart }
+      }
+    }
+    const SPEC_CONCURRENCY = 3
+    await Promise.all(Array.from({ length: Math.min(SPEC_CONCURRENCY, probes.length) }, prepareSpec))
+    const normDurations = segNormSpecs.map((s) => s.exactDur)
+
+    const outName = composeRelName(episodeId)
+    const outPath = path.join(uploadsDir, outName)
+    fs.mkdirSync(path.dirname(outPath), { recursive: true })
+    const encodePreset = String(config.video?.composeX264Preset || 'medium')
+    const normList = new Array(probes.length)
+    const audioFilterForSpec = (spec) => [
+      ...spec.gains,
+      'apad',
+      `atrim=start=0:end=${spec.exactDur.toFixed(6)}`,
+      'asetpts=PTS-STARTPTS',
+      `afade=t=in:st=0:d=${spec.fadeInSec.toFixed(4)}`,
+      `afade=t=out:st=${spec.fadeOutStart.toFixed(4)}:d=${spec.fadeOutDur.toFixed(4)}`,
+    ].join(',')
+
     let finalSeconds = 0
-    // 每段在**成片实际时间轴**上的起点（秒）。存在原因：叠化会让两段重叠 fadeDur 秒，
-    // 成片总时长比"分镜时长之和"短；cue 若直接按分镜时间轴 adelay，音乐进点会随叠化次数
-    // 累积提前（3 处叠化 = 早 0.9s）。concat（无叠化）时不填，等价于分镜轴。
+    // 每段在成片实际时间轴上的起点（秒）；叠化会扣减重叠时长，硬切严格按 exactDur 累加。
     const actualStarts = []
+    actualStarts[0] = 0
 
     if (useChain) {
-      const durations = []
-      for (const p of normList) durations.push((await probeMedia(p)).duration)
+      // 叠化路径：仍先逐段归一化到临时文件，但同样用帧精确 trim + setpts（不用 -shortest），避免切片黑帧与时长漂移。
+      const NORM_CONCURRENCY = 3
+      let tc = 0
+      const normalizeOne = async () => {
+        while (tc < probes.length) {
+          const i = tc++
+          const p = probes[i]
+          const spec = segNormSpecs[i]
+          const normPath = path.join(tmpDir, `${p.s.id}.mp4`)
+          const audioMap = p.hasAudio ? ['-map', '0:v:0', '-map', '0:a:0'] : ['-map', '0:v:0', '-map', '1:a:0']
+          await runFfmpeg([
+            '-y', '-i', p.absSrc, '-f', 'lavfi', '-t', '600', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000',
+            ...audioMap,
+            '-vf', `scale=${target.w}:${target.h}:force_original_aspect_ratio=decrease:flags=lanczos,pad=${target.w}:${target.h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=24,trim=start_frame=0:end_frame=${spec.targetFrames},setpts=N/(24*TB)`,
+            '-c:v', 'libx264', '-preset', encodePreset, '-crf', '18', '-r', '24', '-pix_fmt', 'yuv420p', '-video_track_timescale', '12288',
+            '-af', audioFilterForSpec(spec),
+            '-c:a', 'aac', '-b:a', '160k', '-ar', '48000', '-ac', '2',
+            '-movflags', '+faststart',
+            normPath,
+          ])
+          normList[i] = normPath
+        }
+      }
+      await Promise.all(Array.from({ length: Math.min(NORM_CONCURRENCY, probes.length) }, normalizeOne))
+
+      const durations = normDurations
       const vChain = []
       const aChain = []
       for (let i = 0; i < normList.length; i++) {
@@ -554,20 +554,17 @@ router.post('/video/compose', async (req, res) => {
       let vLast = '[vi0]'
       let aLast = '[ai0]'
       let acc = durations[0] || 0
-      actualStarts[0] = 0
       for (let i = 1; i < normList.length; i++) {
         const tag = `j${i}`
         const plan = dissolvePlan[i - 1]
         if (plan.dissolve) {
           const fadeDur = plan.fade
           const offset = Math.max(0, acc - fadeDur)
-          // 叠化：第 i 段从 offset 起与上一段重叠，成片起点就是 offset
           actualStarts[i] = offset
           vChain.push(`${vLast}[vi${i}]xfade=transition=fade:duration=${fadeDur}:offset=${offset.toFixed(3)}[v${tag}]`)
           aChain.push(`${aLast}[ai${i}]acrossfade=d=${fadeDur}[a${tag}]`)
           acc = acc + durations[i] - fadeDur
         } else {
-          // 硬切：第 i 段紧接上一段，起点 = 当前累计
           actualStarts[i] = acc
           vChain.push(`${vLast}[vi${i}]concat=n=2:v=1:a=0[v${tag}]`)
           aChain.push(`${aLast}[ai${i}]concat=n=2:v=0:a=1[a${tag}]`)
@@ -581,7 +578,7 @@ router.post('/video/compose', async (req, res) => {
       args.push(
         '-filter_complex', [...vChain, ...aChain].join(';'),
         '-map', vLast, '-map', aLast,
-        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
+        '-c:v', 'libx264', '-preset', encodePreset, '-crf', '18', '-r', '24', '-pix_fmt', 'yuv420p', '-video_track_timescale', '12288',
         '-c:a', 'aac', '-b:a', '160k', '-ar', '48000',
         '-movflags', '+faststart',
         outPath,
@@ -589,27 +586,37 @@ router.post('/video/compose', async (req, res) => {
       await runFfmpeg(args)
       finalSeconds = (await probeMedia(outPath)).duration || acc
     } else {
-      // 硬切无叠化也填充 actualStarts：源片不足声明时长或尾音延长时，后续段的真实起点
-      // 与分镜声明轴不同，BGM cue 必须按真实起点落点（此前 else 分支漏填导致音乐错位）。
-      for (let i = 0; i < normList.length; i++) {
-        actualStarts[i] = i === 0 ? 0 : actualStarts[i - 1] + (normDurations[i - 1] || 0)
+      // 硬切单遍精确合成（2026-12-27 治本）：旧版「normalizeOne 逐段 veryfast crf20 转码 + concat -c:v copy
+      // 只重排音频不重排视频 PTS」把 AAC 帧填充算进了下一段视频 PTS 偏移（实测接缝出现 76ms 帧间空洞、
+      // 首帧偏移 +0.02s、avg_frame_rate 变 23.97），且 veryfast 掉码率损画质。
+      // 现改为源片直接进 concat 滤镜一次编码（crf 18 medium，画质更好且无中间重编码往返）：
+      // 每段视频 trim 到精确 targetFrames + setpts=N/(24*TB)，音频 apad+atrim 到同一 exactDur，
+      // 再 concat=n 拼接，保证全程严格 CFR 24、零时间洞、音画等长。
+      const args = ['-y']
+      for (const p of probes) args.push('-i', p.absSrc)
+      const silenceInputIdx = probes.length
+      const totalAudioSec = normDurations.reduce((a, b) => a + b, 0) + 1
+      args.push('-f', 'lavfi', '-t', totalAudioSec.toFixed(3), '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000')
+      const fc = []
+      for (let i = 0; i < probes.length; i++) {
+        const spec = segNormSpecs[i]
+        fc.push(`[${i}:v]scale=${target.w}:${target.h}:force_original_aspect_ratio=decrease:flags=lanczos,pad=${target.w}:${target.h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=24,trim=start_frame=0:end_frame=${spec.targetFrames},setpts=N/(24*TB)[vi${i}]`)
+        const aIdx = probes[i].hasAudio ? i : silenceInputIdx
+        fc.push(`[${aIdx}:a]aresample=48000,${audioFilterForSpec(spec)}[ai${i}]`)
+        if (i > 0) actualStarts[i] = Number((actualStarts[i - 1] + normDurations[i - 1]).toFixed(6))
       }
-      const listPath = path.join(tmpDir, 'list.txt')
-      fs.writeFileSync(listPath, normList.map((p) => `file '${p.replace(/\\/g, '/')}'`).join('\n'))
-      // 视频流 -c copy（零二次编码画质损失）；音轨按实际采样数重排时间戳后重编码 AAC，
-      // 消除逐段 AAC 帧长填充造成的接缝时间戳重叠（此前 -c copy 每个接缝都报 Non-monotonic DTS）。
-      await runFfmpeg([
-        '-y',
-        '-f', 'concat', '-safe', '0',
-        '-i', listPath,
-        '-map', '0:v:0', '-map', '0:a:0',
-        '-c:v', 'copy',
-        '-af', 'asetpts=N/SR/TB',
+      const concatInputs = probes.map((_, i) => `[vi${i}][ai${i}]`).join('')
+      fc.push(`${concatInputs}concat=n=${probes.length}:v=1:a=1[vout][aout]`)
+      args.push(
+        '-filter_complex', fc.join(';'),
+        '-map', '[vout]', '-map', '[aout]',
+        '-c:v', 'libx264', '-preset', encodePreset, '-crf', '18', '-r', '24', '-pix_fmt', 'yuv420p', '-video_track_timescale', '12288',
         '-c:a', 'aac', '-b:a', '160k', '-ar', '48000', '-ac', '2',
         '-movflags', '+faststart',
         outPath,
-      ])
-      finalSeconds = (await probeMedia(outPath)).duration
+      )
+      await runFfmpeg(args)
+      finalSeconds = (await probeMedia(outPath)).duration || normDurations.reduce((a, b) => a + b, 0)
     }
 
     let bgmUsed = ''
@@ -717,7 +724,14 @@ router.post('/video/compose', async (req, res) => {
     //（全库 bgm_cues 0 条）——没配就是纯死寂。平台改不了 H3 音轨，至少让它在合成结果里被看见：
     // 落一条告警 + 把区间回给前端，用户才能知道"该去配音乐了"。检测点在 BGM 混音之后，
     // 配了音乐的集不会误报。
-    const longSilences = (await detectSilences(outPath, { minDur: 0.8 })).filter((s) => s.dur >= 0.8)
+    // 死寂检测（2026-12-27 改滑动 RMS 窗）：单段 silencedetect 会被 0.05s 的小声响切断漏报，
+    // 先用滑窗均方能量检测（config 可调窗口/阈值），探测失败回退旧 silencedetect。
+    const rmsSilences = await detectSilencesRms(outPath, {
+      minDur: 0.8,
+      windowSec: config.video?.composeSilenceRmsWindowSec,
+      thresholdDb: config.video?.composeSilenceRmsThresholdDb,
+    })
+    const longSilences = (rmsSilences ?? await detectSilences(outPath, { minDur: 0.8 })).filter((s) => s.dur >= 0.8)
     if (longSilences.length) {
       const desc = longSilences.map((s) => `${s.start.toFixed(1)}~${s.end.toFixed(1)}s(${s.dur.toFixed(1)}s)`).join('、')
       recordAlert({
@@ -734,6 +748,26 @@ router.post('/video/compose', async (req, res) => {
     // 新问题（叠化鬼影、时长漂移、音轨丢失、编码损坏）。合成后再跑一次技术验收。
     const finalProbe = await probeMedia(outPath)
     const finalQcResult = await qcVideoFile(outPath)
+    // 无条件时间戳不变式验收（2026-12-27）：逐帧读取实际 PTS，任何相邻帧间隔偏离标准帧周期超 4ms
+    // 都直接落 compose-qc 提醒（不再只比对总时长 1s 容差而漏掉接缝处 76ms 卡顿洞）。
+    try {
+      const { stderr: showLog } = await runFfmpeg(['-hide_banner', '-nostats', '-i', outPath, '-map', '0:v:0', '-an', '-vf', 'showinfo', '-frames:v', '10000', '-f', 'null', '-'])
+      const ptsList = [...String(showLog || '').matchAll(/pts_time:([\d.]+)/g)].map((m) => Number(m[1])).filter(Number.isFinite)
+      const expectedStep = 1 / 24
+      const holes = []
+      for (let i = 1; i < ptsList.length; i++) {
+        const step = ptsList[i] - ptsList[i - 1]
+        if (Math.abs(step - expectedStep) > 0.004) holes.push(`第 ${i} 帧处间隔 ${(step * 1000).toFixed(1)}ms（${ptsList[i - 1].toFixed(3)}s→${ptsList[i].toFixed(3)}s）`)
+      }
+      if (holes.length || (ptsList.length && ptsList[0] > 0.04)) {
+        finalQcResult.alerts.push({
+          level: 'warn',
+          message: `最终成片视频时间轴存在 ${holes.length} 处帧间隔不均${ptsList.length && ptsList[0] > 0.04 ? `、首帧偏移 ${(ptsList[0] * 1000).toFixed(1)}ms` : ''}：${holes.slice(0, 3).join('；')}（可能影响接缝流畅度，请重新合成）`,
+        })
+      }
+    } catch (e) {
+      console.warn('[/generate/video/compose] PTS 不变式探测异常（不影响合成结果）:', e.message)
+    }
     const finalQcAlertCount = finalQcResult.alerts.length
     // 实际时长 vs 计划时长（叠化会扣减、源片不足会缩短——超 1s 偏差值得关注）
     if (finalProbe.duration > 0 && Math.abs(finalProbe.duration - finalSeconds) > 1) {

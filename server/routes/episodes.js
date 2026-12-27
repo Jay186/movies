@@ -78,7 +78,7 @@ import {
   autoFixActionBeatTimes,
   healFinalFrameAnchors,
 } from '../ai/storyboardMaintenance.js'
-import { isContinuityTransition, parseTransition } from '../ai/postHooks.js'
+import { isContinuityTransition, parseTransition, normalizeTransitionValue } from '../ai/postHooks.js'
 import { isUserActionable, hintForError, isAutoFixable } from '../ai/contractUserView.js'
 import { spaceEvidenceConstrained } from '../ai/storyboardContractValidator.js'
 import { reconcileStaleAlerts } from '../ai/alertReconcile.js'
@@ -2161,12 +2161,16 @@ export function saveStoryboardDocument(episodeId, { storyboardScenes: incomingSt
           })
         }
 
+        // 衔接声明归一（2026-12-27 读写贯通）：此前 transitionIn 进了指纹与前端回传，却漏在所有 SQL 列清单外导致全库恒空。
+        const transitionInValue = shot.transitionIn !== undefined || shot.transition_in !== undefined
+          ? normalizeTransitionValue(shot.transitionIn ?? shot.transition_in) : ''
+        const transitionOutValue = String(shot.transitionOut ?? shot.transition_out ?? '').trim()
         if (shotId == null) {
           const r = execute(
-            `INSERT INTO shots (storyboard_scene_id, segment_id, shot_number, duration, description, characters, scene_assets, prop_assets, frame_url, video_url, video_generated, shot_type, start_time, end_time, action_note, sound_effects, dialogue, camera_movement, overall_soundscape, non_diegetic_music, final_frame, is_combat, camera_angle, purpose, goal, emotion_tone, emotion_anchor, shot_role, info_points, world_state_in, world_state_out, field_sources_json, character_ids_json, scene_ids_json, prop_ids_json, asset_states_json, script_span, final_state_json, action_intent_json, shot_fact_bindings_json, shot_relations_json, character_presence_json, human_voice)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            `INSERT INTO shots (storyboard_scene_id, segment_id, shot_number, duration, description, characters, scene_assets, prop_assets, frame_url, video_url, video_generated, shot_type, start_time, end_time, action_note, sound_effects, dialogue, camera_movement, overall_soundscape, non_diegetic_music, final_frame, is_combat, camera_angle, purpose, goal, emotion_tone, emotion_anchor, shot_role, info_points, world_state_in, world_state_out, field_sources_json, character_ids_json, scene_ids_json, prop_ids_json, asset_states_json, script_span, final_state_json, action_intent_json, shot_fact_bindings_json, shot_relations_json, character_presence_json, human_voice, transition_in, transition_out)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             [sceneId, segIdForFlatShot[shi] ?? null, shotNumber, ...fields, camAngle || '', ...narrativeFields, fieldSourcesValue, ...assetIdsJson, propStatesResolved.json || '', scriptSpanValue, String(shot.finalStateJson ?? shot.final_state_json ?? ''), actionIntentValue,
-              semanticJson(shot.factBindings), semanticJson(shot.relations), semanticJson(shot.characterPresence), String(shot.humanVoice || shot.human_voice || '')]
+              semanticJson(shot.factBindings), semanticJson(shot.relations), semanticJson(shot.characterPresence), String(shot.humanVoice || shot.human_voice || ''), transitionInValue, transitionOutValue]
           )
           const newShotId = r.lastInsertRowid
           execute('UPDATE shots SET shot_uid = ? WHERE id = ?', [ensureShotUid(incomingShotUid), newShotId])
@@ -2198,9 +2202,9 @@ export function saveStoryboardDocument(episodeId, { storyboardScenes: incomingSt
           }
             withShotVersionSnapshot(shotId, episodeId, 'save_overwrite', 'save', () => {
               execute(
-                `UPDATE shots SET segment_id=?, duration=?, description=?, characters=?, scene_assets=?, prop_assets=?, frame_url=?, video_url=?, video_generated=?, shot_type=?, start_time=?, end_time=?, action_note=?, sound_effects=?, dialogue=?, camera_movement=?, overall_soundscape=COALESCE(NULLIF(?, ''), overall_soundscape), non_diegetic_music=COALESCE(?, non_diegetic_music), final_frame=?, is_combat=COALESCE(?, is_combat), camera_angle=COALESCE(?, camera_angle), purpose=COALESCE(?, purpose), goal=COALESCE(?, goal), emotion_tone=COALESCE(?, emotion_tone), emotion_anchor=COALESCE(?, emotion_anchor), shot_role=COALESCE(?, shot_role), info_points=COALESCE(?, info_points), world_state_in=COALESCE(?, world_state_in), world_state_out=COALESCE(?, world_state_out), blocking_plan=?, frame_url2=?, continuity_url=?, keyframe_url=COALESCE(NULLIF(?, ''), keyframe_url), field_sources_json=?, character_ids_json=?, scene_ids_json=?, prop_ids_json=?, asset_states_json=COALESCE(?, asset_states_json), script_span=COALESCE(NULLIF(?, ''), script_span), final_state_json=COALESCE(?, final_state_json), action_intent_json=COALESCE(NULLIF(?, ''), action_intent_json), shot_fact_bindings_json=COALESCE(?, shot_fact_bindings_json), shot_relations_json=COALESCE(?, shot_relations_json), character_presence_json=COALESCE(?, character_presence_json), human_voice=COALESCE(?, human_voice) WHERE id=?`,
+                `UPDATE shots SET segment_id=?, duration=?, description=?, characters=?, scene_assets=?, prop_assets=?, frame_url=?, video_url=?, video_generated=?, shot_type=?, start_time=?, end_time=?, action_note=?, sound_effects=?, dialogue=?, camera_movement=?, overall_soundscape=COALESCE(NULLIF(?, ''), overall_soundscape), non_diegetic_music=COALESCE(?, non_diegetic_music), final_frame=?, is_combat=COALESCE(?, is_combat), camera_angle=COALESCE(?, camera_angle), purpose=COALESCE(?, purpose), goal=COALESCE(?, goal), emotion_tone=COALESCE(?, emotion_tone), emotion_anchor=COALESCE(?, emotion_anchor), shot_role=COALESCE(?, shot_role), info_points=COALESCE(?, info_points), world_state_in=COALESCE(?, world_state_in), world_state_out=COALESCE(?, world_state_out), blocking_plan=?, frame_url2=?, continuity_url=?, keyframe_url=COALESCE(NULLIF(?, ''), keyframe_url), field_sources_json=?, character_ids_json=?, scene_ids_json=?, prop_ids_json=?, asset_states_json=COALESCE(?, asset_states_json), script_span=COALESCE(NULLIF(?, ''), script_span), final_state_json=COALESCE(?, final_state_json), action_intent_json=COALESCE(NULLIF(?, ''), action_intent_json), shot_fact_bindings_json=COALESCE(?, shot_fact_bindings_json), shot_relations_json=COALESCE(?, shot_relations_json), character_presence_json=COALESCE(?, character_presence_json), human_voice=COALESCE(?, human_voice), transition_in=?, transition_out=? WHERE id=?`,
                 [segIdForFlatShot[shi] ?? null, ...fields, camAngle, ...narrativeFields, planValue, frameUrl2Value, continuityUrlValue, keyframeUrlValue, fieldSourcesValue, ...assetIdsJson, propStatesResolved.json, scriptSpanValue, shot.finalStateJson ?? shot.final_state_json ?? null, actionIntentValue,
-                  semanticJson(shot.factBindings), semanticJson(shot.relations), semanticJson(shot.characterPresence), shot.humanVoice || shot.human_voice || null, shotId]
+                  semanticJson(shot.factBindings), semanticJson(shot.relations), semanticJson(shot.characterPresence), shot.humanVoice || shot.human_voice || null, transitionInValue, transitionOutValue, shotId]
               )
               applyShotMetadataUpdate(shotId, shot)
               persistShotStateFields(shotId, shot, prevRow)
@@ -3284,6 +3288,9 @@ router.put('/:id/shots/:shotId', (req, res) => {
         shot_fact_bindings_json = COALESCE(?, shot_fact_bindings_json),
         shot_relations_json = COALESCE(?, shot_relations_json),
         character_presence_json = COALESCE(?, character_presence_json),
+        transition_in = COALESCE(?, transition_in),
+        transition_out = COALESCE(?, transition_out),
+        asset_states_json = COALESCE(?, asset_states_json),
         field_sources_json = ?
       WHERE id = ?`,
       [frame_url, frame_url2, video_url, video_generated, description, derivedTiming?.duration ?? duration,
@@ -3300,6 +3307,15 @@ router.put('/:id/shots/:shotId', (req, res) => {
         semanticValues.factBindings,
         semanticValues.relations,
         semanticValues.characterPresence,
+        (req.body.transitionIn ?? req.body.transition_in) !== undefined ? normalizeTransitionValue(req.body.transitionIn ?? req.body.transition_in) : null,
+        (req.body.transitionOut ?? req.body.transition_out) !== undefined ? String(req.body.transitionOut ?? req.body.transition_out).trim() : null,
+        (() => {
+          const psInput = req.body.propStates ?? req.body.prop_states
+          if (psInput === undefined || psInput === null) return null
+          const pr = resolveShotPropStates(Number(req.params.id), psInput)
+          if (pr.dropped.length) recordAlert({ level: 'warn', source: 'propStateUnresolved', episodeId: Number(req.params.id), shotNumber: stateExisting.shot_number || '', message: `镜 ${stateExisting.shot_number} 的道具状态标注未匹配（已忽略）：${pr.dropped.map((d) => `${d.name}→${d.key}`).join('、')}` })
+          return pr.json
+        })(),
         manualFieldSources,
         req.params.shotId,
       ]
@@ -3747,7 +3763,8 @@ router.post('/:id/shots/:shotId/regenerate', async (req, res) => {
          character_presence_json = COALESCE(?, character_presence_json),
          human_voice = ?,
          non_diegetic_music = COALESCE(?, non_diegetic_music),
-         timing_plan_json = COALESCE(?, timing_plan_json)
+         timing_plan_json = COALESCE(?, timing_plan_json),
+         transition_in = COALESCE(?, transition_in)
        WHERE id = ?`,
       [
         shot.description || '', shot.shotType || '', shot.cameraMovement || '',
@@ -3767,7 +3784,7 @@ router.post('/:id/shots/:shotId/regenerate', async (req, res) => {
         dialogueList?.length ? serializeDialogue(dialogueList) : null,
         JSON.stringify(shot.characters || []), JSON.stringify(shot.sceneAssets || []), JSON.stringify(shot.propAssets || []), aiFieldSources,
         JSON.stringify(regenAssetIds.charIds), JSON.stringify(regenAssetIds.sceneIds), JSON.stringify(regenAssetIds.propIds),
-        regenPropStates.json || null,
+        (regenPropStatesInput !== undefined && regenPropStatesInput !== null) ? (regenPropStates.json ?? '') : null,
         String(shot.scriptSpan || shot.script_span || '').trim(),
         // P1 第一刀：finalState 结构化末帧（regenerateShot 渲染产出；无结构 = ''，旧链路语义）
         String(shot.final_state_json ?? shot.finalStateJson ?? ''),
@@ -3783,6 +3800,7 @@ router.post('/:id/shots/:shotId/regenerate', async (req, res) => {
         // 非剧情配乐允许显式清空（契约要求恒空；与整本保存同口径，undefined→null 保旧）。
         shot.nonDiegeticMusic !== undefined ? String(shot.nonDiegeticMusic || '') : (shot.non_diegetic_music !== undefined ? String(shot.non_diegetic_music || '') : null),
         shot.timingPlan ? JSON.stringify(shot.timingPlan) : null,
+        shot.transitionIn !== undefined || shot.transition_in !== undefined ? normalizeTransitionValue(shot.transitionIn ?? shot.transition_in) : null,
         req.params.shotId,
       ]
     )

@@ -663,116 +663,108 @@ export function shotTranslatorPromptVersion() {
 const WORLD_STATE_ONLY_PROMPT = `你是 AI 视频 prompt 翻译专家，把中文分镜的「开场状态/收尾状态」翻译成英文。
 
 这两句分别是本镜 0.00s 首帧与结束帧的构图硬约束：谁在画面哪个位置、什么姿态、面向哪边、
-谁驮着谁、谁抱着谁、手持什么道具。
+手持什么道具、道具（如箱/盖/器物）处于什么开合/放置状态。
 
 【规则】
-1. **逐字忠实**：一个位置关系、姿态、朝向、道具状态都不许省略、合并或改写。
-   原文说「停步」就是 stopped walking，不许简化成 paused；原文说「面向画面深处」就必须
-   落在 facing 短语里，不许漏译成中英混排。**例外**：画外条目按规则 7 整条不译，不计入省略。
-2. 输出 30-80 英文词/句，用 "X is at ... facing ..." 的直陈句式。${POSTURE_STATE_RULE}${FACING_VIEW_RULE}
-3. 角色名/场景名/道具名等资产名保留中文原样（如 "角色中文名 is at frame center"），不得译成英文泛称；其余必须是纯英文。
+1. **逐字忠实**：一个位置关系、姿态、朝向、道具开合/持握状态都不许省略、合并或改写。
+   原文说「停步」就是 stopped walking，不许简化成 paused；原文说「棺盖微启/已推开一条缝」必须
+   明确译出 lid ajar / lid pushed open a gap，不许简化成 seam（接缝）或 lid closed（闭合）。
+   **例外**：画外条目按规则 7 整条不译，不计入省略。
+2. 输出简洁直陈句，用 "X is at ... facing ..." 句式，完整保留每条物理状态。支持以下枚举/状态词条原样保留：${POSTURE_STATE_RULE}${FACING_VIEW_RULE}
+3. 角色/场景/道具等资产名**一律使用用户消息【专名映射】给出的英文名**（格式 zh = en），
+   不得在英文句里保留中文资产名；其余正文必须全部是纯英文。
 4. 原文为空的字段返回空字符串。
-5. **否定约束强化措辞**：否定性可见约束改写成「正面可验证物理状态 + 否定兜底」双句（如「爪尖收拢不可见」→「claws fully sheathed and retracted deep within the fur, zero visible claws, no claw tips protruding anywhere」），禁止孤立直译 not visible / invisible。当该特征已画在角色参考图上、纯否定压不过参考图时，引入与场景自洽的遮挡物作正面物理状态（如爪子没入茂密草丛、被草叶完全覆盖）。
-6. **光照与遮蔽措辞纪律**：光照只写方向、色温与明暗对比，禁止 beam / rays of light / light shaft / glowing 等具象光效名词；被雾/黑暗遮蔽的区域必须保持遮蔽物在场，禁止 bottomless shaft / void of absolute darkness 等裸露空洞写法。
+5. **否定约束强化措辞**：否定性可见约束改写成正面可验证物理状态（如「不可见」→明确写出可见的物理部位与遮蔽状态），
+   禁止孤立直译 not visible / invisible / no ...（H3 cfg=1 下否定词会被当作正向目标渲染）。
+6. **光照与遮蔽措辞纪律**：光照只写方向、色温与明暗对比，禁止 beam / rays of light / light shaft / glowing 等具象光效名词；
+   被雾/黑暗遮蔽的区域必须保持遮蔽物在场，禁止 bottomless shaft / void of absolute darkness 等裸露空洞写法。
 7. ${OFFSCREEN_ENTRY_RULE('状态文本')}
 8. 只输出 JSON，不要任何其他文字。`
 
 export async function translateWorldStateOnly(zhIn = '', zhOut = '', ctx = {}) {
-  // 2026-10-14 修复：下方 usageContext 引用 shot.episode_id，但 shot 从未从 ctx 绑定——
-  // 每调用即抛 ReferenceError（全库编译回归实测 13 镜命中「首尾状态独立翻译失败（shot is not
-  // defined）」），独立补齐通道 100% 死亡。从 ctx 绑定 shot，恢复 2026-09-27 的设计行为。
-  const { characterNames = [], sceneNames = [], shot = null } = ctx
+  const { characterNames = [], sceneNames = [], propNames = [], shot = null } = ctx
+  // 专名映射统一为 Map（zh → en）：兼容调用方传 Map / 普通对象 / 仅给中英文名数组三种形态。
+  const map = new Map()
+  if (ctx.nameMap instanceof Map) {
+    for (const [k, v] of ctx.nameMap.entries()) if (k && v) map.set(String(k), String(v))
+  } else if (ctx.nameMap && typeof ctx.nameMap === 'object') {
+    for (const [k, v] of Object.entries(ctx.nameMap)) if (k && v) map.set(String(k), String(v))
+  }
   const srcIn = String(zhIn || '').replace(/@/g, '').trim()
   const srcOut = String(zhOut || '').replace(/@/g, '').trim()
   if (!srcIn && !srcOut) return { world_state_en: '', world_state_end_en: '', failed: false }
 
-  const nameList = [...characterNames, ...sceneNames].filter(Boolean).map((n) => `- ${n}`).join('\n')
+  const mapLines = [...map.entries()]
+    .filter(([zh, en]) => (zhIn.includes(zh) || zhOut.includes(zh)) || map.size <= 30)
+    .map(([zh, en]) => `- ${zh} = ${en}`)
   const messages = [
     { role: 'system', content: WORLD_STATE_ONLY_PROMPT },
     {
       role: 'user',
-      content: `资产名（角色/场景/道具，保留中文原文不翻译）：
-${nameList || '（无）'}
-
-开场状态（0.00s 首帧硬约束，按规则 1 逐字忠实翻译）：${srcIn || '（空）'}
-收尾状态（本镜结束时必须成立，按规则 1 逐字忠实翻译）：${srcOut || '（空）'}
-
-输出 JSON：{"world_state_en": "...", "world_state_end_en": "..."}`,
+      content: [
+        '专名映射（英文句中必须严格使用右侧英文名，禁止出现左侧中文名）：',
+        mapLines.length ? mapLines.join('\n') : '（未提供映射，请自行将资产名译为规范英文）',
+        '',
+        `开场状态（0.00s 首帧硬约束，按规则 1 逐字忠实翻译）：${srcIn || '（空）'}`,
+        `收尾状态（本镜结束时必须成立，按规则 1 逐字忠实翻译）：${srcOut || '（空）'}`,
+        '',
+        '输出 JSON：{"world_state_en": "...", "world_state_end_en": "..."}',
+      ].join('\n'),
     },
   ]
 
-  const NAME_SAFE = new Set([...characterNames, ...sceneNames].filter(Boolean))
-  const hasLeakedChinese = (s) => {
-    if (!s) return false
-    let probe = s
-    for (const n of NAME_SAFE) probe = probe.split(n).join('')
-    return CJK_DIRTY_RE.test(probe)
+  // 清洗输出：先把所有已知中文资产名替换为英文，再判残余 CJK（修复旧版 NAME_SAFE 不含道具名、
+  // 模型保留中文道具名即被判泄漏中文并两次重试失败的缺陷）。
+  const sanitize = (s) => {
+    const mapped = applyAssetNameMap(String(s || '').trim(), map).text
+      .replace(/@(?=[A-Za-z])/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+    return mapped
   }
+  const hasResidualCjk = (s) => CJK_DIRTY_RE.test(sanitize(s))
 
-  // 输出上限策略与 translateShotFields 一致（2026-10-01 实测 + Google 官方文档）：首次尝试不设上限。
-  // 旧硬编码 700 必炸——Google 官方明确 max_output_tokens 含思考 token
-  //（ai.google.dev/gemini-api/docs/thinking），且 Gemini 3 Flash 不支持关闭思考：
-  // 实测 700 上限时思考吃掉 ~590 token，可见译文仅 106 字符即被截断（finish_reason=length）；
-  // 不设上限时完整输出仅需 ~390 token，finish_reason=stop。
-  // 仅当服务商对缺省请求强加小上限（finish_reason=length）时，用显式兜底预算重试一次。
-  //（预算来源见下方 fallbackBudget 注释）。
-  // 兜底预算与主翻译共用 config.translation.maxTokens（默认 6000）——模型可切换，
-  // 预算不单独硬编码（旧值 2000 是按单次实测拍的；实测完整首尾翻译 ~390 token），
-  // 6000 对任何当前可配模型都有充足余量。
   const fallbackBudget = Math.max(500, Number(config.translation?.maxTokens) || 6000)
   let truncated = false
+  let lastReason = ''
   for (let attempt = 0; attempt < 2; attempt++) {
-    // 两次尝试之间退避（2026-10-29）：与主翻译同口径，避免瞬态抖动连续命中两次。
-    if (attempt > 0) await new Promise((r) => setTimeout(r, 1200 + Math.floor(Math.random() * 600)))
+    if (attempt > 0) await new Promise((r) => setTimeout(r, 1000))
     try {
       const maxTokens = attempt === 0 ? null : fallbackBudget
       const msgs = attempt === 0
         ? messages
         : truncated
-          ? [
-              messages[0],
-              { role: 'assistant', content: '（上一次输出被长度上限截断，请直接输出完整 JSON 本体，不要解释文字或 markdown 围栏）' },
-              { ...messages[1], content: messages[1].content + '\n\n【重要】直接输出 JSON 本体，不要任何解释、前言或 markdown 围栏。' },
-            ]
-          : [
-              messages[0],
-              { role: 'assistant', content: '（上一次输出含中文，请重新输出纯英文 JSON）' },
-              { ...messages[1], content: messages[1].content + '\n\n【重要】除资产名（角色/场景/道具，保留中文原文）外不得出现任何中文字符。' },
-            ]
+          ? [messages[0], { ...messages[1], content: messages[1].content + '\n\n【重要】直接输出完整 JSON 本体，不要解释或 markdown 围栏。' }]
+          : [messages[0], { ...messages[1], content: messages[1].content + '\n\n【重要】上一次仍含中文，请把句中所有中文词（含道具名）全部改为专名映射表中的英文名后重新输出纯英文 JSON。' }]
       const { text, finishReason } = await chatCompletion(msgs, {
-        temperature: 0.3,
+        temperature: 0.2,
         maxTokens,
         responseFormat: { type: 'json_object' },
+        disableThinking: true,
         timeoutMs: config.timeouts.llm.repair,
         usageContext: { task: 'h3-worldstate-translate', episodeId: shot?.episode_id ?? null },
         returnMeta: true,
       })
       if (finishReason === 'length' || finishReason === 'max_tokens') {
         truncated = true
-        console.warn(`[h3PromptTranslator] 首尾状态翻译输出被截断（${attempt === 0 ? '未设上限，疑为服务商默认上限所致' : `兜底预算 ${fallbackBudget} 仍不足`}），${attempt === 0 ? `改用显式预算 ${fallbackBudget} 重试` : '已达重试上限'}`)
+        lastReason = '首尾状态翻译输出被长度上限截断'
         continue
       }
       truncated = false
-      // 与 translateShotFields 同款兜底：部分模型无视 json_object，返回 Markdown+JSON 混合体。
       const parsed = extractJsonFromText(text)
       if (!parsed) throw new Error('无法从模型输出中提取有效 JSON')
       const result = {
-        world_state_en: String(parsed.world_state_en || '').trim(),
-        world_state_end_en: String(parsed.world_state_end_en || '').trim(),
+        world_state_en: sanitize(parsed.world_state_en),
+        world_state_end_en: sanitize(parsed.world_state_end_en),
         failed: false,
       }
-      if (!hasLeakedChinese(result.world_state_en) && !hasLeakedChinese(result.world_state_end_en)) return result
-      if (attempt === 1) return { ...result, failed: true, reason: '首尾状态翻译两次仍含中文' }
+      if (!CJK_DIRTY_RE.test(result.world_state_en) && !CJK_DIRTY_RE.test(result.world_state_end_en)) return result
+      lastReason = '首尾状态翻译清洗后仍含未映射中文'
     } catch (e) {
-      if (attempt === 1) return { world_state_en: '', world_state_end_en: '', failed: true, reason: e?.message || String(e) }
+      lastReason = String(e?.message || e).slice(0, 200)
     }
   }
-  return {
-    world_state_en: '',
-    world_state_end_en: '',
-    failed: true,
-    reason: truncated ? `首尾状态翻译输出两次被长度上限截断（兜底预算 ${fallbackBudget} token 不足）` : '首尾状态翻译两次尝试均失败',
-  }
+  return { world_state_en: '', world_state_end_en: '', failed: true, reason: lastReason || '首尾状态翻译两次尝试均失败' }
 }
 
 // 段首公共环境/光照只翻一次。这里不用整镜翻译器（它还会带资产、表演与十字段约束），

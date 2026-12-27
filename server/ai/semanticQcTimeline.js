@@ -15,12 +15,115 @@ export function videoDurationFromLog(log) {
 }
 
 // 只用与声明一一对应的画面突变做归镜。额外闪光、相邻切点竞争同一帧等情形需要复核。
-export function matchRenderedCuts(declared, detected) {
-  if (!declared.length || detected.length !== declared.length) return null
-  if (!detected.every((t, i) => Number.isFinite(t) && t > (detected[i - 1] ?? 0))) return null
-  if (detected.some((t, i) => Math.abs(t - declared[i]) > CUT_TOLERANCE_SECONDS
-    || declared.some((want, j) => j !== i && Math.abs(t - want) <= CUT_TOLERANCE_SECONDS))) return null
+// 一对一保序单调匹配（动态规划）：每个声明切点最多对应一个实测切点，每个实测切点最多服务一个声明切点。
+// 替代旧的「各声明切点独立找 nearest」——旧算法会把 2.4 和 3.6 同时配给 2.54、8.25 和 12.65 同时配给 8.75，
+// 算出一对多的 -3.9s 假超差。代价设计：合法配对代价 = |偏差|（≤tolerance），跳过任一方罚 2*tolerance，
+// 因此任何容差内可配的对都优于拆成两次跳过，且绝不会为凑数强配超差点。
+export function alignDeclaredCuts(declared, detected, { tolerance = CUT_TOLERANCE_SECONDS } = {}) {
+  const dec = (Array.isArray(declared) ? declared : []).map(Number)
+  const det = [...(Array.isArray(detected) ? detected : [])].map(Number).filter(Number.isFinite).sort((a, b) => a - b)
+  const n = dec.length, m = det.length
+  const skipCost = tolerance * 2
+  const NEG = Number.POSITIVE_INFINITY
+  const dp = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(NEG))
+  const from = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(null))
+  dp[0][0] = 0
+  for (let i = 0; i <= n; i++) {
+    for (let j = 0; j <= m; j++) {
+      if (dp[i][j] === NEG) continue
+      const base = dp[i][j]
+      if (i < n && base + skipCost < dp[i + 1][j]) { dp[i + 1][j] = base + skipCost; from[i + 1][j] = [i, j, 'skipD'] }
+      if (j < m && base + skipCost < dp[i][j + 1]) { dp[i][j + 1] = base + skipCost; from[i][j + 1] = [i, j, 'skipT'] }
+      if (i < n && j < m) {
+        const d = Math.abs(det[j] - dec[i])
+        if (d <= tolerance && base + d < dp[i + 1][j + 1]) { dp[i + 1][j + 1] = base + d; from[i + 1][j + 1] = [i, j, 'pair'] }
+      }
+    }
+  }
+  const pairs = []
+  const unmatchedD = new Set(dec.map((_, i) => i))
+  const unmatchedT = new Set(det.map((_, j) => j))
+  let i = n, j = m
+  while (i > 0 || j > 0) {
+    const step = from[i]?.[j]
+    if (!step) break
+    const [pi, pj, kind] = step
+    if (kind === 'pair') {
+      const cut = dec[pi], nearest = det[pj]
+      pairs.push({ declaredIndex: pi, detectedIndex: pj, cut, nearest, deviation: Math.round((nearest - cut) * 1000) / 1000 })
+      unmatchedD.delete(pi)
+      unmatchedT.delete(pj)
+    }
+    i = pi; j = pj
+  }
+  pairs.reverse()
+  return {
+    pairs,
+    unmatchedDeclared: [...unmatchedD].sort((a, b) => a - b).map((k) => ({ declaredIndex: k, cut: dec[k] })),
+    unmatchedDetected: [...unmatchedT].sort((a, b) => a - b).map((k) => det[k]),
+  }
+}
+
+export function matchRenderedCuts(declared, detected, { tolerance = CUT_TOLERANCE_SECONDS } = {}) {
+  if (!Array.isArray(declared) || !declared.length || !Array.isArray(detected)) return null
+  if (detected.length !== declared.length) return null
+  if (!detected.every((t, i) => Number.isFinite(t) && t > (detected[i - 1] ?? -Infinity) && t > 0)) return null
+  const aligned = alignDeclaredCuts(declared, detected, { tolerance })
+  if (aligned.pairs.length !== declared.length || aligned.unmatchedDeclared.length || aligned.unmatchedDetected.length) return null
+  if (aligned.pairs.some((p) => Math.abs(p.nearest - p.cut) > tolerance)) return null
   return [...detected]
+}
+
+// 部分切点未检出时的兜底时间轴：已一对一配对的切点用实测时刻，未配对切点在前后实测锚点之间按声明比例插值。
+// 区间边界为插值的镜标记 confident:false——供语义/身份质检只对有把握的区间做逐镜判定，不整段连坐 skip。
+export function buildBestEffortRenderedTimeline(shots, declared, detected, duration, { tolerance = CUT_TOLERANCE_SECONDS, minGap = 0.1 } = {}) {
+  if (!(duration > 0) || !Array.isArray(shots) || !shots.length || shots.some((s) => !(Number(s?.duration) > 0))) {
+    return { timeline: null, renderedCuts: null, matchedCount: 0, unmatchedCuts: [] }
+  }
+  const rows = [...shots].sort((a, b) => Number(a.start_time ?? a.startTime) - Number(b.start_time ?? b.startTime))
+  const k = rows.length
+  if (k === 1) return { timeline: [{ shot: rows[0], start: 0, end: duration, plannedDuration: Number(rows[0].duration), confident: true }], renderedCuts: [], matchedCount: 0, unmatchedCuts: [] }
+  const decl = Array.isArray(declared) && declared.length === k - 1
+    ? declared.map(Number)
+    : (() => { let a = 0; const out = []; for (let i = 0; i < k - 1; i++) { a += Number(rows[i].duration); out.push(a) } return out })()
+  const det = Array.isArray(detected) ? detected : []
+  const aligned = alignDeclaredCuts(decl, det, { tolerance })
+  const byIdx = new Map(aligned.pairs.map((p) => [p.declaredIndex, p.nearest]))
+  const anchors = [{ idx: -1, decl: 0, real: 0 }, ...aligned.pairs.map((p) => ({ idx: p.declaredIndex, decl: p.cut, real: p.nearest })), { idx: k - 1, decl: decl[k - 2] + Number(rows[k - 2]?.duration || 0), real: duration }]
+  const gap = Math.max(0.04, Math.min(Number(minGap) || 0.1, duration / (k * 4)))
+  const cuts = new Array(k - 1).fill(0)
+  const isMatched = Array.from({ length: k - 1 }, (_, idx) => byIdx.has(idx))
+  for (let a = 0; a < anchors.length - 1; a++) {
+    const L = anchors[a], R = anchors[a + 1]
+    const spanDecl = Math.max(0.001, R.decl - L.decl)
+    for (let idx = L.idx + 1; idx < R.idx; idx++) {
+      const t = L.real + ((decl[idx] - L.decl) / spanDecl) * (R.real - L.real)
+      cuts[idx] = Math.round(t * 1000) / 1000
+    }
+  }
+  // 前向 + 后向松弛保证严格递增且落在 (0, duration)
+  for (let idx = 0; idx < k - 1; idx++) {
+    const lo = (idx > 0 ? cuts[idx - 1] : 0) + gap
+    if (cuts[idx] < lo) cuts[idx] = Math.round(lo * 1000) / 1000
+  }
+  for (let idx = k - 2; idx >= 0; idx--) {
+    const hi = (idx < k - 2 ? cuts[idx + 1] : duration) - gap
+    if (cuts[idx] > hi) cuts[idx] = Math.round(hi * 1000) / 1000
+  }
+  if (cuts.some((t, idx) => !(t > 0 && t < duration && (idx === 0 || t > cuts[idx - 1])))) {
+    return { timeline: null, renderedCuts: null, matchedCount: aligned.pairs.length, unmatchedCuts: aligned.unmatchedDeclared.map((u) => u.cut) }
+  }
+  const timeline = rows.map((shot, i) => {
+    const leftOk = i === 0 || isMatched[i - 1]
+    const rightOk = i === k - 1 || isMatched[i]
+    return { shot, start: i === 0 ? 0 : cuts[i - 1], end: i === k - 1 ? duration : cuts[i], plannedDuration: Number(shot.duration), confident: leftOk && rightOk }
+  })
+  return {
+    timeline,
+    renderedCuts: aligned.pairs.length === k - 1 ? [...cuts] : null,
+    matchedCount: aligned.pairs.length,
+    unmatchedCuts: aligned.unmatchedDeclared.map((u) => u.cut),
+  }
 }
 
 export function buildRenderedTimeline(shots, renderedCuts, duration) {

@@ -1,3 +1,42 @@
+# 断点记录（已完成收尾）：2026-12-27 P0+P1+P2 视频质量与编译/排期/合成链路根治
+
+## 当前状态（2026-12-27 12:50 收尾）
+- 上轮（凌晨 01:08–01:32）落盘改动 + 本轮收尾已完成；改前备份 `server/generated/code-backup-20261227-p0p1p2/`（30 个目标文件原样备份，generated 易失）。
+- 环境：git 仓库（基线 commit b69b2cc）；start.js 守护父进程 22572；后端最新重启：旧 PID 17116 → **32324**（vite 22840 未动），`/api/health` 200、`storyboard-stage-context`(ep55) 200。
+- 无在跑视频任务（video_jobs 仅 succeeded/failed/cancelled/interrupted）。
+
+## 已落地（本轮核对，P0/P1 主体 + P2 大部分）
+- [x] P0 编译源文保真：停 prepareSegmentShotSource 词表剪句 / 停 filterNovelEnglishFacts 对 Starts/End 删句 / SOURCE_LIGHTING_RE 目光误中已修；`stripCarriedFraming` 已无调用方，整函数从 worldStateCarry.js 删除（本轮）。
+- [x] P0 CJK 过滤顺序 + 独立兜底：worldState 兜底 prompt 加专名/正向措辞规则；兜底结果经 cleanStateTranslationEn + salvageStateEn 挽救；无中文资产名误杀。
+- [x] P0 worldstate-out 假告警：final_frame_en 译出即不再误报 worldstate-out-lost；preFilter 捕获修正（rawWorldStateInText）。
+- [x] P0 切点一对一单调匹配 `alignDeclaredCuts` / `buildBestEffortRenderedTimeline`（插值区段 confident:false）；身份/语义质检在有高置信区间时继续审帧；cutPointGate 改 scdet（阈值 8）+ 毫秒累计口径。
+- [x] P0 QC degraded 优先、合成门 QUALITY_GATE_SOURCES 扩到 7 源（含 identityQc/cutPointGate/prompt-degrade/continuityBreak）。
+- [x] P0 合成：targetFrames/24 exactDur 帧对齐、PTS 不变式验收（>4ms 帧间隔落 compose-qc）、接缝微淡变、x264 preset 配置化、硬切/叠化决策同源（decideSeamDissolve）。
+- [x] P1 三相枚举：计划层 transitionIn 必填（缺省硬切）+ 归一值可回解析（本轮补 TECHNIQUE_BY_TERM 登记 label）；creative 提示词支持 propStates/characterPresence/relations；三条生产路径 + 白名单落库；propStates 状态机（显式默认态可合回）；UI 编辑弹窗新增 transitionIn 下拉与 propStates 选择器（本轮）。
+- [x] P1 道具状态句/跃迁保持句/effective 区间兜底；跨段尾帧紧邻配对 + 承接串行依赖；canInheritWorldState 改「同场景 + 声明承接」；occluded_by 枚举 + renderRelationsEn 渲染 + 局部/遮挡参考图声明层分流。
+- [x] P2 台词与主动作并行（dialogueLeadInSeconds=0.2）+ renderTimingPlan 扫描合并（不重叠区间）；接缝音频锁长微淡变；silentGap 滑动 RMS 窗（本轮补 ffmpeg.detectSilencesRms，消费 composeSilenceRmsWindowSec/ThresholdDb，失败回退 silencedetect）。
+- [x] P2 本轮补机检：QG_PHYSICAL_NEGATION_WORDING（否定式物理措辞正向化提示）、QG_CAMERA_MOVEMENT_STATIC_CONFLICT（运镜声明移动但文字写强静止词；句级判据只认说人/说画面，避开景物误报）。quantGuardrails 头部清单 82 → 84 项。
+
+## 未做 / 待定义（不硬造）
+- [x] P2「最小可控镜长规划消解」：用户 2026-12-27 拍板**不拉长**——不做任何改动（关闭）。
+- [x] P2「收尾声景正向句」：用户 2026-12-27 拍板要，**只有整集最后一段才收声**（口径经用户二次确认）。已落地：`compileShot.js` 常量 `CLOSING_SOUND_SETTLE_EN`（"By the final frame, the sound settles into quiet stillness."，正向措辞）+ `containsEpisodeTailShot(episodeId, shotIds)`（查该集 `start_time` 最大、同值取 id 大的最后一镜，判断本组镜是否含它）；段路径与单镜路径都只在命中时写进 `overall_soundscape` 段（`allowCjk`/中文简报不写；ctxir/sixseg 不走 builtin 装配不受影响）。调用方必须带 `episode_id`（compileSegmentCard 与 generate-video 的 loadShot 都已带）。验证：ep55 最后一段（588）1 次、段 562/563 各 0 次；单镜最后一镜（4-20）1 次、镜 1-1 0 次；p0_verify 全过；后端重启 36164 → **17116**，health 200。
+- [x] P2「整数段时长与切点刻度一致」：库内 42 段实测 segment.duration == Σ镜时长 == start/end 跨度（0 不一致）；编译层已 ceil 整数秒 + 毫秒累计同源，无需改代码。
+- 说明：partial/occluded 参考图只做了「声明只供材质」防护（p1bc）；未做参考图真移除（会改槽位编号体系，需单独设计），未消费的 partialCharRefPolicy 配置键已删。
+
+## 验证记录（2026-12-27 收尾）
+- node --check：ffmpeg/postHooks/quantGuardrails/generate-post/config/compileShot/doubao/worldStateCarry 全过。
+- generated/p0_verify.mjs：ALL P0 OFFLINE CHECKS PASSED（段 562/563 编译 chars=11468/10652，degrades=[]）。
+- npm run build：通过（18.48s）。
+- silentGap RMS：video_qa_compose55/compose_audio.wav 实测检出 [9.55–10.5(0.95s), 14.8–16.05(1.25s)]，旧 silencedetect 同口径 0 条（中途小声响切断漏报，符合预期）。
+- quantGuardrails 单测：夹具命中两条新码；真实库 112 镜估命中 17 条（9 否定 + 8 运镜冲突）。
+- postHooks 归一往返：normalize 后 label 可再被 parseTransition 识别为 technique。
+- 过期脚本（改动前即因 11-22/12-26 契约变化失效，非本轮回归，未修）：verify-continuity-compilation.mjs（validateVideoSemantics 不存在）、verify-storyboard-continuity.mjs（englishSourceFp 已删）、verify-storyboard-director.mjs（夹具无 blockingPlan/lens，新导演契约不过）、verify-storyboard-presence-save.mjs（缺 fixture 参数）。
+- 本轮改动文件：server/ai/ffmpeg.js、server/routes/generate-post.js、server/config.js、server/ai/postHooks.js、server/ai/quantGuardrails.js、server/ai/worldStateCarry.js、server/ai/compileShot.js、src/constants/app.js、src/components/storyboard/ShotEditDialog.vue。
+- **补丁完整性审计（2026-12-27 14:10）**：逐个解析 `generated/patch-scripts/*.mjs` 的替换对核对目标文件——94 处中 61 处新文本原样在位；1 处「旧文本仍在」是我删 `partialCharRefPolicy` 后该配置块不再逐字一致（6 个新配置键均在位）；31 处旧新都不在=被后续脚本/本轮改动覆盖，抽查 9 个关键标记（一对一匹配注释、skippedUnaligned、auditedFrames、切点告警口径、alerts 去重、OCCLUSION_PART_EN、prevOnly、尾帧紧邻配对、config 新键）全部在位，无漏应用。
+- **本轮再清理**：`filterNovelEnglishFacts` 及其依赖（`englishFactTokens` / `ENGLISH_FACT_STOPWORDS` / `normalizeSourceClause` / `clauseBigrams` / `sourceClauseSimilarity`）——P0 停用剪句后零调用，已删；p0_verify 编译产物字数不变（11468/10652）；后端重启 17116 → 32324，health 200、stage-context 200。
+
+---
+
 # 断点记录（2026-12-25 分镜页三栏工作台正式重构 —— 已完成）
 
 ## 2026-12-26 续接：计划层时间计划治本（模型不再写事件表）—— 已完成：生产库重新提取落库 + 检查通过

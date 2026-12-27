@@ -37,7 +37,7 @@ import { TYPE_PROP } from './assetTypes.js'
 import { resolveState } from './assetState.js'
 import { resolvePropName } from './propNameMatch.js'
 import { parseIdArr } from './assetIds.js'
-import { parseSemanticArray, resolveCharacterVisibility, renderPresenceEntryEn } from './shotSemantics.js'
+import { parseSemanticArray, resolveCharacterVisibility, renderPresenceEntryEn, normalizeRelations, renderRelationsEn } from './shotSemantics.js'
 import {
   clean as cleanShared, pickEnglish, stripResidualCjk, resolveAssetName, truncateStyle,
   pickInjectableEnglish, cleanDesc, lowerFirst, resolveDesc, normalizeTone, stripLeadingShotSize,
@@ -84,7 +84,6 @@ export function hasPerformanceReactionSegment(goalZh) {
 // 弱否定观测词表：唯一事实源在 negationRules.js（2026-11-01 翻译出口闸/编译期观测/启动对账
 // 三方共用）。此处导入供本模块编译期扫描使用，并转出保持既有导入点（alertReconcile 等）兼容。
 import { WEAK_NEGATION_RE } from './negationRules.js'
-import { stripCarriedFraming } from './worldStateCarry.js'
 export { WEAK_NEGATION_RE }
 
 // 从 world_state 文本中抽取角色名：支持「@角色名」与「角色名：状态」两种排版。
@@ -623,6 +622,7 @@ export async function compileShotCard({ shot, shotId, params = {}, updateProgres
       stylePrompt: finalStyle, stylePromptEn: finalStyleEn, styleLabelEn: ctx.styleLabelEn, styleSlotEn: ctx.styleSlotEn,
       charRowsAll: ctx.charRowsAll, sceneRows: ctx.sceneRows, propRows: ctx.propRows,
       refs, audioRefs, isCombat, speakerIds, retryNote, combatNote,
+      propStatesByShot: collector.propStatesByShot, propStateTransitionsByShot: collector.propStateTransitionsByShot,
       continuationVideo: Boolean(continuationVideoSrc), extraNameMap: droppedNameMap,
       translate: async (translationShot, trOpts = {}) => {
         const r = await translateShotForCompile(translationShot, { ...trOpts, nameMap: episodeNameMap, episodeId: shot.episode_id })
@@ -988,6 +988,87 @@ export function createRefCollector({ episodeId, ctx, scopeLabel, maxVideoRefs = 
   const { charRowsAll, sceneRows, propRows, propTableNames, sceneTitles } = ctx
   const refs = []
   const propStatesByShot = new Map()
+  const propStateTransitionsByShot = new Map()
+  const ledgerSnapshotCache = new Map()
+  // 道具状态时序折叠（2026-12-27 状态机治本）：shots.asset_states_json 只存「显式状态声明/切换点」，
+  // 编译期按同场时间轴折叠出每镜当前生效 state_key（初始取 asset_states 默认行；一旦显式声明 opened，
+  // 后续镜头未声明合回前一直保持 opened；显式声明 intact 可合回默认态）。
+  // 跨段无缝继承：段 2 折叠时先并入同场位于段前的所有显式声明，段 1 的「开盖」自动延续进段 2 每一镜。
+  let cachedPropStateRows = null
+  const getPropStateRows = () => {
+    if (!config.assetState?.enabled) return []
+    if (cachedPropStateRows) return cachedPropStateRows
+    try {
+      cachedPropStateRows = query("SELECT asset_key, state_key, description_en, is_default FROM asset_states WHERE asset_type = 'prop'") || []
+    } catch { cachedPropStateRows = [] }
+    return cachedPropStateRows
+  }
+  const defaultPropStateKey = (rows) => (rows.find((r) => r.is_default === 1 || r.is_default === true) || rows[0])?.state_key || ''
+  const parsePropStateObj = (jsonText) => {
+    try {
+      const m = JSON.parse(String(jsonText || '') || '{}')
+      return m && typeof m === 'object' && m.prop && typeof m.prop === 'object' ? m.prop : {}
+    } catch { return {} }
+  }
+  const processedLocalStateRows = []
+  let localSeq = 0
+  const computeLedgerStatesForShot = (shot) => {
+    const rowsAll = getPropStateRows()
+    if (!rowsAll.length || !shot) return new Map()
+    const sceneId = shot.storyboard_scene_id
+    let priorDb = []
+    try {
+      priorDb = sceneId != null
+        ? query("SELECT id, start_time, asset_states_json FROM shots WHERE storyboard_scene_id = ? AND COALESCE(asset_states_json, '') != ''", [sceneId])
+        : []
+    } catch { priorDb = [] }
+    const curStart = Number(shot.start_time) || 0
+    const curId = Number(shot.id)
+    const beforeThis = (r) => {
+      const st = Number(r.start_time) || 0
+      if (st < curStart - 0.0005) return true
+      if (Math.abs(st - curStart) <= 0.0005 && Number.isFinite(curId) && Number(r.id) < curId) return true
+      return false
+    }
+    const dbIds = new Set(priorDb.map((r) => Number(r.id)))
+    const candidates = [
+      ...priorDb.filter(beforeThis).map((r, i) => ({ seq: i, start: Number(r.start_time) || 0, json: r.asset_states_json })),
+      ...processedLocalStateRows.filter((r) => !dbIds.has(Number(r.id)) && r.sceneId === sceneId && (r.start < curStart - 0.0005 || (Math.abs(r.start - curStart) <= 0.0005 && r.seq < localSeq))).map((r) => ({ seq: priorDb.length + r.seq, start: r.start, json: r.json })),
+    ].sort((a, b) => a.start - b.start || a.seq - b.seq)
+
+    const ledger = new Map()
+    const applyEntries = (jsonText) => {
+      const obj = parsePropStateObj(jsonText)
+      for (const [pn, kv] of Object.entries(obj)) {
+        const key = String((kv && typeof kv === 'object' ? kv.state : kv) ?? '').trim()
+        if (pn && key) ledger.set(pn, key)
+      }
+    }
+    for (const c of candidates) applyEntries(c.json)
+    const priorLedger = new Map(ledger)
+    applyEntries(shot.asset_states_json)
+    processedLocalStateRows.push({ id: shot.id, sceneId, start: curStart, seq: localSeq++, json: shot.asset_states_json })
+
+    const outMap = new Map()
+    const propRowsForState = (pn) => rowsAll.filter((r) => String(r.asset_key || '') === pn)
+    const touchedProps = new Set([
+      ...Object.keys(parsePropStateObj(shot.asset_states_json)),
+      ...[...ledger.keys()],
+    ])
+    for (const pn of touchedProps) {
+      const rows = propRowsForState(pn)
+      if (!rows.length) continue
+      const defKey = defaultPropStateKey(rows)
+      const key = ledger.get(pn) || defKey
+      const prevKey = priorLedger.get(pn) || defKey
+      const row = rows.find((r) => String(r.state_key || '').toLowerCase() === String(key).toLowerCase()) || rows.find((r) => r.state_key === defKey)
+      if (!row) continue
+      const stateEn = pickEnglishGuard(row.description_en) || stripCjkGuard(row.description_en)
+      if (!stateEn) continue
+      outMap.set(pn, { stateEn, transitioned: prevKey !== key })
+    }
+    return outMap
+  }
   const missing = []
   // 场景空间组（只读一次，纯 SELECT）。源必须是 scene_analysis.spatial_group——它是出图侧
   // 串行锁实际使用的源（generate-image.js:1149 → resolveSceneSpatialGroup → 读本表本列），
@@ -1390,10 +1471,17 @@ export function createRefCollector({ episodeId, ctx, scopeLabel, maxVideoRefs = 
           })
         }
         const st = propStateDescEn(shot, p.name, p.description_en)
-        // 单镜可使用该镜状态图。多镜共享一个道具参考，状态只绑定其声明镜头。
-        if (segmentProps && st.stateEn) {
+        // 本镜生效状态（时序折叠派生）每镜必写；首次调用本镜时惰性计算一次台账快照。
+        if (!ledgerSnapshotCache.has(shot.id)) ledgerSnapshotCache.set(shot.id, computeLedgerStatesForShot(shot))
+        const ledgerItem = ledgerSnapshotCache.get(shot.id)?.get(p.name)
+        const stateText = ledgerItem?.stateEn || st.stateEn || ''
+        if (stateText) {
           if (!propStatesByShot.has(shot.id)) propStatesByShot.set(shot.id, new Map())
-          propStatesByShot.get(shot.id).set(p.name, st.stateEn)
+          propStatesByShot.get(shot.id).set(p.name, stateText)
+        }
+        if (ledgerItem?.transitioned) {
+          if (!propStateTransitionsByShot.has(shot.id)) propStateTransitionsByShot.set(shot.id, new Set())
+          propStateTransitionsByShot.get(shot.id).add(p.name)
         }
         const baseImage = String(p.image_url || '').trim()
         const image = segmentProps ? baseImage || st.stateImageUrl : st.stateImageUrl || baseImage
@@ -1614,7 +1702,7 @@ export function createRefCollector({ episodeId, ctx, scopeLabel, maxVideoRefs = 
       detail: JSON.stringify({ shotSceneNumber, declaredSceneAssets: declared, refKinds: refs.map((r) => r.kind) }).slice(0, 2000),
     })
   }
-  return { refs, missing, pushRef, collectShot, trimToMax, normalizeLayout, buildAudioRefs, reportZeroSceneAnchor, droppedByTrim, droppedByDedupe, droppedAudio, audioSlotMisaligned, noVoiceSpeakers, droppedOverLimitSpeakers, propStatesByShot }
+  return { refs, missing, pushRef, collectShot, trimToMax, normalizeLayout, buildAudioRefs, reportZeroSceneAnchor, droppedByTrim, droppedByDedupe, droppedAudio, audioSlotMisaligned, noVoiceSpeakers, droppedOverLimitSpeakers, propStatesByShot, propStateTransitionsByShot }
 }
 
 function episodeSpeakerIds(shot) {
@@ -1790,9 +1878,10 @@ function filterWorldStateEntries(value, allowedNames, knownNames = [], { require
     const lower = entry.replace(/^@+/, '').toLowerCase()
     const leadingName = known.find((name) => lower.startsWith(name.toLowerCase()))
     if (leadingName && !allowed.has(leadingName.toLowerCase()) && !undeclared.includes(leadingName)) undeclared.push(leadingName)
+    // 只用「显式 @主体 或 条目开头点名未声明主体」判越界；不再用「句中是否包含完整资产全名子串」
+    // 判定 unbound（旧规则把「棺缝内呈冷暗阴影」或把 Small Coffin 简写为 coffin 的合法状态分句整句删除）。
     const cjk = requireEnglish && CJK_DIRTY_RE.test(entry)
-    const unbound = requireEnglish && ![...allowed].some((name) => lower.includes(name))
-    if (undeclared.length || cjk || unbound) removed.push({ entry, subjects: undeclared, reason: cjk ? 'english-cjk' : unbound ? 'unbound-subject' : 'unmounted-subject' })
+    if (undeclared.length || cjk) removed.push({ entry, subjects: undeclared, reason: cjk ? 'english-cjk' : 'unmounted-subject' })
     else kept.push(entry)
   }
   return {
@@ -1835,6 +1924,21 @@ function styleFingerprintOf(stylePrompt, stylePromptEn, styleLabelEn, styleSlotE
   ])).digest('hex').slice(0, 16)
 }
 
+// 收尾声景正向句（2026-12-27 用户拍板）：只有整集最后一段（时间轴上最后一镜所在的那一段）才收声。
+// 只用正向措辞（H3 cfg=1 下否定词会被当成目标渲染，禁 no/never/not 形态）；单镜路径与段装配器共用。
+const CLOSING_SOUND_SETTLE_EN = 'By the final frame, the sound settles into quiet stillness.'
+// 本组镜里是否含该集时间轴上的最后一镜（start_time 最大；同值取 id 大）。编译按段进行，
+// 需要跨段查库才知道「这是不是整集最后一段」。
+function containsEpisodeTailShot(episodeId, shotIds = []) {
+  const epId = Number(episodeId)
+  const ids = (Array.isArray(shotIds) ? shotIds : []).map((v) => String(v)).filter(Boolean)
+  if (!epId || !ids.length) return false
+  const last = queryOne(
+    `SELECT s.id AS id FROM shots s JOIN storyboard_scenes ss ON s.storyboard_scene_id = ss.id
+      WHERE ss.episode_id = ? ORDER BY s.start_time DESC, s.id DESC LIMIT 1`, [epId])
+  return !!last && ids.includes(String(last.id))
+}
+
 // 声景/配乐尾段（2026-10-13，任务#4 抽取）：单镜路径与段装配器共用同一措辞、
 // 同一降级口径（LLM 掉线时空值如实上报，不静默）。声景/配乐不做词数机械剪句（2026-12-24 用户拍板）。
 async function buildSoundscapeMusicTail(shot, translated, { cjk = false, canonicalPass = false, onDegrade } = {}) {
@@ -1849,7 +1953,7 @@ async function buildSoundscapeMusicTail(shot, translated, { cjk = false, canonic
   const audioZhSource = [shot.overall_soundscape, shot.sound_effects, shot.human_voice]
     .map((v) => String(v || '').trim()).find(Boolean) || ''
   if (canonicalPass && !soundscapeEn && audioZhSource) {
-    onDegrade?.({ kind: 'soundscape-lost', source: 'needs-llm-translate', text: '', shotId: shot.id ?? null })
+    onDegrade?.({ kind: 'soundscape-lost', source: 'translate-failed', text: '', shotId: shot.id ?? null, shotNumber: shot.shot_number || '' })
   }
   // 官方 base-en.txt §4.6：overall_soundscape 的 N/A 仅在"用户明确要求全片静音"时使用。
   // 项目无「全片静音」字段，故空值时不写 N/A（写 N/A 会被误判为静音镜）。
@@ -1937,67 +2041,13 @@ function taggableSubjectsOf(refs, { cjk = false, isSupplementary = () => false }
     .filter((r) => !r.supplementary && ['character', 'scene', 'prop'].includes(r.kind) && r.name)
 }
 
-const SOURCE_LIGHTING_RE = /(光|阴影|照明|逆光|侧光|顶光|底光|自然光|灯光)/
+// 光照事实判据：排除「目光/眼神光/眼光/时光/光泽」等非照明词（实测「神情冷峻而目光沉静」中的「光」
+// 曾被裸「光」正则误抓为全段公共光照基线，把人物神态写进段首 Environment）。
+const SOURCE_LIGHTING_RE = /(?<![目眼神视余时])光(?!泽)|阴影|照明|逆光|侧光|顶光|底光|自然光|灯光|色温/
 const sourceClausesOf = (text) => String(text || '')
   .split(/[，；。！？·]/)
   .map((part) => part.trim())
   .filter(Boolean)
-const normalizeSourceClause = (value) => String(value || '')
-  .replace(/@/g, '')
-  .replace(/[\s，。；、,.!?！？·]/g, '')
-
-function clauseBigrams(text) {
-  const value = String(text || '')
-  const grams = new Set()
-  for (let i = 0; i < value.length - 1; i += 1) grams.add(value.slice(i, i + 2))
-  return grams
-}
-
-function sourceClauseSimilarity(a, b) {
-  const left = clauseBigrams(normalizeSourceClause(a))
-  const right = clauseBigrams(normalizeSourceClause(b))
-  if (!left.size || !right.size) return 0
-  let shared = 0
-  for (const gram of left) if (right.has(gram)) shared += 1
-  return (2 * shared) / (left.size + right.size)
-}
-
-const ENGLISH_FACT_STOPWORDS = new Set([
-  'the', 'a', 'an', 'and', 'or', 'of', 'to', 'at', 'in', 'on', 'with', 'its', 'his', 'her', 'their',
-  'both', 'from', 'by', 'as', 'is', 'are', 'was', 'were', 'be', 'been', 'being',
-  'stand', 'stands', 'standing', 'hold', 'holds', 'holding', 'held', 'remain', 'remains',
-  'stay', 'stays', 'still', 'frame', 'subject',
-])
-
-function englishFactTokens(text) {
-  return new Set(String(text || '')
-    .toLowerCase()
-    .replace(/<subject\s+\d+>/g, 'subject')
-    .replace(/[^a-z0-9]+/g, ' ')
-    .split(/\s+/)
-    .filter((word) => word.length > 2 && !ENGLISH_FACT_STOPWORDS.has(word)))
-}
-
-// 同一镜内，Starts/End 只保留画面描述与动作尚未说出的事实；已被同镜动作说出的
-// 姿态/持物/结果不再换一种句法复述。按内容词覆盖率判定，不依赖具体剧本词表。
-function filterNovelEnglishFacts(text, context) {
-  const source = String(text || '').trim()
-  if (!source) return ''
-  const contextTokens = englishFactTokens(context)
-  if (!contextTokens.size) return source
-  const parts = source
-    .split(/(?<=[.!?])\s+|;\s*|,\s*/)
-    .map((part) => part.trim().replace(/^[,;]+|[,;]+$/g, ''))
-    .filter(Boolean)
-  const kept = parts.filter((part) => {
-    const tokens = [...englishFactTokens(part)]
-    if (tokens.length < 2) return true
-    const covered = tokens.filter((token) => contextTokens.has(token)).length
-    return covered / tokens.length < 0.6
-  })
-  const joined = kept.join(', ').replace(/\s+/g, ' ').trim()
-  return joined ? joined.charAt(0).toUpperCase() + joined.slice(1) : ''
-}
 
 function pickSegmentLightingBaseline(shots = []) {
   for (const shot of shots) {
@@ -2012,193 +2062,25 @@ function pickSegmentLightingBaseline(shots = []) {
 // 上一镜末态已经在段首护栏/上一镜 End 里承载；继续送给翻译器只会让模型复述，再靠超短
 // 词预算硬压必然丢动作。这里做的是源文层确定性裁剪，不依赖翻译器“自觉少写”。
 export function prepareSegmentShotSource(shot, index, allShots, {
-  assetCorpus = '',
-  structuredLighting = false,
   baselineLighting = '',
 } = {}) {
-  const actionCue = /(拿|伸|探|扶|走|跑|跳|叼|咬|扑|抬|放|抱|推|挤|转|回头|看|盯|停|动|张嘴|闭嘴|张口|张开|露出|进入|离开|消失|出现|垂|握|抓|递|接|躲|退|冲|撞|踢|打|拉|拖|压|摇|点|笑|哭|皱|眨|呼吸|说|喊|叫|问|答|穿过|挤进|定住|合不拢|蹲|站|趴|坐|躺|跪)/
-  const motionCue = /(拿|伸|探|扶|走|跑|跳|叼|咬|扑|放|推|挤|转|回头|看|盯|动|张嘴|闭嘴|张口|张开|露出|进入|离开|消失|握|抓|递|接|躲|退|冲|撞|踢|打|拉|拖|压|摇|点|笑|哭|皱|眨|呼吸|说|喊|叫|问|答|穿过|挤进|定住|合不拢)/
-  const stateCue = /(@|空|满|握|抱|叼|停|闭|睁|合|垂|抬|压|蹲|站|趴|坐|躺|跪|朝向|面向|背对|正对|身体)/
-  const staticCue = /(墙面|地板|踢脚线|乳胶漆|木纹|柜面|门框|门扇|门板|背景|瓷砖|窗户|门口|尾巴|耳朵|内耳|脸|腮红|舌头|毛|轮廓|四足着地|水平躯干|头前伸)/
-  const stateColorCue = /(?:浅木色|白色|浅米色|奶白色|暖白色|暖灰色|浅棕色|深棕色|奶黄色|粉色|黑色|灰色|棕色|米色|木色)/g
-  const staticSurfaceColorCue = /(?:浅木色|白色|浅米色|奶白色|暖白色|暖灰色|灰色|米色|木色)(?=的?(?:平板)?(?:储物柜|柜子|柜面|柜门|地板|地面|墙面|墙体|乳胶漆|踢脚线|门框|门扇|门板|木门|厕所门|门|瓷砖|窗户))/g
-  const normalize = normalizeSourceClause
-  const compactSourceZh = (value) => String(value || '').replace(/\s+/g, ' ').trim()
-  const compactStateSourceZh = (value) => compactSourceZh(value)
-    .replace(stateColorCue, '')
-    .replace(/[，,]{2,}/g, '，')
-    .trim()
-  const compactDescriptionSourceZh = (value) => sourceClausesOf(compactSourceZh(value))
-    .map((clause) => (
-      SOURCE_LIGHTING_RE.test(clause)
-        ? clause
-        : clause.replace(staticSurfaceColorCue, '').replace(/\s+/g, ' ').trim()
-    ))
-    .filter(Boolean)
-    .join('，')
-  const previousRaw = index > 0
-    ? [
-        allShots[index - 1]?.final_frame,
-        allShots[index - 1]?.finalFrame,
-        allShots[index - 1]?.world_state_out,
-        allShots[index - 1]?.worldStateOut,
-      ].filter(Boolean).join('；')
-    : ''
-  const previousClauses = sourceClausesOf(previousRaw).map(normalize).filter((item) => item.length >= 4)
-  const novelSourceClauses = (text, contexts, threshold = 0.28) => {
-    const contextClauses = contexts
-      .flatMap((value) => sourceClausesOf(value))
-      .map(normalize)
-      .filter((item) => item.length >= 4)
-    return sourceClausesOf(text).filter((clause) => {
-      const key = normalize(clause)
-      if (key.length < 4) return true
-      return !contextClauses.some((ctxClause) => (
-        ctxClause.includes(key)
-        || key.includes(ctxClause)
-        || sourceClauseSimilarity(key, ctxClause) >= threshold
-        || (key.length <= 8 && [...key].filter((ch) => ctxClause.includes(ch)).length / key.length >= 0.75)
-      ))
-    })
-  }
-  const matchesPrevious = (key) => previousClauses.some((prev) => (
-    prev.includes(key) || key.includes(prev) || sourceClauseSimilarity(key, prev) >= 0.62
-  ))
-  const occurrence = new Map()
-  for (const other of allShots) {
-    for (const clause of sourceClausesOf(other?.description)) {
-      const key = normalize(clause)
-      if (key.length >= 8) occurrence.set(key, (occurrence.get(key) || 0) + 1)
-    }
-  }
-  const assetCorpusNorm = normalize(assetCorpus)
-  const baselineNorm = normalize(baselineLighting)
-  const hasSegmentBaseline = Boolean(baselineNorm) || structuredLighting
-  const prune = (text, {
-    allowFirstLighting = false,
-    dedupe = false,
-    previous = '',
-    dropOffscreen = false,
-    dropLighting = false,
-    stripMotionAgainstAction = false,
-    compactState = false,
-    compactDescription = false,
-  } = {}) => {
-    let keptLighting = false
-    const kept = []
-    const compacted = compactState
-      ? compactStateSourceZh(text)
-      : compactDescription
-        ? compactDescriptionSourceZh(text)
-        : compactSourceZh(text)
-    for (const clause of sourceClausesOf(compacted)) {
-      const key = normalize(clause)
-      if (!key) continue
-      if (dropOffscreen && /画面外|offscreen/i.test(clause)) continue
-      if (previous && matchesPrevious(key)) continue
-      if (dedupe && (occurrence.get(key) || 0) > 1 && index > 0) continue
-      const actionProbe = clause.replace(/(踢脚线|门框|门扇|门板|背景|墙面|地板|乳胶漆|木纹|柜面|瓷砖|窗户|门口|尾巴|耳朵|内耳|脸|腮红|舌头|轮廓|四足着地|水平躯干|头前伸)/g, '')
-      const hasAction = actionCue.test(actionProbe)
-      const hasMotion = motionCue.test(actionProbe)
-      const hasAnchor = /(@|站|坐|躺|蹲|趴|跪|朝向|面向|背对|正对|位于|画面|身旁|胸前|头顶|手里)/.test(clause)
-      const hasState = stateCue.test(clause)
-      const isStatic = staticCue.test(clause)
-      const isLighting = SOURCE_LIGHTING_RE.test(clause)
-      if (isLighting) {
-        if (structuredLighting || dropLighting) continue
-        const sameAsBaseline = baselineNorm && (
-          key === baselineNorm || (index > 0 && sourceClauseSimilarity(key, baselineNorm) >= 0.55)
-        )
-        if (sameAsBaseline) continue
-        // 首镜的公共光照已上移到段首；后镜若出现与基线不同的光位/光色，那是本镜变化，保留。
-        if (allowFirstLighting && !keptLighting && !baselineNorm) {
-          keptLighting = true
-          kept.push(clause)
-        } else if (index > 0 || hasAction || hasState) {
-          kept.push(clause)
-        }
-        continue
-      }
-      const coveredByAssets = assetCorpusNorm && key.length >= 6 && assetCorpusNorm.includes(key)
-      // description 只承担开场静态状态；action_note 已承接的动作过程不在这里预演。
-      // 带站位/朝向锚的句子保留，避免把“站在门口/背对镜头”一并删掉。
-      if (stripMotionAgainstAction && hasMotion && !hasAnchor) continue
-      if ((isStatic || coveredByAssets) && !hasAction && !hasState) continue
-      if (/^(落在|照在|投在|映在)/.test(clause) && /(门板|地板|墙面|柜面|地面)/.test(clause) && !hasAction) continue
-      if (!hasAction && !hasState) continue
-      kept.push(clause)
-    }
-    return kept.length ? `${kept.join('，')}。` : ''
-  }
-  // 本镜画面描述只保留进镜态/动作尚未说出的新事实；开场站位、朝向、持物
-  // 若已由 world_state_in 或 action_note 承载，不在 description 里再说一遍。
-  const descriptionNovel = novelSourceClauses(shot?.description, [
-    shot?.world_state_in || shot?.worldStateIn || '',
-    shot?.action_note || shot?.actionNote || '',
-    previousRaw,
-  ]).join('，')
-  const description = prune(descriptionNovel, {
-    allowFirstLighting: index === 0 && !hasSegmentBaseline,
-    dedupe: true,
-    previous: index > 0,
-    stripMotionAgainstAction: Boolean(String(shot?.action_note || shot?.actionNote || '').trim()),
-    compactDescription: hasSegmentBaseline,
-  })
-  const worldInRaw = String(shot?.world_state_in || shot?.worldStateIn || '')
+  // 源文保真（2026-12-27 治本）：词数预算截断已于 2026-12-24 退役，旧版为省预算做的中文动词表过滤
+  //（actionCue 漏「捏/拈/托/按」等动词就删句）与 0.28 相似度分句去重，会把「左手托白帕」「棺盖开缝」
+  //「护片在手」等物理事实整句删掉或剪成无主语破句；previous 去重把上镜末态分句从 world_state_in 删掉，
+  // 而装配层又把上镜 End 的同事实分句删掉，形成「两刀互删、两边都没写」的黑洞（段 1-4 棺盖合拢实证）。
+  // 现只保留无损空白规整与显式画外条目剔除，创作事实完整交给翻译器；公共光照上提由 baselineZh 承担。
+  const compact = (value) => String(value || '').replace(/\s+/g, ' ').trim()
+  const worldIn = compact(shot?.world_state_in ?? shot?.worldStateIn)
     .split(/[；;]/)
-    .filter((entry) => !/画面外|offscreen/i.test(entry))
+    .map((entry) => entry.trim())
+    .filter((entry) => entry && !/画面外|offscreen/i.test(entry))
     .join('；')
-  const worldIn = prune(worldInRaw, {
-    previous: index > 0,
-    dropOffscreen: true,
-    dropLighting: hasSegmentBaseline,
-    compactState: true,
-  })
-  let worldOut = prune(shot?.world_state_out || shot?.worldStateOut, {
-    dropLighting: hasSegmentBaseline,
-    compactState: true,
-  })
-  const finalRaw = shot?.final_frame || shot?.finalFrame || ''
-  const finalPruned = prune(finalRaw, {
-    dropLighting: hasSegmentBaseline,
-    compactState: true,
-  }) || String(finalRaw || '').trim()
-  // 末帧若每个分句都已被本镜描述/动作说出，就不再单独翻译和重复注入；
-  // 只有「动作结果里没有的新事实」才保留为独立末帧锚。相似度按分句字符 bigram，
-  // 不依赖角色、道具或剧本词表。
-  const novelFinalClauses = novelSourceClauses(finalPruned, [
-    shot?.description || '',
-    shot?.action_note || shot?.actionNote || '',
-  ])
-  const finalFrame = novelFinalClauses.length
-    ? `${novelFinalClauses.join('，')}${/[。.!?！？]$/.test(finalPruned) ? finalPruned.slice(-1) : '。'}`
-    : ''
-  if (!finalFrame) worldOut = ''
-  // 角色名零丢失兜底（2026-12-22 seg-556 实证）：当 world_state_in 是 description 去 @ 的散文副本时，
-  // description 被去重清空、worldIn 又被动词白名单删掉「挽住/粉裙」分句，会把某可见角色从全部送翻中文源里
-  // 删到连名字都不剩，而 retention 仍声明其在场 → 模型在背景补出参考立绘风的错位人形。
-  // 仅对「原本有名字、预剪枝后三源全丢名字」的角色，从其原 description 抽出含该角色的完整原句补回 description
-  // 通道（走 descActionMax 预算，保留服装颜色与完整位置；不挤占 world_state 小预算，不影响其余正常镜）。
-  const visibleNamesForRestore = (resolveCharacterVisibility(shot).visibleNames || []).filter(Boolean)
-  const stripAt = (v) => String(v || '').replace(/@/g, '').replace(/\s+/g, '')
-  const beforeSource = stripAt(`${shot.description || ''} ${worldInRaw} ${shot.action_note || shot.actionNote || ''}`)
-  const afterSource = stripAt(`${description} ${worldIn} ${shot.action_note || shot.actionNote || ''}`)
-  const restoreSentences = []
-  for (const name of visibleNamesForRestore) {
-    if (!beforeSource.includes(name) || afterSource.includes(name)) continue
-    const origDescSents = String(shot.description || '').split(/(?<=[。！？])/).map((s) => s.trim()).filter(Boolean)
-    const origWsiSents = String(shot.world_state_in || shot.worldStateIn || '').split(/(?<=[。！？])|(?<=[；;])/).map((s) => s.trim()).filter(Boolean)
-    const hit = [...origDescSents, ...origWsiSents].filter((s) => stripAt(s).includes(name) && !SOURCE_LIGHTING_RE.test(s))
-    for (const s of hit) {
-      if (!restoreSentences.some((r) => stripAt(r) === stripAt(s))) restoreSentences.push(s)
-    }
-  }
-  const restoredDesc = restoreSentences.length
-    ? `${description ? `${description} ` : ''}${restoreSentences.join(' ')}`.trim()
-    : description
+  const description = compact(shot?.description)
+  const worldOut = compact(shot?.world_state_out ?? shot?.worldStateOut)
+  const finalFrame = compact(shot?.final_frame ?? shot?.finalFrame)
   return {
     ...shot,
-    description: restoredDesc,
+    description,
     world_state_in: worldIn,
     worldStateIn: worldIn,
     world_state_out: worldOut,
@@ -2600,8 +2482,11 @@ export async function buildSegmentVideoPromptV4(segment = {}, shots = [], ctx = 
   const segMusicEn = segment.non_diegetic_music_en != null
     ? segment.non_diegetic_music_en
     : segment.nonDiegeticMusicEn
+  // 段级底噪译文缺失且未开启底噪剥离（__segmentBedEnReady=false）时，首镜译文里本就包含底噪，
+  // 回落首镜译文兑现注释承诺「段级翻译失败/缺源时回落首镜译文」，避免误报 soundscape-lost 且整段底噪空段。
+  const bedFallbackEn = !ctx.__segmentBedEnReady ? String(shot0Translated?.soundscape_en || '').trim() : ''
   const tailTranslated = {
-    soundscape_en: segSoundscapeEn || (k === 1 ? shot0Translated?.soundscape_en : '') || '',
+    soundscape_en: segSoundscapeEn || (k === 1 ? shot0Translated?.soundscape_en : '') || bedFallbackEn || '',
     music_en: segMusicEn != null ? segMusicEn : (shot0Translated?.music_en ?? ''),
   }
   // 段级声景/配乐的中文名替换与镜路径（buildShotVideoPromptV4 的 translated.* 后处理）同口径：
@@ -2617,6 +2502,9 @@ export async function buildSegmentVideoPromptV4(segment = {}, shots = [], ctx = 
   for (const [sound, scope] of shotSoundscapes) {
     if (sound === tail.soundscapeEn) continue
     soundscapeLines.push(`For ${scope.join(', ')}: ${sound}`)
+  }
+  if (!ctx.allowCjk && containsEpisodeTailShot(segment.episode_id ?? list[0]?.episode_id, list.map((s) => s.id))) {
+    soundscapeLines.push(CLOSING_SOUND_SETTLE_EN)
   }
   const segmentSoundscape = soundscapeLines.join('\n')
   // 站位英文织入在镜循环内完成（2026-10-18 方案 B）：转写失败（blockingEnFailed）时
@@ -3501,10 +3389,11 @@ export async function buildShotVideoPromptV4(shot = {}, ctx = {}) {
   const worldStateOutRaw = filterOffscreenStateEntries(shot.world_state_out || shot.worldStateOut || '')
   const stateIn = filterWorldStateEntries(worldStateInRaw, declaredWorldStateNames, knownWorldStateNames)
   const stateOut = filterWorldStateEntries(worldStateOutRaw, declaredWorldStateNames, knownWorldStateNames)
-  // 段内非首镜（无存量结构）的进镜态承接上镜末帧原文，先去掉只对上一镜机位成立的取景说法
-  // （位置 / 相对镜头朝向 / 光位），只留姿态、接触与持物；见 stripCarriedFraming。
+  // 段内非首镜（无存量结构）的进镜态完整承接上镜末态原文：不再用中文正则剪碎中文分句（剪出残句
+  // 会把「棺盖开缝 / 护片在手」剪丢或把光位分句腰斩）；取景隔离改在英文组装句式上声明
+  //（Physical state context：只承接姿态/接触/持物/开合状态，本镜机位与取景由本镜描述决定）。
   const textStateAfterCut = para && Number(para.index || 1) > 1 && !hasStructuredInitialState
-  const worldStateInSource = textStateAfterCut ? stripCarriedFraming(stateIn.value) : stateIn.value
+  const worldStateInSource = stateIn.value
   const worldStateOutSource = stateOut.value
   const worldStateInUsable = !worldStateInRaw || Boolean(worldStateInSource)
   const worldStateOutUsable = !worldStateOutRaw || Boolean(worldStateOutSource)
@@ -3549,44 +3438,66 @@ export async function buildShotVideoPromptV4(shot = {}, ctx = {}) {
       final_frame: translationShot.final_frame,
     }))
   }
+  // 中文资产名→英文名映射与全角标点归一必须先于 CJK 检测：合规译文允许夹带中文资产名（独立通道
+  // 旧提示词甚至要求保留中文名），映射后才是纯英文；全角括号/冒号（\uff00-\uffef）归一后不再被误判 CJK。
+  const zhNamesToEn = makeAssetNameTranslator(refs, ctx.extraNameMap)
+  const cleanStateTranslationEn = (value) => normalizeCjkPunct(zhNamesToEn(String(value || '').trim())).trim()
+  // 残余未映射中文局部清洗挽救（与 description_en / action_note_en 的 stripResidualCjk 同口径）：
+  // 个别名词漏译不该把整句英文状态连同「棺盖微启 / 人物站姿」一起删掉导致首镜 422 或承接断链。
+  const salvageStateEn = (value) => {
+    const mapped = cleanStateTranslationEn(value)
+    if (!CJK_DIRTY_RE.test(mapped)) return mapped
+    return mapped
+      .split(/[；;]/)
+      .map((entry) => stripResidualCjk(entry))
+      .map((entry) => entry
+        .replace(/\s+([.,;:!?])/g, '$1')
+        .replace(/^[,;:]+\s*|\s*[,;:]+$/g, '')
+        .replace(/\s{2,}/g, ' ')
+        .trim())
+      .filter((entry) => (entry.match(/[A-Za-z]/g) || []).length >= 6)
+      .join('; ')
+  }
+  const filterCleanStateEn = (value) => filterWorldStateEntries(
+    salvageStateEn(value), declaredWorldStateNames, knownWorldStateNames, { requireEnglish: true },
+  )
   const translated = { ...(await tr(translationShot, { characterNames, sceneNames, voiceClone: audioRefs.length > 0, voicedNames, presetWorldState })) }
-  const translatedIn = filterWorldStateEntries(translated.world_state_en, declaredWorldStateNames, knownWorldStateNames, { requireEnglish: true })
-  const translatedOut = filterWorldStateEntries(translated.world_state_end_en, declaredWorldStateNames, knownWorldStateNames, { requireEnglish: true })
+  let rawWorldStateInText = String(translated.world_state_en || '').trim()
+  const translatedIn = filterCleanStateEn(translated.world_state_en)
+  const translatedOut = filterCleanStateEn(translated.world_state_end_en)
   translated.world_state_en = translatedIn.value
   translated.world_state_end_en = translatedOut.value
   if (!worldStateInUsable) translated.world_state_en = ''
   if (!worldStateOutUsable) translated.world_state_end_en = ''
 
-  // 首尾状态独立翻译通道（2026-09-27 治本）：主翻译批次是大 batch（description/action/声景/配乐/语气
-  // 一起送），一旦整体失败或含中文降级，首尾约束就跟着一起丢——上一镜末态在本镜被重置，
-  // 镜间主体/朝向漂移（实测 1-2→1-3 跳帧）。
-  // 关键点：world_state_in/out 是**本镜构图的第一硬约束**，不该被大 batch 的成败绑架。
-  // 此处用 translateWorldStateOnly（最小请求、独立超时、独立重试）单独补齐——
-  // 中文源在、英文仍空时才触发；已有英文（主批次）时零开销、零行为变化。
-  // 预算遍（__skeletonPass）不触发，避免为量长度白跑一次 LLM 调用（那是纯浪费，且骨架遍本就不产出 prompt）。
+  // 首尾状态独立翻译通道：主翻译批次未产出可用英文时单独补齐。兜底源文读未清空的
+  // worldStateInSource / worldStateOutSource；dropRedundantWorldOut（末态由 final_frame 承载）时
+  // 不重复补 world_state_out，避免与 final_frame_en 形成两份末态。
   if (!ctx.__skeletonPass) {
-    const fallbackStateIn = String(translationShot.world_state_in || translationShot.worldStateIn || '').trim()
-    const fallbackStateOut = String(translationShot.world_state_out || translationShot.worldStateOut || '').trim()
-    const needIn = worldStateInUsable && !String(translated.world_state_en || '').trim() && fallbackStateIn
-    const needOut = worldStateOutUsable && !String(translated.world_state_end_en || '').trim() && fallbackStateOut
+    const fallbackStateIn = worldStateInSource.trim()
+    const fallbackStateOut = dropRedundantWorldOut ? '' : worldStateOutSource.trim()
+    const needIn = worldStateInUsable && !String(translated.world_state_en || '').trim() && Boolean(fallbackStateIn)
+    const needOut = worldStateOutUsable && !String(translated.world_state_end_en || '').trim() && Boolean(fallbackStateOut)
     if (needIn || needOut) {
-      // 依赖注入点：测试可传 ctx.worldStateTranslator 替换真实 LLM 通道，
-      // 否则单测会发出真实 LLM 请求，结果受网络/并发环境影响（全量跑 flaky 的实锤根因）。
+      // 依赖注入点：测试可传 ctx.worldStateTranslator 替换真实 LLM 通道（不发真实 LLM 请求）。
       const wsTranslate = typeof ctx.worldStateTranslator === 'function' ? ctx.worldStateTranslator : translateWorldStateOnly
       try {
         const ws = await wsTranslate(
           needIn ? fallbackStateIn : '',
           needOut ? fallbackStateOut : '',
-          { characterNames, sceneNames, shot },
+          { characterNames, sceneNames, shot, nameMap: nameMapOfRefs(refs) },
         )
-        if (needIn && String(ws.world_state_en || '').trim() && !CJK_DIRTY_RE.test(ws.world_state_en)) {
-          translated.world_state_en = ws.world_state_en
+        if (needIn && String(ws?.world_state_en || '').trim()) {
+          rawWorldStateInText = rawWorldStateInText || String(ws.world_state_en).trim()
+          const cleanedIn = filterCleanStateEn(ws.world_state_en)
+          if (cleanedIn.value && !CJK_DIRTY_RE.test(cleanedIn.value)) translated.world_state_en = cleanedIn.value
         }
-        if (needOut && String(ws.world_state_end_en || '').trim() && !CJK_DIRTY_RE.test(ws.world_state_end_en)) {
-          translated.world_state_end_en = ws.world_state_end_en
+        if (needOut && String(ws?.world_state_end_en || '').trim()) {
+          const cleanedOut = filterCleanStateEn(ws.world_state_end_en)
+          if (cleanedOut.value && !CJK_DIRTY_RE.test(cleanedOut.value)) translated.world_state_end_en = cleanedOut.value
         }
-        if (ws.failed && canonicalPass) {
-          console.warn(`[v4Video] shot ${shot.id || '?'} 首尾状态独立翻译失败（${ws.reason || '原因未知'}）：本镜首帧/末帧构图约束仍缺失（库内无英文副本），镜间衔接有漂移风险`)
+        if (ws?.failed && canonicalPass) {
+          console.warn(`[v4Video] shot ${shot.id || '?'} 首尾状态独立翻译未完全成功（${ws.reason || '原因未知'}）`)
         }
       } catch (e) {
         if (canonicalPass) {
@@ -3596,8 +3507,7 @@ export async function buildShotVideoPromptV4(shot = {}, ctx = {}) {
     }
   }
 
-  // 中→英资产名替换（口径唯一事实源见 makeAssetNameTranslator 注释）
-  const zhNamesToEn = makeAssetNameTranslator(refs, ctx.extraNameMap)
+  // 中→英资产名替换（其余字段沿用同一映射口径）
   translated.description_en = zhNamesToEn(translated.description_en)
   translated.action_note_en = zhNamesToEn(translated.action_note_en)
   translated.soundscape_en = zhNamesToEn(translated.soundscape_en)
@@ -3610,8 +3520,11 @@ export async function buildShotVideoPromptV4(shot = {}, ctx = {}) {
   // H3 cfg=1 下负向 guidance 数学上无效，"X is off-screen, at …" 会被当成「点名 X + 给位置」
   // 渲染出来。三条英文来源（库内 _en 副本 / 主翻译批次 / 首尾状态独立通道）都在这一行之前
   // 汇入 translated，故在此单点过滤即全覆盖——存量脏副本与翻译回潮都挡在消费侧之前。
-  const finalStateIn = filterWorldStateEntries(translated.world_state_en, declaredWorldStateNames, knownWorldStateNames, { requireEnglish: true })
-  const finalStateOut = filterWorldStateEntries(translated.world_state_end_en, declaredWorldStateNames, knownWorldStateNames, { requireEnglish: true })
+  // 区分「翻译完全没产出」与「翻出来了但因非本镜在场主体被过滤剔除」（如切到皇帝珠帘镜继承态全是沈青梧）：
+  // 后者已由下方 continuityBreak 过滤提示如实说明，不再误报 worldstate-in-lost。
+  const preFilterInEn = salvageStateEn(rawWorldStateInText)
+  const finalStateIn = filterCleanStateEn(translated.world_state_en)
+  const finalStateOut = filterCleanStateEn(translated.world_state_end_en)
   translated.world_state_en = finalStateIn.value
   translated.world_state_end_en = finalStateOut.value
   const removedStateEntries = [...stateIn.removed, ...stateOut.removed, ...translatedIn.removed, ...translatedOut.removed, ...finalStateIn.removed, ...finalStateOut.removed]
@@ -3964,11 +3877,13 @@ export async function buildShotVideoPromptV4(shot = {}, ctx = {}) {
   // 同时含位置词与朝向词，规则解析会误判，错误约束比没有约束更糟）。两级都断时只保证「不静默」：
   // 如实上报降级。
   if (canonicalPass) {
-    if (worldStateInUsable && !worldStateEn && worldStateInSource) {
-      ctx.onDegrade?.({ kind: 'worldstate-in-lost', source: 'needs-llm-translate', text: '', shotId: shot.id ?? null })
+    if (worldStateInUsable && !worldStateEn && worldStateInSource && !preFilterInEn) {
+      ctx.onDegrade?.({ kind: 'worldstate-in-lost', source: 'translate-failed', text: '', shotId: shot.id ?? null, shotNumber: shot.shot_number || '' })
     }
-    if (worldStateOutUsable && !worldStateEndEn && worldStateOutSource) {
-      ctx.onDegrade?.({ kind: 'worldstate-out-lost', source: 'needs-llm-translate', text: '', shotId: shot.id ?? null })
+    // 末态由 final_frame 承载（dropRedundantWorldOut=true）时此处不报 worldstate-out-lost——
+    // 末态并未丢失，而是在下方 finalFrameEn 注入；若 final_frame 自身翻译缺失，下方会如实补报。
+    if (!dropRedundantWorldOut && worldStateOutUsable && !worldStateEndEn && worldStateOutSource) {
+      ctx.onDegrade?.({ kind: 'worldstate-out-lost', source: 'translate-failed', text: '', shotId: shot.id ?? null, shotNumber: shot.shot_number || '' })
     }
   }
   // 首帧锚已下线（2026-10-04 用户拍板）：ffIdx 查找与三处 firstframe 声明一并移除，
@@ -4039,13 +3954,59 @@ export async function buildShotVideoPromptV4(shot = {}, ctx = {}) {
     else shot1 += ` ${sceneAuthority}`
   }
   for (const r of currentPropRefs) {
-    const state = cleanDesc(ctx.propStatesByShot?.get(shot.id)?.get(r.sourceName || r.label))
-    if (state) shot1 += ` The state of <Subject ${refs.indexOf(r) + 1}> in this shot is ${lowerFirst(state).replace(/[.\s]+$/, '')}.`
+    const pKey = r.sourceName || r.label
+    const state = cleanDesc(ctx.propStatesByShot?.get(shot.id)?.get(pKey))
+    if (!state) continue
+    const cleanState = lowerFirst(state).replace(/[.\s]+$/, '')
+    const subjTag = `<Subject ${refs.indexOf(r) + 1}>`
+    const isTransition = ctx.propStateTransitionsByShot?.get(shot.id)?.has(pKey) || ctx.propStateTransitionsByShot?.get(shot.id)?.has(r.label)
+    // 不变式：在场道具每一镜都显式声明当前状态；刚发生状态切换的镜额外钉住「后续保持到段末」。
+    if (isTransition) {
+      shot1 += ` The state of ${subjTag} in this shot is ${cleanState}, and this state stays unchanged through the end of this clip.`
+    } else {
+      shot1 += ` The state of ${subjTag} in this shot is ${cleanState}.`
+    }
   }
   // 局部形态属于本镜正文，不能写在全段共用的角色定义里。
   for (const r of refs.filter((ref) => ref.kind === 'character')) {
     const entry = shotNamesForRef(r).map((name) => visibility.partialByName.get(name)).find(Boolean)
     if (entry) shot1 += ` ${renderPresenceEntryEn(entry, { nameEn: String(r.labelEn || '') })}`
+  }
+  // relations 确定性英文消费（2026-12-27 接通零消费方断头路）：renderRelationsEn 此前全仓零调用，
+  // relations 存了也不进提示词。现由 normalizeRelations 校验枚举后用 renderRelationsEn 直接渲染英文
+  //（含 occluded_by 遮挡窥见），实体名映射为 <Subject N> 或英文资产名，不走 LLM 散文翻译。
+  const shotRelations = normalizeRelations(shot.relations ?? shot.shot_relations_json ?? shot.relationsJson).relations
+  const relEntityLabel = (name) => {
+    const raw = String(name || '').trim()
+    const ri = refs.findIndex((r) => [r.label, r.sourceName, r.labelEn].some((n) => n && n === raw))
+    if (ri >= 0) return `<Subject ${ri + 1}>`
+    return zhNamesToEn(raw).replace(/^@+/, '')
+  }
+  const occludedCharNames = new Set()
+  for (const r of shotRelations.filter((item) => item.type === 'occluded_by')) {
+    const hitRef = refs.find((rf) => [rf.label, rf.sourceName, rf.labelEn].some((n) => n && n === r.a))
+    if (hitRef) for (const nm of shotNamesForRef(hitRef)) occludedCharNames.add(nm)
+    occludedCharNames.add(r.a)
+  }
+  if (shotRelations.length) {
+    const mappedRel = shotRelations.map((r) => ({ ...r, a: relEntityLabel(r.a), b: relEntityLabel(r.b) }))
+    const relText = renderRelationsEn(mappedRel).replace(/[.\s]+$/, '')
+    if (relText) shot1 += ` For this shot: ${relText}.`
+  }
+  // 局部入画 / 遮挡窥见角色：本镜明确声明「参考图仅供该可见局部的材质/色彩/纹样参考，不决定全身姿态与站位」，
+  // 抵消全身立绘参考图把「只露衣摆」拉成「全身正面立绘」的强先验（1-11 皇帝露全脸实证）。
+  for (const r of refs.filter((ref) => ref.kind === 'character')) {
+    const namesOfRef = shotNamesForRef(r)
+    const isPartial = namesOfRef.some((nm) => visibility.partialByName.has(nm))
+    const isOccluded = namesOfRef.some((nm) => occludedCharNames.has(nm))
+    if (!isPartial && !isOccluded) continue
+    const subjIdx = refs.indexOf(r) + 1
+    const picNo = picNum(r)
+    if (picNo) {
+      shot1 += ` In this shot <Subject ${subjIdx}>'s <Picture ${picNo}> reference supplies costume material, colors and design details only; its body pose and placement follow this shot's own view and occlusion description.`
+    } else {
+      shot1 += ` In this shot <Subject ${subjIdx}> body pose and placement follow this shot's own view and occlusion description.`
+    }
   }
   // 开场帧时刻（2026-10-14）：[Shot 1] 用 0.00s；后镜必须用本镜在段内的切点时刻。
   // 写死 0.00s 会让同一条提示词出现两个互斥的「0.00s 必须如此」——[Shot 1] 的开场态与
@@ -4062,9 +4023,9 @@ export async function buildShotVideoPromptV4(shot = {}, ctx = {}) {
   // 且导演契约硬要求首镜带锚点标记——描述/动作恰好覆盖状态时，过滤会把锚点整段滤空，
   // 造成「有调度卡但首镜没落站位」硬错（ep52 段 553 实证：两次编译一次炸一次过，取决于译文措辞）。
   const isSegmentHeadShot = !(para && Number(para.index || 1) > 1)
-  const stateForPrompt = worldStateEn && ctx.__segGuards && !isSegmentHeadShot
-    ? filterNovelEnglishFacts(worldStateEn, `${shotFactsContext} ${ctx.__previousEndEn || ''}`)
-    : worldStateEn
+  // 开场物理承接状态不做 token 覆盖率删句（旧 filterNovelEnglishFacts 把与 action 共享名词的
+  //「棺盖微启 / 护片在手」分句整句删掉，只留半句站姿碎片）。
+  const stateForPrompt = worldStateEn
   if (ctx.__hoistOpeningState && !textStateAfterCut) {
     // 第二件：完整开场状态上提到段首锚点（段装配器在循环后注入护栏块），镜内只留指向锚点的正向声明——
     // 导演契约要求的「At 0.00s:」锚点标记仍在；状态事实一字不丢，只是换了位置。
@@ -4078,30 +4039,11 @@ export async function buildShotVideoPromptV4(shot = {}, ctx = {}) {
       shot1 += ctx.__segGuards
         ? ` At ${openingStamp}: ${stateForPrompt}.`
         : ` The opening frame at ${openingStamp} must show exactly: ${stateForPrompt}.`
-    } else if (ctx.__segGuards) {
-      // 多切段：上一镜 End 已经承载的状态不在下一镜开头整段复述。只保留相对上一镜末态
-      // 新增的分句；若全部被上一镜覆盖，则由段首承接句统一声明“从上一镜末态开始”。
-      const normalizeStateFact = (value) => String(value || '')
-        .toLowerCase()
-        .replace(/^standing still\.?$/i, '')
-        .replace(/[^a-z0-9<>]+/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim()
-      const previousEnd = normalizeStateFact(ctx.__previousEndEn)
-      const stateClauses = String(stateForPrompt)
-        .split(/(?<=[.!?])\s+|;\s*/)
-        .map((part) => part.trim().replace(/[;\s]+$/, ''))
-        .filter(Boolean)
-      const novelClauses = previousEnd
-        ? stateClauses.filter((clause) => {
-            const normalized = normalizeStateFact(clause)
-            return normalized && !previousEnd.includes(normalized)
-          })
-        : stateClauses
-      ctx.__segGuards.carriedState = true
-      if (novelClauses.length) shot1 += ` Starts: ${novelClauses.join('; ')}.`
     } else {
-      shot1 += ` Physical state context at ${openingStamp}: ${worldStateEn}. Only the postures, contact and held objects carry over; this shot's own camera, shot size and view decide how they appear.`
+      // 段内非首镜：完整承接上镜物理状态，明确只继承姿态/接触/持物/道具开合状态、不继承上一镜取景。
+      // 与单镜路径同一句式（不再在英文层做子串/includes 去重把棺盖开缝删成残句）。
+      if (ctx.__segGuards) ctx.__segGuards.carriedState = true
+      shot1 += ` Physical state context at ${openingStamp}: ${worldStateEn}. Only the postures, contact with props, held objects and open/closed states carry over; this shot's own camera, shot size and view decide how they appear.`
     }
   }
   // 开场即运动（2026-10-26 治 seg240 正面站姿首帧）：wsi 英文含运动态时，锚句补一句
@@ -4157,12 +4099,16 @@ export async function buildShotVideoPromptV4(shot = {}, ctx = {}) {
   }
   // 本镜景别与在场形态决定可见范围；解剖保护不扩写局部入镜为全身构图。
   if (config.video?.h3CharacterFramingGuard !== false && currentCharacterRefs.length) {
-    const subjectLabels = currentCharacterRefs.map((r) => `<Subject ${refs.indexOf(r) + 1}>`).join(', ')
-    if (para && ctx.__segGuards) ctx.__segGuards.anatomy.add(subjectLabels)
-    else shot1 += ` For ${subjectLabels}, preserve the anatomy and connections of the visible body parts as this shot's own camera sees them, in the declared presence mode. Keep this shot's specified size and view.`
-    // 全景明确要求完整人物构图时保护全身；partial 始终保持其声明的局部。
+    // 遮挡窥见（occluded_by）角色只露局部，不纳入「全身解剖锁定」，避免把衣摆局部扩成全身人体。
+    const anatomyRefs = currentCharacterRefs.filter((r) => !shotNamesForRef(r).some((nm) => occludedCharNames.has(nm)))
+    const subjectLabels = anatomyRefs.map((r) => `<Subject ${refs.indexOf(r) + 1}>`).join(', ')
+    if (subjectLabels) {
+      if (para && ctx.__segGuards) ctx.__segGuards.anatomy.add(subjectLabels)
+      else shot1 += ` For ${subjectLabels}, preserve the anatomy and connections of the visible body parts as this shot's own camera sees them, in the declared presence mode. Keep this shot's specified size and view.`
+    }
+    // 全景明确要求完整人物构图时保护全身；partial 与遮挡窥见角色始终保持其声明的局部。
     if (shotSize === 'wide shot' && !(para && ctx.__segGuards)) {
-      const fullSubjects = currentCharacterRefs.filter((r) => !shotNamesForRef(r).some((name) => visibility.partialByName.has(name)))
+      const fullSubjects = currentCharacterRefs.filter((r) => !shotNamesForRef(r).some((name) => visibility.partialByName.has(name) || occludedCharNames.has(name)))
         .map((r) => `<Subject ${refs.indexOf(r) + 1}>`)
       if (fullSubjects.length) shot1 += ` In this wide shot ${fullSubjects.join(', ')} remain complete within the frame, with their visible anatomy intact.`
     }
@@ -4283,8 +4229,7 @@ export async function buildShotVideoPromptV4(shot = {}, ctx = {}) {
   if (efIdx >= 0) {
     shot1 += ` End frame: <Picture ${picNum(refs[efIdx])}>.`
     // 末帧由参考图承载时没有英文末帧文本，worldStateEndEn 是唯一的状态落点，保留回退。
-    const endState = ctx.__segGuards ? filterNovelEnglishFacts(worldStateEndEn, shotFactsContext) : worldStateEndEn
-    if (endState) shot1 += ` End state: ${endState}.`
+    if (worldStateEndEn) shot1 += ` End state: ${worldStateEndEn}.`
   } else {
     // finalFrame 兜底（数据模型重构 C）：纯英文原文直用；含中文时用翻译器的 final_frame_en，
     // 不再因 pickEnglish 整段静默丢弃（旧逻辑下含一个中文字即整句报废）。
@@ -4295,12 +4240,15 @@ export async function buildShotVideoPromptV4(shot = {}, ctx = {}) {
     finalFrameEn = cjk
       ? cleanDesc(ffTranslated || ffRawText)
       : cleanDesc(pickEnglish(ffRawText) || ffTranslated)
-    const finalFrameForPrompt = ctx.__segGuards ? filterNovelEnglishFacts(finalFrameEn, shotFactsContext) : finalFrameEn
+    // 末态锚完整注入，不做 token 覆盖删句（旧过滤曾把 1-6 末帧删成只剩「沈青梧前倾面向供案」、
+    // 把「左手扶棺盖/右手护片」全删，把 1-9 删成只剩「Lips closed.」）。
+    const finalFrameForPrompt = finalFrameEn || (worldStateEndEn ? lowerFirst(worldStateEndEn).replace(/[.\s]+$/, '') : '')
     if (finalFrameForPrompt) {
       shot1 += ` End: ${finalFrameForPrompt}.`
-    } else if (worldStateEndEn) {
-      const endState = ctx.__segGuards ? filterNovelEnglishFacts(worldStateEndEn, shotFactsContext) : worldStateEndEn
-      if (endState) shot1 += ` End state: ${endState}.`
+    }
+    if (canonicalPass && !finalFrameForPrompt && String(shot.final_frame || shot.finalFrame || '').trim()) {
+      // final_frame 中文存在但英文末态与回退 world_state_end_en 都没产出 → 真末态缺失，如实上报。
+      ctx.onDegrade?.({ kind: 'worldstate-out-lost', source: 'translate-failed', text: '', shotId: shot.id ?? null, shotNumber: shot.shot_number || '' })
     }
   }
   // 保持只消费时间计划的显式主体/部位/窗口；局部保持不能升级为末秒全体冻结。
@@ -4384,6 +4332,7 @@ export async function buildShotVideoPromptV4(shot = {}, ctx = {}) {
   const soundTail = await buildSoundscapeMusicTail(shot, translated, { cjk, canonicalPass, onDegrade: ctx.onDegrade })
   parts.push('overall_soundscape:')
   if (soundTail.soundscapeEn) parts.push(soundTail.soundscapeEn)
+  if (!cjk && containsEpisodeTailShot(shot.episode_id, [shot.id])) parts.push(CLOSING_SOUND_SETTLE_EN)
   parts.push('non_diegetic_music:')
   parts.push(soundTail.musicEn || 'N/A')
 

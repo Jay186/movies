@@ -8,7 +8,7 @@
 //   - 每条消息内注明豁免口径（大场面/机枪对招/宣判静场等），避免"把该慢的戏逼快"；
 //   - 近似判据标明为参考线（如打戏四拍按词表匹配、人物特写按角色锚点近似）。
 //
-// 覆盖（82 项 = 本文件实际会发出的全部 QG_* 机检码）：
+// 覆盖（84 项 = 本文件实际会发出的全部 QG_* 机检码）：
 //   【编号口径】括注里的 C18f / A10 / 铁律19 等是上游「漫剧老李」原套装的机检码；本工程规则快照
 //   精编时已剔除这些码，快照里查不到。机检的唯一 ID 就是行首的 QG_*；要回指规则书时只写快照里
 //   真实存在的章节号（如「分镜规则·2.4」），不要写原套装码——查无此号 = 规则与机检对不上。
@@ -94,6 +94,8 @@
 //   QG_CAMERA_MOVEMENT_STREAK     同场同一运镜连排 ≥3 镜（跨段统计；storyboard-rules §5.4）
 //   QG_CAMERA_MOVEMENT_VARIETY    同场运镜种类 <4（storyboard-rules §5.4；规则允许空间受限时不硬凑）
 //   QG_CAMERA_MOVEMENT_DIRECTIONLESS 运镜没写明方向（摇镜/缓慢推拉等；出片只能按默认方向拍）
+//   QG_PHYSICAL_NEGATION_WORDING   物理状态写了否定措辞（「双手未持物」→ 改正面可验证状态）
+//   QG_CAMERA_MOVEMENT_STATIC_CONFLICT 运镜声明移动但文字写强静止词（推拉摇移会被模型执行成静止）
 //
 //   另：G10 长对白段关系镜（C17b）/ G11 站位背景锚点（C17c）/ 跨段站位漂移（C17d）/
 //   段首镜人物锚（C18a）/ 段间人数变化（C17e）依赖段级站位声明与跨段比对，
@@ -715,6 +717,40 @@ export function quantGuardrailWarnings(scenes = [], options = {}) {
     const sceneShots = flatShots.length ? flatShots : segs.flatMap((sg) => sg.shots)
     if (!sceneShots.length) continue
     sceneAnchor = shotLabel(sceneShots[0], 0)
+
+    // ── 物理状态否定措辞 / 运镜-静止冲突（2026-12-27 P2）──────────────────────
+    // ① H3 cfg=1 下正向 prompt 里的否定词会被当成目标渲染（写「未持物」反而容易画出手持物；
+    //   ep55 镜1-2 分镜写「双手未持物」、成片右手已捏着护片）。
+    // ② cameraMovement 声明推/拉/摇/移，正文却写强静止词——模型倾向执行静止、运镜落空
+    //   （ep55 镜1-9 声明缓慢推镜、正文「稳立不动/毫无动摇」→ 成片高潮近景 3.58s 几乎定格）。
+    sceneShots.forEach((shot, i) => {
+      const cam = String(strOf(shot, 'cameraMovement', 'camera_movement') || '')
+      const text = [
+        String(strOf(shot, 'description') || ''),
+        String(strOf(shot, 'actionNote', 'action_note') || ''),
+        String(strOf(shot, 'finalFrame', 'final_frame') || ''),
+      ].filter(Boolean).join('。')
+      const negPhysical = /(?:双手|两手|手中|手)?(?:未|没有|没|无)(?:持物|持|拿|握|携带)(?:物)?|未持物|手中无物|空无一物/.exec(text)
+      if (negPhysical) {
+        push('QG_PHYSICAL_NEGATION_WORDING',
+          `本镜文字写了否定式物理状态「${negPhysical[0]}」——出片模型会把否定词当成要画的东西（写「未持物」反而容易画出手持物）。请改写成正面可验证的物理状态，如「双手空着垂在身侧」「掌心空着张开」「两手拢在袖中」（保持原意，不新增道具）`,
+          shotLabel(shot, i))
+      }
+      const movingCam = /\S/.test(cam) && !/固定|静止/.test(cam) && /(推|拉|摇|移|跟|升降|环绕)/.test(cam)
+      const staticHit = /稳立不动|纹丝不动|一动不动|毫无动摇|保持静止|完全静止|站定不动|静止不动|原地不动/.exec(text)
+      // 只认「说人/说整幅画面」的静止分句——「水龙头静止不动」这类景物静物描述不算运镜冲突。
+      const staticClause = staticHit ? text.slice(Math.max(0, text.lastIndexOf('。', staticHit.index) + 1)).split(/[。；;！？!?]/)[0] : ''
+      const names = shotCharNames(shot)
+      const isHumanStaticClause = staticHit && (
+        names.some((n) => staticClause.includes(n))
+        || /她|他|肩|腰|腿|臂|脸|眼|目光|神情|身形|身影|人物|全身|画面|镜头|全程|始终|一直|原地|站立|坐|跪|稳立/.test(staticClause)
+      )
+      if (movingCam && staticHit && isHumanStaticClause) {
+        push('QG_CAMERA_MOVEMENT_STATIC_CONFLICT',
+          `运镜声明「${cam}」但文字写了强静止措辞「${staticHit[0]}」——出片模型容易把整镜按静止执行、推拉摇移落空（静态主体＋运动镜头是合法拍法，但需写清镜头运动带来的画面变化）。若确实要运动镜头，把静止词改成带镜头运动感的写法（如「身形稳住，画面随推镜逐渐收紧」）；若整镜静止，把运镜改为「固定」`,
+          shotLabel(shot, i))
+      }
+    })
 
     // ── 情绪对齐（2026-10-21；2026-11-22 情绪锚点退役后只剩面部证据一条）──────
     // 配套契约 skillContract【情绪基调·硬纪律】②：挂了情绪词就必须用可见部位词演出来。
