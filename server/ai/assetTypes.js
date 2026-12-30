@@ -19,6 +19,9 @@ export const ASSET_META = {
     nameField: 'name',
     descField: 'description',
     listCols: 'id, episode_id',
+    // 资产图片历史的 asset_id 归属：project = 项目主档 id（project_characters.id，跨集共享，
+    // 删单集不得连带清）；episode = 本集资产行 id（场景/道具，随集删除清理）。
+    historyScope: 'project',
   },
   [TYPE_SCENE]: {
     label: '场景',
@@ -27,6 +30,7 @@ export const ASSET_META = {
     nameField: 'title',
     descField: 'summary',
     listCols: 'id, episode_id, scene_number, summary',
+    historyScope: 'episode',
   },
   [TYPE_PROP]: {
     label: '道具',
@@ -35,6 +39,7 @@ export const ASSET_META = {
     nameField: 'name',
     descField: 'description',
     listCols: 'id, episode_id',
+    historyScope: 'episode',
   },
 }
 
@@ -71,17 +76,6 @@ export function sceneAssetNameHasStructuredMeta(name) {
   return Boolean(original) && normalizeSceneAssetName(original) !== original
 }
 
-// 母版换图只作废该母版的 b/l/d 快照；gm 属于仍保留的九宫格，不能抹成来源未知。
-export function sceneContextAfterMasterReplacement(genContext) {
-  try {
-    const context = JSON.parse(String(genContext || '{}'))
-    const gm = typeof context?.gm === 'string' ? context.gm.trim() : ''
-    return gm ? JSON.stringify({ gm }) : ''
-  } catch {
-    return ''
-  }
-}
-
 // 上传资源引用列的单一事实源：哪张表的哪个列存 /uploads/ URL。
 // 新增资产类型 / 新增一张存资源的表，只在这里加一条数据，清理与引用计数代码不动。
 //
@@ -96,7 +90,7 @@ export const UPLOAD_REF_SOURCES = [
   { assetType: TYPE_PROP, table: 'props', cols: ['image_url'], episode: 'own', refTarget: true },
   // 道具状态版图（2026-10-25 激活）：asset_states 按道具名全局键控（无集列），同上不随集。
   { assetType: TYPE_PROP, table: 'asset_states', cols: ['image_url'], episode: null, refTarget: true },
-  { assetType: TYPE_SCENE, table: 'scenes', cols: ['image_url', 'grid_image_url'], episode: 'own', refTarget: true },
+  { assetType: TYPE_SCENE, table: 'scenes', cols: ['image_url'], episode: 'own', refTarget: true },
   {
     table: 'shots',
     // keyframe_url（2026-11-01 补漏）：关键帧图同属镜头产出文件，此前不在引用清单——
@@ -121,6 +115,26 @@ export const UPLOAD_REF_SOURCES = [
   { table: 'episodes', cols: ['style_anchor_url'], episode: null, refTarget: false },
   { table: 'asset_image_history', cols: ['image_url'], episode: null, refTarget: false },
   { table: 'compose_outputs', cols: ['url'], episode: 'own', refTarget: false },
+  // 出片历史版本（2026-12-30）：分镜工作台/短片页历史列表用 video_jobs.result_url 展示与播放旧成片。
+  // 此前未纳入全局引用清单：点「删除视频」或编辑失效回收时 filterUnreferencedUploadUrls 看不到
+  // 任务行仍引用该文件，会把当前成片移进回收站，历史列表里同一条任务随即变成「文件已不存在」；
+  // 而删除历史版本路由又专门检查「其它任务行引用同一 URL 不回收」，两处口径矛盾。纳入后全局保护
+  // 与按集收集（删集前先删 video_jobs 行，随后文件仍会被正常清理）都自动覆盖。非素材库封面来源。
+  { table: 'video_jobs', cols: ['result_url'], episode: 'own', refTarget: false },
+  // 场景组锚点/基准图与版本带（2026-12-30）：布局图、人审基准图、布局历史同属本集产出文件。
+  // 此前不在引用清单 → 清空分镜/删集时回收不到（文件泄漏）、其它回收流程也看不到这层引用。
+  { table: 'scene_anchors', cols: ['image_url'], episode: 'own', refTarget: true },
+  { table: 'layout_anchor_history', cols: ['image_url'], episode: 'own', refTarget: true },
+  { table: 'spatial_group_review', cols: ['baseline_image_url'], episode: 'own', refTarget: true },
+  { table: 'scene_views', cols: ['image_url'], episode: 'own', refTarget: true },
+  // 剧情分镜格 / SHOT_TEXT 卡：表无 episode_id，经所属分镜场/镜头归属到集
+  { table: 'plot_deduction_grids', cols: ['image_url'], episode: 'plot_grid', refTarget: true },
+  { table: 'shot_text_cards', cols: ['topview_url', 'shotcard_url'], episode: 'shot_card', refTarget: true },
+  // 纯 URL 列补全（2026-12-30 孤儿图清理核查实证）：素材库子项 media_url（661 张在用）与画风封面 cover_path（161 张在用）
+  // 均为真实在用图片引用，此前不在全局引用清单——任何清理流程若把这些 URL 作为候选传入，会被误判无引用删活图。
+  // episode:null / refTarget:false：只进全局保护，不改变按集收集 SQL 参数数与素材库封面引用计数口径。
+  { table: 'library_asset_items', cols: ['media_url'], episode: null, refTarget: false },
+  { table: 'style_presets', cols: ['cover_path'], episode: null, refTarget: false },
 ]
 
 // 全库扫描 SQL（每条一个 UNION ALL 组），用于「哪些上传文件已无人引用」
@@ -143,6 +157,16 @@ export function uploadRefEpisodeSql() {
         parts.push(
           `SELECT g.${c} AS u FROM segments g JOIN storyboard_scenes ss ON g.storyboard_scene_id = ss.id WHERE ss.episode_id = ?`
         )
+      } else if (s.episode === 'plot_grid') {
+        // 剧情分镜格经所属分镜场归属到集
+        parts.push(
+          `SELECT p.${c} AS u FROM plot_deduction_grids p JOIN storyboard_scenes ss ON ss.id = p.storyboard_scene_id WHERE ss.episode_id = ?`
+        )
+      } else if (s.episode === 'shot_card') {
+        // SHOT_TEXT 卡经所属镜头→分镜场归属到集
+        parts.push(
+          `SELECT t.${c} AS u FROM shot_text_cards t JOIN shots sh ON sh.id = t.shot_id JOIN storyboard_scenes ss ON ss.id = sh.storyboard_scene_id WHERE ss.episode_id = ?`
+        )
       } else {
         parts.push(`SELECT ${c} AS u FROM ${s.table} WHERE episode_id = ?`)
       }
@@ -153,26 +177,29 @@ export function uploadRefEpisodeSql() {
 }
 
 // 素材库封面引用计数 SQL：返回 { sql, paramCount }，参数均为同一个 url
+// 剥查询串的列 SQL 表达式：库内图片列常带 ?t= 缓存参数，素材库封面存裸 URL，按原串等值会漏算引用（误删活文件）
+const bareColSql = (col) => `CASE WHEN instr(${col}, '?') > 0 THEN substr(${col}, 1, instr(${col}, '?') - 1) ELSE ${col} END`
+
 export function uploadRefCountSql() {
   const parts = []
   let paramCount = 0
   for (const s of UPLOAD_REF_SOURCES) {
     if (!s.refTarget) continue
     for (const c of s.cols) {
-      parts.push(`SELECT 1 FROM ${s.table} WHERE ${c} = ?`)
+      parts.push(`SELECT 1 FROM ${s.table} WHERE ${bareColSql(c)} = ?`)
       paramCount += 1
     }
   }
   return { sql: parts.join(' UNION ALL '), paramCount }
 }
 
-// 素材库封面引用分布 SQL（列表页批量算 referencedBy）
+// 素材库封面引用分布 SQL（列表页批量算 referencedBy）：输出的 u 统一为剥查询串后的裸 URL
 export function uploadRefGroupSql() {
   const parts = []
   for (const s of UPLOAD_REF_SOURCES) {
     if (!s.refTarget) continue
     for (const c of s.cols) {
-      parts.push(`SELECT ${c} AS u FROM ${s.table} WHERE ${c} != ''`)
+      parts.push(`SELECT ${bareColSql(c)} AS u FROM ${s.table} WHERE ${c} != ''`)
     }
   }
   return parts.join(' UNION ALL ')

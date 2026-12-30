@@ -98,8 +98,8 @@ export function aspectRatioValue(raw) {
 }
 
 export function cleanRefLabel(label) {
-  const parts = String(label || '').split('·')
-  return (parts.length > 1 ? parts[parts.length - 1] : parts[0])?.trim() || String(label || '')
+  const text = String(label || '')
+  return (text.endsWith('·场景母版') ? text.slice(0, -'·场景母版'.length) : text).trim() || text
 }
 
 export function issueText(item) {

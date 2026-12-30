@@ -1,5 +1,5 @@
-// 九宫格标准摄影机矩阵（数据化 · 来源 sd-asset-engine/references/scene-grid-template.md §二）
-// 用途：场景分析 LLM 为每场从标准机位名中选型（camera_slot），组图/出图提示词消费标准机位语言。
+// 标准场景机位矩阵（数据化 · 源自 sd-asset-engine 机位模板）
+// 用途：场景分析 LLM 为每场从标准机位名中选型（camera_slot），单场出图与组级同源组图提示词消费标准机位语言。
 // 纪律：机位名与说明是方法论标准数据，逐字取自模板；LLM 只做选型，代码不做关键词推断（AGENTS.md §4）。
 export const SCENE_CAMERA_MATRICES = [
   {

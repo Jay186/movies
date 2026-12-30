@@ -128,30 +128,23 @@ export async function buildStoryboardStageContext(episodeIdInput, { engine: engi
         entry.maxImageRefs = prep.maxVideoRefs
         entry.maxAudioRefs = prep.audioSlotCount
         const refs = prep.collector.refs || []
-        const { picNum, sceneMasters, supplementaryRefs } = computeRefSlotNumbers(refs)
+        const { picNum } = computeRefSlotNumbers(refs)
         const { audioRefs } = buildSegmentAudioRefs(shots, prep.collector, prep.audioSlotCount)
 
         entry.refs = refs.map((r, idx) => {
           const pic = picNum(r)
-          const supplementary = supplementaryRefs.has(r)
-          const subjectNum = (r.kind === 'continuity' || r.kind === 'endframe' || supplementary) ? null : idx + 1
-          const master = supplementary ? sceneMasters.get(r.assetId) : null
-          const masterIdx = master ? refs.indexOf(master) : -1
+          const subjectNum = (r.kind === 'continuity' || r.kind === 'endframe') ? null : idx + 1
           return {
             key: `ref-${idx + 1}`,
             kind: r.kind || '',
             label: String(r.label || ''),
             sourceName: String(r.sourceName || r.label || ''),
             labelEn: String(r.labelEn || ''),
-            slotRole: String(r.slotRole || ''),
             assetId: r.assetId ?? null,
             imageUrl: String(r.image || ''),
             hasImage: !!pic,
             picNum: pic,
             subjectNum,
-            masterSubjectNum: masterIdx >= 0 ? masterIdx + 1 : null,
-            masterPicNum: master ? picNum(master) : null,
-            masterLabel: master ? String(master.label || '') : '',
             appear: appearListOf(r, prep.appearances),
             desc: String(r.desc || ''),
           }

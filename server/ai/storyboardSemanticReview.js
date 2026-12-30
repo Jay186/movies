@@ -51,14 +51,20 @@ export async function prepareStoryboardSource(scope = {}, { complete, requestOpt
   const beats = list(scope.beats).map(beatView)
   const sourceFp = storyboardReviewSourceFingerprint(scope, assets)
   const unprepared = beats.filter((beat) => beat.kind !== 'dialogue' && !confirmed(beat))
-  try {
-    if (!scriptOf(scope)) throw new Error('语义基线缺少本场剧本原文')
-    if (!beats.length) throw new Error('语义基线尚无拍点；请先从本场原文构建临时拍点')
-    if (beats.some((beat) => !Number.isSafeInteger(beat.ordinal) || beat.ordinal <= 0 || !beat.sourceText)
-      || new Set(beats.map((beat) => beat.ordinal)).size !== beats.length) throw new Error('语义基线拍点编号或原文无效')
-    for (const beat of beats) {
-      if (!evidenceInSource(beat.sourceText, scriptOf(scope))) throw new Error(`拍点 ${beat.ordinal} 不属于本场原文`)
+  // 确定性拍点数据校验与 AI 要点提炼分开归类：只有 beats-invalid 必须硬拦；
+  // AI 要点提炼抖动（facts-failed）由 prepareSceneReview 降级回拍点原文继续跑。
+  if (!scriptOf(scope)) return { status: 'unprepared', errorKind: 'beats-invalid', sourceFp, beats, error: '语义基线缺少本场剧本原文' }
+  if (!beats.length) return { status: 'unprepared', errorKind: 'beats-invalid', sourceFp, beats, error: '语义基线尚无拍点；请先从本场原文构建临时拍点' }
+  if (beats.some((beat) => !Number.isSafeInteger(beat.ordinal) || beat.ordinal <= 0 || !beat.sourceText)
+    || new Set(beats.map((beat) => beat.ordinal)).size !== beats.length) {
+    return { status: 'unprepared', errorKind: 'beats-invalid', sourceFp, beats, error: '语义基线拍点编号或原文无效' }
+  }
+  for (const beat of beats) {
+    if (!evidenceInSource(beat.sourceText, scriptOf(scope))) {
+      return { status: 'unprepared', errorKind: 'beats-invalid', sourceFp, beats, error: `拍点 ${beat.ordinal} 不属于本场原文` }
     }
+  }
+  try {
     const candidates = unprepared.length ? parseBeatFactCandidates(await request(complete,
       buildBeatFactMessages(unprepared, { stableKey: scope.stableKey }), requestOptions, 'storyboard-source-prepare'), unprepared) : new Map()
     return { status: 'prepared', sourceFp, beats: beats.map((beat) => {
@@ -70,7 +76,7 @@ export async function prepareStoryboardSource(scope = {}, { complete, requestOpt
         baselineStatus: facts.length ? 'prepared-facts' : 'prepared-empty' }
     }) }
   } catch (error) {
-    return { status: 'unprepared', sourceFp, beats, error: error.message }
+    return { status: 'unprepared', errorKind: 'facts-failed', sourceFp, beats, error: error.message }
   }
 }
 
@@ -225,7 +231,8 @@ function checkedReview(parsed, shots, sources, candidate) {
   // 因此只让其它诊断决定 verdict；issues 为空时仍由上面那条「结论与清单不一致」把 verdict 降成
   // uncertain（与旧行为逐字一致）。
   const verdictBlockingDiagnostics = diagnostics.filter((entry) => !entry.startsWith(DROPPED_ISSUE_PREFIX))
-  return { verdict: verdictBlockingDiagnostics.length ? 'uncertain' : parsed.verdict, issues, diagnostics }
+  return { verdict: verdictBlockingDiagnostics.length ? 'uncertain' : parsed.verdict, issues, diagnostics,
+    formatDegraded: verdictBlockingDiagnostics.length > 0 }
 }
 
 async function review(stage, scope, candidateInput, assets, options) {
@@ -298,10 +305,16 @@ async function review(stage, scope, candidateInput, assets, options) {
     // 旧口径在本镜无问题时回落到 result.verdict，于是场里任一镜有问题（或复核员给不出结论）
     // 就会把全 8 镜一起标成待核对——用户要的是「红条只卡那一镜」，不是整场连坐。
     // 场景级 verdict 仍在 result 里供告警文案使用，但不再污染逐镜状态。
+    // 审稿证明与「拿不准 vs 明确冲突」对齐（2026-12-27）：
+    // ① result.failed（审稿请求/基线失败、根本没审成）绝不发 pass 假证——全镜落 uncertain，人工确认可覆盖；
+    // ② 模型主动判 uncertain（非格式降级）时，疑点镜落 uncertain 允许人工确认，无疑点镜仍 pass 不连坐；
+    // ③ 明确 clear-conflict 或格式降级（formatDegraded）维持原判据，有证据冲突不被格式抖动洗白。
     const confirmed = issues.filter((issue) => !issue.advisory)
-    const status = confirmed.length ? 'clear-conflict' : issues.length ? 'uncertain' : 'pass'
+    const status = result.failed ? 'uncertain'
+      : !result.formatDegraded && result.verdict === 'uncertain' ? (issues.length ? 'uncertain' : 'pass')
+        : (confirmed.length ? 'clear-conflict' : issues.length ? 'uncertain' : 'pass')
     return { version: VERSION, stage, status, reviewer: 'model', sourceFp, shotNumber: shot.shotNumber,
-      shotFp: contentFingerprint(shot), ...(issues.length ? { issues } : {}) }
+      shotFp: contentFingerprint(shot), ...(issues.length && !result.failed ? { issues } : {}) }
   }) }
 }
 

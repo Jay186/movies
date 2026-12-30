@@ -37,9 +37,12 @@ function settle(result) {
   _settleConfirm(current.value.id, result)
 }
 
-// 输入型对话框：确认回传用户输入的字符串，取消 / 关闭回传 null；确认框仍是 boolean
+// 输入型对话框：确认回传用户输入的字符串，取消 / 关闭回传 null；确认框默认仍是 boolean（可用 cancelValue/dismissResult 定制）
 function cancel() {
-  settle(isInput.value ? null : false)
+  settle(isInput.value ? null : current.value?.cancelValue ?? false)
+}
+function dismiss() {
+  settle(isInput.value ? null : current.value?.dismissResult ?? false)
 }
 function confirm() {
   if (!isInput.value) { settle(true); return }
@@ -52,7 +55,7 @@ function onKeydown(e) {
   if (!current.value) return
   if (e.key === 'Escape') {
     e.preventDefault()
-    cancel()
+    dismiss()
     return
   }
   if (e.key === 'Tab') {
@@ -105,7 +108,7 @@ onBeforeUnmount(() => {
   <div
     v-if="current"
     class="fixed inset-0 z-[400] flex items-center justify-center p-5"
-    @click.self="current.dismissOnBackdrop && settle(false)"
+    @click.self="current.dismissOnBackdrop && dismiss()"
   >
     <div class="absolute inset-0 bg-black/65 backdrop-blur-[2px]"></div>
 

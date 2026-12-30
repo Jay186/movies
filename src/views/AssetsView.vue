@@ -39,7 +39,10 @@ const imageModelHint = computed(() => (
   modelConfigStore.loaded ? MODEL_CONFIG_TEXT.imageSelectEmpty : MODEL_CONFIG_TEXT.imageSelectPlaceholder
 ))
 
-const activeTab = ref('characters')
+const activeTab = ref(['characters', 'scenes', 'props'].includes(String(route.query.tab || '')) ? String(route.query.tab) : 'characters')
+watch(() => route.query.tab, (t) => {
+  if (['characters', 'scenes', 'props'].includes(String(t || ''))) activeTab.value = String(t)
+})
 const mode = ref('standard')
 const showAddDialog = ref(false)
 const dialogType = ref(TYPE_CHARACTER)
@@ -251,7 +254,7 @@ function exportLedgerMd() {
   lines.push('', '## 三、M形态声明', '')
   lines.push('- M2（图已入库）：' + (d.statusTable.filter((r) => r.form === 'M2').map((r) => r.assetKey).join('、') || '无'))
   lines.push('- M1（编号已定、图未出）：' + (d.statusTable.filter((r) => r.form === 'M1').map((r) => r.assetKey).join('、') || '无'))
-  // 九宫格治理刀③：最近 H3 出片 9 图槽形态随台账导出（与服务端 slot-audit 审计同源）
+  // 最近 H3 出片 9 图槽形态随台账导出（与服务端 slot-audit 审计同源）
   if (Array.isArray(d.h3Feeds) && d.h3Feeds.length) {
     lines.push('', '## 四、最近 H3 出片参考（实际喂进 9 图槽的资产）', '')
     for (const feed of d.h3Feeds) {
@@ -3008,8 +3011,8 @@ function genDesc(item) { return item.name + '：' + (item.description || '') }
               </tbody>
             </table>
 
-            <!-- 九宫格治理刀③：最近 H3 出片的 9 图槽实际形态（ai_calls slot-audit 回显）——
-                 九宫格/母版到底喂没喂进 H3 在台账一眼可见，不再需要查库或看服务端日志 -->
+            <!-- 最近 H3 出片的 9 图槽实际形态（ai_calls slot-audit 回显）——
+                 各资产参考到底喂没喂进 H3 在台账一眼可见，不再需要查库或看服务端日志 -->
             <template v-if="ledger.h3Feeds && ledger.h3Feeds.length">
               <div class="mb-2 mt-5 text-2xs font-medium text-text-secondary">最近 H3 出片参考（实际喂进 9 图槽的资产）</div>
               <div v-for="feed in ledger.h3Feeds" :key="feed.id" class="mb-2 rounded-lg border border-border/60 bg-bg-secondary px-3 py-2">

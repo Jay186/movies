@@ -4,9 +4,14 @@ import { getEffectiveRunningHub, resolveWorkflowId } from '../modelConfig.js'
 import { nodeMapForWorkflowKey } from './videoEngines.js'
 import { logAiCall } from './aiLog.js'
 import { mimeFromExt, assertSafeDownloadTarget, uploadsUrlToAbs, allowHosts } from './shared.js'
+import { fetchWithProxyFallback } from '../httpFetch.js'
+import undiciPkg from 'undici'
+import { File as BufferFile } from 'node:buffer'
 import fs from 'node:fs'
 import path from 'node:path'
 import https from 'node:https'
+
+const { FormData: UndiciFormData } = undiciPkg
 
 // nodeMap 是代码资产，保持静态。baseURL / apiKey / workflowId 均走运行时配置（AI 模型配置
 // 热生效），不再做加载期快照；baseURL 为空时回落 config.runninghub.baseURL（首启 seed 来源）。
@@ -30,17 +35,15 @@ function currentApiKey() {
   return apiKey
 }
 
-async function fetchWithTimeout(url, options = {}, timeoutMs = config.timeouts.http.default) {
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
-  try {
-    return await fetch(url, { ...options, signal: controller.signal })
-  } catch (e) {
-    if (e.name === 'AbortError') throw new Error(`请求超时（${Math.round(timeoutMs / 1000)} 秒）`)
-    throw e
-  } finally {
-    clearTimeout(timer)
-  }
+// 默认只在代理本身不可达时回退直连（非幂等提交不会因上游断连而重复下单）；
+// 上传与查询等安全请求传 retryDirectOnNetworkError: true 允许网络失败回退直连。
+async function fetchWithTimeout(url, options = {}, timeoutMs = config.timeouts.http.default, { retryDirectOnNetworkError = false } = {}) {
+  return fetchWithProxyFallback(url, options, {
+    timeoutMs,
+    proxy: config.runninghub.proxy,
+    connectTimeoutMs: config.runninghub.connectTimeoutMs,
+    retryDirectOnNetworkError,
+  })
 }
 
 const uploadCache = new Map()
@@ -180,13 +183,13 @@ async function uploadBinary(source, { cacheKey, pickValue, fallbackName }) {
     mimeType = mimeFromExt(filename)
   }
 
-  const formData = new FormData()
-  formData.append('file', new Blob([buffer], { type: mimeType }), filename)
+  const formData = new UndiciFormData()
+  formData.append('file', new BufferFile([buffer], filename, { type: mimeType }))
   const res = await fetchWithTimeout(`${currentBaseURL()}/openapi/v2/media/upload/binary`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${currentApiKey()}` },
     body: formData,
-  }, UPLOAD_TIMEOUT_MS)
+  }, UPLOAD_TIMEOUT_MS, { retryDirectOnNetworkError: true })
   const jr = await res.json()
   const data = jr.data || {}
   const value = pickValue(data)
@@ -243,7 +246,7 @@ async function queryOutputsV1(taskId) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ apiKey: currentApiKey(), taskId }),
-  })
+  }, config.timeouts.http.default, { retryDirectOnNetworkError: true })
   return res.json()
 }
 
@@ -266,7 +269,7 @@ async function queryOutputsV2(taskId, apiKey = '') {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey || currentApiKey()}` },
     body: JSON.stringify({ taskId }),
-  })
+  }, config.timeouts.http.default, { retryDirectOnNetworkError: true })
   return res.json()
 }
 

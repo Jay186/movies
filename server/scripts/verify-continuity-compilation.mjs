@@ -7,7 +7,7 @@ import assert from 'node:assert/strict'
 import Database from 'better-sqlite3'
 import { parse } from '../../node_modules/@babel/parser/lib/index.js'
 import { parseSemanticArray, normalizeShotSemantics, resolveCharacterVisibility } from '../ai/shotSemantics.js'
-import { compileVideoSemantics, sourceFingerprint, validateVideoSemantics } from '../ai/videoSemantics.js'
+import { compileVideoSemantics, sourceFingerprint } from '../ai/videoSemantics.js'
 import { validateScriptBeatContract } from '../ai/scriptBeatCoverage.js'
 import { applyShotTimingPlan, timingSource } from '../ai/shotTimingPlan.js'
 
@@ -24,7 +24,6 @@ assert(characterRow && sceneRow && scriptSceneRow, '缺少真实 UI 保存的角
 const counts = Object.fromEntries(['characters', 'scenes', 'shots'].map((table) => [table, db.prepare(`SELECT count(*) AS n FROM ${table}`).get().n]))
 db.close()
 const { buildShotVideoPromptV4, buildSegmentVideoPromptV4, createRefCollector, segmentCharacterAppearancesOf } = await import('../ai/compileShot.js')
-const { englishSourceFp } = await import('../ai/shotEnglish.js')
 const { computeSegmentContentFp } = await import('../ai/shared.js')
 
 const checks = []
@@ -77,12 +76,10 @@ check('非法 presence 与画内台词冲突可见，不静默吞掉', () => {
   assert(resolveCharacterVisibility({ ...shot, characterPresence: '{}' }).errors.length)
   assert(resolveCharacterVisibility({ ...shot, characterPresence: [{ name: A, mode: 'offscreen' }], dialogue: [{ character: A, text: '声音', offscreen: false }] }).errors.length)
 })
-check('结构改动使语义/快照失效但不触发英文重翻，数组与 JSON 指纹一致', () => {
+check('结构改动使语义指纹失效，数组与 JSON 指纹一致', () => {
   const changed = { ...shot, character_presence_json: JSON.stringify([{ name: A, mode: 'partial', parts: ['shoulder'], sameInstance: true }, full[1], full[2]]) }
   assert.notEqual(sourceFingerprint(shot), sourceFingerprint(changed))
-  assert.equal(englishSourceFp(shot), englishSourceFp(changed))
   assert.equal(sourceFingerprint(shot), sourceFingerprint({ ...shot, character_presence_json: full }))
-  assert(validateVideoSemantics(changed, compileVideoSemantics(shot)).errors.some((e) => e.code === 'VIDEO_SEMANTICS_STALE'))
 })
 check('成片内容指纹覆盖 presence 和人声，数组/JSON 同义、缺省/空登记不假过时', () => {
   const fp = computeSegmentContentFp({}, [shot])
@@ -317,16 +314,19 @@ check('sourceName 放行合法主体不绕过英文 CJK 守门', () => {
   assert(!cjkScenePrompt.includes(sceneRefs[0].sourceName))
   assert(!cjkScenePrompt.includes(`must show exactly: ${sceneRefs[0].sourceName}`))
 })
-for (const [gm, expected] of [['/uploads/old-master.png', false], ['', true], ['/uploads/current-master.png', true]]) {
-  const scene = { ...sceneRow, id: 90001, title: '验证场景', title_en: 'Verification Space', summary: '固定门窗', summary_en: 'A room with a door and a window.',
-    image_url: '/uploads/current-master.png?v=2', grid_image_url: '/uploads/grid.png', gen_context: JSON.stringify({ gm }) }
-  const sc = createRefCollector({ episodeId: 0, ctx: { ...collectCtx, charRowsAll: [], sceneRows: [scene], sceneTitles: [scene.title] }, scopeLabel: '验证' })
-  sc.collectShot({ ...shot, characters: '[]', scene_assets: [scene.title] }, null)
-  sc.normalizeLayout()
-  check(`场景 grid ${gm ? (expected ? '来源匹配' : '来源失配') : '来源未知'} 参考槽正确`, () => {
-    assert(sc.refs.some((r) => r.image === scene.image_url))
-    assert.equal(sc.refs.some((r) => r.image === scene.grid_image_url), expected)
-  })
+for (const imageUrl of ['/uploads/current-master.png?v=2', '']) {
+  for (const gm of ['/uploads/old-master.png', '', '/uploads/current-master.png']) {
+    const scene = { ...sceneRow, id: 90001, title: '验证场景', title_en: 'Verification Space', summary: '固定门窗', summary_en: 'A room with a door and a window.',
+      image_url: imageUrl, grid_image_url: '/uploads/grid.png', gen_context: JSON.stringify({ gm }) }
+    const sc = createRefCollector({ episodeId: 0, ctx: { ...collectCtx, charRowsAll: [], sceneRows: [scene], sceneTitles: [scene.title] }, scopeLabel: '验证', reportAlerts: false })
+    sc.collectShot({ ...shot, characters: '[]', scene_assets: [scene.title] }, null)
+    sc.normalizeLayout()
+    check(`场景退役九宫格不进参考（母版=${imageUrl ? '有' : '无'}，gm=${gm ? '有' : '无'}）`, () => {
+      assert(!sc.refs.some((r) => r.image === scene.grid_image_url || r.slotRole === 'scene-grid'), 'grid_image_url 任何情况下都不得进入参考槽')
+      if (imageUrl) assert(sc.refs.some((r) => r.image === scene.image_url))
+      else assert(sc.refs.some((r) => r.kind === 'scene' && !r.image), '无母版时应保留纯文字场景主体')
+    })
+  }
 }
 const source = fs.readFileSync(path.join(serverRoot, 'routes/generate-image.js'), 'utf8')
 const ast = parse(source, { sourceType: 'module' })

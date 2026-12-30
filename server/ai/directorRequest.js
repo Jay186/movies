@@ -95,14 +95,14 @@ async function cropGridCell(srcUrl, outName, x, y, w, h) {
 
 /**
  * 把 2×2 四宫格场景图切成单镜图。
- * @param {string} imageUrl 九宫格整图（/uploads/...）
+ * @param {string} imageUrl 四宫格整图（/uploads/...）
  * @param {Array<{id:number}>} shots 最多取前 4 个镜
  * @param {number|null} sceneId 仅用于输出文件名
  */
 export async function splitSceneGrid(imageUrl, shots = [], sceneId = null) {
   const rel = decodeURIComponent(String(imageUrl || '').replace(/^\/?uploads\//i, '').split('?')[0])
   const size = readImageSize(path.join(uploadsDir, rel))
-  if (!size?.w || !size?.h) throw new Error(`无法读取九宫格尺寸: ${imageUrl}`)
+  if (!size?.w || !size?.h) throw new Error(`无法读取四宫格尺寸: ${imageUrl}`)
   const cellW = Math.floor(size.w / 2)
   const cellH = Math.floor(size.h / 2)
   const ts = Date.now()

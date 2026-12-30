@@ -40,11 +40,10 @@ export const isLiveRefUrl = (u) => {
 }
 
 // ── AI 生成资产图（角色/场景/道具）分目录落盘 ──────────────────────────
-// 2026-10-28：asset-{type}-* 与场景九宫格此前平铺在 uploads 根目录，现按类型进
+// 2026-10-28：asset-{type}-* 此前平铺在 uploads 根目录，现按类型进
 // assets/{type}/ 子目录。文件名模式不变，只加目录前缀；存量文件与 DB 内 URL
 // 前缀由一次性迁移脚本同步（generated/migrate-asset-images.mjs）。
 export const assetImageRelName = (type, safeId) => `assets/${type}/asset-${type}-${safeId}-${Date.now()}.png`
-export const sceneNinegridRelName = (sceneId) => `assets/scene/scene-${sceneId}-ninegrid-${Date.now()}.png`
 
 // 落盘相对名清洗：允许「子目录/文件名」形式，逐段清洗非法字符，拒绝目录穿越。
 // ziklImage 等底层存图共用；传纯文件名时与旧 path.basename 行为等价（仅清洗段名）。

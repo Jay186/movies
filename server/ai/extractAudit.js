@@ -62,5 +62,17 @@ export function auditExtractVsScript({ scriptContent, characters = [], scenes = 
     })
 
   const ok = !missingCharacters.length && !unmatchedSceneTitles.length
-  return { ok, missingCharacters, unmatchedSceneTitles }
+  // ③ 疑似编造/群演称谓（2026-12-29）：角色名在剧本原文里查无此词、也不是任何对白说话人——
+  // 典型如剧本只写「满殿跪着的人」，提取却编出「百官」并建卡。只告警不删（可能是合理称谓补写），
+  // 交给人工核对；真正的硬剔除走契约 crowd 标记（assetPipeline.normalizeExtractedAssets）。
+  const compactText = text.replace(/\s+/g, '')
+  const suspectCharacters = toNames(characters, 'name')
+    .filter((name) => {
+      const n = name.replace(/\s+/g, '')
+      if (!n) return false
+      if (speakerCounts.has(name)) return false
+      return !compactText.includes(n)
+    })
+    .map((name) => ({ name }))
+  return { ok, missingCharacters, unmatchedSceneTitles, suspectCharacters }
 }

@@ -133,7 +133,6 @@ CREATE TABLE IF NOT EXISTS scenes (
   space_evidence TEXT DEFAULT '',
   spatial_context TEXT DEFAULT '',
   gen_context TEXT DEFAULT '',
-  grid_image_url TEXT DEFAULT '',
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
   FOREIGN KEY (episode_id) REFERENCES episodes(id) ON DELETE CASCADE
 );
@@ -409,6 +408,7 @@ CREATE TABLE IF NOT EXISTS shots (
   shot_fact_bindings_json TEXT DEFAULT '',
   shot_relations_json TEXT DEFAULT '',
   character_presence_json TEXT DEFAULT '',
+  visible_scope TEXT DEFAULT '',
   -- 表演性人声（2026-11-18 用户拍板启用）：台词之外的表演性人声（喘息/惊呼/低鸣/啜泣）。
   -- 契约必产字段，此前无列、落库即丢。翻译时并入声景源（与 sound_effects 同车），不设 _en 列。
   human_voice TEXT DEFAULT '',
@@ -513,8 +513,9 @@ CREATE TABLE IF NOT EXISTS ai_calls (
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
   kind TEXT NOT NULL,             
   model TEXT DEFAULT '',          
-  episode_id INTEGER,             
-  task TEXT DEFAULT '',            
+  episode_id INTEGER,
+  run_id TEXT DEFAULT '',
+  task TEXT DEFAULT '',
   in_tokens INTEGER,              
   out_tokens INTEGER,             
   frames INTEGER,                 
@@ -887,6 +888,35 @@ CREATE TABLE IF NOT EXISTS storyboard_scene_checkpoints (
   created_at TEXT DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_ssc_episode ON storyboard_scene_checkpoints(episode_id, scene_index);
+
+-- ── 分镜提取运行台账（2026-12-27 评测闭环）────────────────────────────────
+-- 每次提取/文件规整/单镜重抽落一行，失败/422/中途异常也落；只做追加式审计，不参与生成主链。
+-- status: success | draft_invalid(422) | partial(500 有部分场已落草稿/可续跑) | failed
+-- trigger: extract | from_file | regenerate；failure_json 存校验码/告警来源计数等失败原因。
+CREATE TABLE IF NOT EXISTS storyboard_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL,
+  episode_id INTEGER,
+  trigger TEXT NOT NULL DEFAULT 'extract',
+  started_at INTEGER,
+  finished_at INTEGER,
+  wall_ms INTEGER,
+  status TEXT NOT NULL DEFAULT 'failed',
+  saved INTEGER DEFAULT 0,
+  error_message TEXT DEFAULT '',
+  validation_error_count INTEGER DEFAULT 0,
+  semantic_pending INTEGER DEFAULT 0,
+  scene_count INTEGER DEFAULT 0,
+  shot_count INTEGER DEFAULT 0,
+  llm_calls INTEGER DEFAULT 0,
+  llm_failures INTEGER DEFAULT 0,
+  in_tokens INTEGER DEFAULT 0,
+  out_tokens INTEGER DEFAULT 0,
+  failure_json TEXT DEFAULT '{}',
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_storyboard_runs_episode ON storyboard_runs(episode_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_storyboard_runs_run ON storyboard_runs(run_id);
 
 -- 项目级资产命名规则（角色/道具/场景别名 → 统一主名）：由用户在「全剧命名规则」弹窗维护，
 -- 提取时注入提示词、落库前代码强制归一，防止跨集同一角色/道具裂成多个名字。

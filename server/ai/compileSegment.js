@@ -48,6 +48,13 @@ export function loadSegment(segmentId) {
   return { segment, shots }
 }
 
+// 段级看片驳回意见的唯一活输入：segments.retry_feedback（旧 params.retryNote 仅作兼容回退）。
+// 不回落 video_review_json 历史——分镜改动后清空 retry_feedback 是有意的，回落会让旧意见复活。
+export function segmentRepairFeedbackOf(segment, params = {}) {
+  const live = String(segment?.retry_feedback || '').trim()
+  return live || String(params?.retryNote || '').trim()
+}
+
 // 参考类型的中文标签：告警/阻断文案用（用户看的是「场景/道具/角色」，不是 kind 枚举）。
 // 与 compileShot.js kindLabelZh 同文案口径——该函数未导出，此处同形复制，避免同一问题
 // 在镜路径与段路径显示成两种说法。
@@ -68,7 +75,7 @@ function segmentStartOf(shots) {
 // 保证界面看到的槽位与出片编译器实际组装的槽位物理同源、绝不漂移。
 // 注意：本函数不抛超槽/缺资产错误、不写告警台账；错误阻断与告警仍由 compileSegmentCard
 // 在原顺序位置执行（预览侧则在 withReadOnlyCompile 内调用本函数，recordAlert 自动不落库）。
-export function collectSegmentReferences({ segment, shots, engine = '', ctx: presetCtx = null }) {
+export function collectSegmentReferences({ segment, shots, engine = '', ctx: presetCtx = null, allowTailAnchor = true }) {
   const episodeId = segment.episode_id
   const firstShot = shots[0]
   // 音色槽数跟随本次出片工作流声明的能力（与镜路径 compileShotCard 同口径）：
@@ -91,8 +98,8 @@ export function collectSegmentReferences({ segment, shots, engine = '', ctx: pre
   // key 只挂中文名（`${名}|`）——refs 条目匹配时按 label/labelEn 双键回退（segAppearOf）。
   const appearances = new Map()
   // 双键登记（2026-10-26 治本）：资产身份 `kind#assetId` + 声明名 `${中文名}|`。
-  // 只按声明名登记的旧写法在两个场景下失配：① 参考显示名被加工（场景双投后的
-  // 「·场景母版/·九宫格多机位」后缀）；② 资产改名而 *_ids_json 仍有效（ID 命中、名字对不上）。
+  // 只按声明名登记的旧写法在两个场景下失配：① 参考显示名被加工（场景参考的
+  // 「·场景母版」后缀）；② 资产改名而 *_ids_json 仍有效（ID 命中、名字对不上）。
   // 任一失配都会让段内第 2 镜起静默丢掉该参考的约束。ID 是本集资产行的稳定身份，优先。
   const noteAppear = (label, k, kind = '', assetId = null) => {
     const add = (key) => {
@@ -127,7 +134,7 @@ export function collectSegmentReferences({ segment, shots, engine = '', ctx: pre
   let tailAnchorUrl = ''
   const transitionIn = String(firstShot.transition_in || firstShot.transitionIn || '').trim().toLowerCase()
   const segStart = segmentStartOf(shots)
-  if (!isHardCutTransition(transitionIn) && shouldCarryContinuityToNextShot(firstShot)) {
+  if (allowTailAnchor && !isHardCutTransition(transitionIn) && shouldCarryContinuityToNextShot(firstShot)) {
     // 严格只取「时间轴上紧邻的上一段」（candidates 第一条即 seg_end 最大的前段），绝不跨过未出片的中段
     // 去拿更早段的尾帧错配（旧版 LIMIT 5 再 .find(video_generated) 会跨缺段抓更早尾帧，与镜级 M1 缺镜不跨接同理）。
     const prevCandidates = query(
@@ -193,14 +200,14 @@ export function buildSegmentAudioRefs(shots, collector, audioSlotCount) {
   return { audioRefs, speakingOrder }
 }
 
-export async function compileSegmentCard({ segment, shots, params = {}, updateProgress = () => {}, engine = '' }) {
+export async function compileSegmentCard({ segment, shots, params = {}, updateProgress = () => {}, engine = '', allowTailAnchor = true } = {}) {
   // （2026-11-22 中英双轨退役）原 readOnly 门（预编译稿写库 / 段级英文懒同步跳过）已随两个
   // 写库点删除——本函数现为纯内存组装 + 编译期现场翻译，预览与出片共用同一行为。
   const episodeId = segment.episode_id
   const firstShot = shots[0]
   const {
     audioSlotCount, maxVideoRefs, ctx, combatInfo, collector, appearances, tailAnchorUrl,
-  } = collectSegmentReferences({ segment, shots, engine })
+  } = collectSegmentReferences({ segment, shots, engine, allowTailAnchor })
   // 与镜路径同口径（compileShotCard :426）：段路径此前只把摘图台账返回、执行器不消费，
   // 超槽时静默摘掉末尾参考（常常是场景图）并照常提交、照常扣费。段是一段一次生成，
   // 摘图的代价是「本段环境/外观失去权威源」且用户无从得知，故同样在提交前阻断。
@@ -233,6 +240,18 @@ export async function compileSegmentCard({ segment, shots, params = {}, updatePr
     })
   }
   const refs = collector.refs
+  // 主体英文名缺失（2026-12-30，与镜路径 assetNameEnMissing 同口径）：缺 name_en 时
+  // subject_definitions / retention 退化为通用占位 "reference N"，只告警不阻断。
+  for (const r of refs) {
+    if (!['character', 'scene', 'prop'].includes(r.kind)) continue
+    if (String(r.labelEn || '').trim()) continue
+    recordAlert({
+      episodeId: Number(episodeId), shotId: firstShot.id, shotNumber: firstShot.shot_number,
+      source: 'assetNameEnMissing', level: 'warn',
+      message: `段 ${segment.segment_number} 的${kindLabelZhOf(r.kind)}「${r.label}」缺英文名（name_en）：出片提示词里该主体只能退化为通用占位 reference N（提示词主体无名，多主体时易被模型当成无关联对象）。请到设定页重新保存该资产以补齐英文名`,
+      detail: JSON.stringify({ kind: r.kind, label: r.label, labelEn: '' }).slice(0, 1000),
+    })
+  }
   // 缺图允许文字出片；只有「资产名根本不存在」才阻断——两者在 collector.missing 里已分 reason。
   const missingAssets = (collector.missing || []).filter((item) => item.reason === 'asset')
   if (missingAssets.length) {
@@ -304,6 +323,10 @@ export async function compileSegmentCard({ segment, shots, params = {}, updatePr
   const useCtxirPipeline = isCtxirPipeline(params)
   const useSixsegPipeline = isSixsegPipeline(params)
   const useBuiltinAssembly = !useCtxirPipeline && !useSixsegPipeline
+  // 看片驳回意见（live 的 segments.retry_feedback，旧 params.retryNote 兼容回退）：
+  // ctxir/sixseg 进中文简报消费；builtin 不消费（中文意见不进英文装配器），但同样保留不静默清空——
+  // 否则默认管线重出会把用户刚写的驳回意见抹掉（2026-12-28 复核发现）。
+  const repairFeedback = segmentRepairFeedbackOf(segment, params)
   let sixsegMeta = null
   const ctxirMeta = { pipeline: useCtxirPipeline ? 'ctxir' : 'builtin', irTaskId: null, usage: null }
   // 站位织入兜底标记：仅 builtin 装配路径消费（__onBlockingFallback 回调），ctxir 分支恒 false。
@@ -312,6 +335,7 @@ export async function compileSegmentCard({ segment, shots, params = {}, updatePr
   // 原先声明在 else 块内，首镜缺可用入口态的段一走到那里就 ReferenceError（2026-12-22 ep52 段 560 实证）。
   let blockingWeaveEntries = []
   let prompt = ''
+  let briefZh = ''
   if (useCtxirPipeline) {
     updateProgress({ phase: '构建中文简报...' })
     // 段归一化时长：与下方 builtin 路径的 normalizedDuration 同口径（计算式相同，
@@ -320,7 +344,8 @@ export async function compileSegmentCard({ segment, shots, params = {}, updatePr
       config.video?.shotDurationMax ?? 15,
       Math.max(config.video?.shotDurationMin ?? 4, Math.ceil(Math.round(Number(segment.duration) * 1000) / 1000 || Math.round(shots.reduce((a, s) => a + (Number(s.duration) || 0), 0) * 1000) / 1000))
     )
-    const built = buildIrBrief({ segment, shot: firstShot, shots, refs, audioRefs, ctx, duration: ctxirDuration, ratio: params.aspectRatio })
+    const built = buildIrBrief({ segment, shot: firstShot, shots, refs, audioRefs, ctx, duration: ctxirDuration, ratio: params.aspectRatio, repairFeedback })
+    briefZh = built.brief || ''
     const ir = await runContextIr({ ...built, updateProgress })
     if (!ir.ok) throw new Error(`段 ${segment.segment_number} 的智能增强文稿未完成：${ir.reason}`)
     // F5 字数关口：IR 稿为空 / 超限 = 硬失败 + 告警（不裁剪——结构稿标签不可机械裁）。
@@ -351,10 +376,11 @@ export async function compileSegmentCard({ segment, shots, params = {}, updatePr
       segment, shots, refs, audioRefs,
       slotNumbers: computeRefSlotNumbers(refs),
       ctx, duration: segDuration, ratio: params.aspectRatio,
-      episodeId, updateProgress,
+      episodeId, updateProgress, repairFeedback,
     })
     if (!r.ok) throw new Error(`段 ${segment.segment_number || segment.id} 的自写六段提示词未完成：${r.reason}`)
     prompt = r.prompt
+    briefZh = r.brief || ''
     sixsegMeta = r.meta
   } else {
   // ── 段级站位/声景英文内存转写（2026-11-22 中英双轨退役）──────────────────
@@ -532,8 +558,20 @@ export async function compileSegmentCard({ segment, shots, params = {}, updatePr
     }
   }
 
+  // 中文简报对照（只读归档用，纯 CPU 的 buildIrBrief，零 LLM、不改 effectivePrompt 一个字节）：
+  // ctxir / sixseg 已在各自分支取模型真实输入简报；builtin 出片走英文逐镜拼装，这里额外附中文简报供页面「中文对照」查看。
+  if (!briefZh) {
+    try {
+      briefZh = buildIrBrief({
+        segment, shot: firstShot, shots, refs, audioRefs, ctx,
+        duration: normalizedDuration, ratio: params.aspectRatio, repairFeedback,
+      }).brief || ''
+    } catch { briefZh = '' }
+  }
+
   return {
     effectivePrompt: prompt,
+    briefZh,
     refs,
     audioRefs,
     audioList: audioRefs.map((a) => a.audio),
@@ -551,7 +589,9 @@ export async function compileSegmentCard({ segment, shots, params = {}, updatePr
     usage: useSixsegPipeline ? null : ctxirMeta.usage,
     // 自写六段追溯（尝试次数/词数/字符数/软提示）；token 用量仍记在 ai_calls，不混入 usage 语义
     sixsegMeta: useSixsegPipeline ? sixsegMeta : null,
-    rawFeedback: params.retryNote || '',
+    // 段级返工计数回传：三条管线统一回传 live 的驳回意见——ctxir/sixseg 已消费进简报；
+    // builtin 不消费但保留（finalizeV4Segment 据此 +1 并保留），避免默认管线重出时把驳回意见清空。
+    rawFeedback: repairFeedback,
     sampling: null,
     droppedByTrim: collector?.droppedByTrim || [],
     droppedByDedupe: collector?.droppedByDedupe || [],

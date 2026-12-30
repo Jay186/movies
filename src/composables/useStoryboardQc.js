@@ -96,6 +96,33 @@ export function useStoryboardQc({ getStore = useProjectStore, onLocateShot } = {
     return [...m.values()].sort((a, b) => b.count - a.count)
   })
 
+  let scanSeq = 0
+  function applyScanResult(res) {
+    const userErrors = Array.isArray(res?.userErrors) ? res.userErrors : []
+    contractScan.value = {
+      issues: res?.issues || [],
+      scannedAt: res?.scannedAt || '',
+      userIssueCount: res?.userIssueCount,
+      userWarnings: res?.userWarnings || [],
+      userErrors,
+      quality: res?.quality || null,
+    }
+    // 收敛持久化的剩余修复清单：用户手动改镜/重扫后，已修好的项不再留在会话清单里显示
+    // （原先只有再点一次自动修复或手动关闭才会清，红条归零后旧清单仍跨刷新残留）。
+    if (fixRemaining.value.length) {
+      const keys = new Set(userErrors.map((e) => `${String(e.shotNumber || '')}:${String(e.code || '')}`))
+      const codes = new Set(userErrors.map((e) => String(e.code || '')))
+      const beforeLen = fixRemaining.value.length
+      fixRemaining.value = fixRemaining.value.filter((it) => {
+        if (!it.code || it.code === 'LOCKED_TIMELINE') return true
+        const num = String(it.shotNumber || '')
+        return keys.has(`${num}:${it.code}`) || (!num && codes.has(it.code))
+      })
+      if (fixRemaining.value.length !== beforeLen && store.currentEpisodeId) {
+        saveFixRemaining(store.currentEpisodeId)
+      }
+    }
+  }
   async function runContractScan() {
     if (!store.currentEpisodeId || contractScanning.value || !store.totalShots) {
       if (!store.totalShots) contractScan.value = { issues: [], scannedAt: '', quality: null, userErrors: [], userWarnings: [], userIssueCount: 0 }
@@ -103,20 +130,26 @@ export function useStoryboardQc({ getStore = useProjectStore, onLocateShot } = {
     }
     contractScanning.value = true
     contractScanError.value = ''
+    const seq = ++scanSeq
     try {
       const res = await api.scanStoryboardContract(store.currentEpisodeId)
-      contractScan.value = {
-        issues: res?.issues || [],
-        scannedAt: res?.scannedAt || '',
-        userIssueCount: res?.userIssueCount,
-        userWarnings: res?.userWarnings || [],
-        userErrors: res?.userErrors || [],
-        quality: res?.quality || null,
-      }
+      if (seq === scanSeq) applyScanResult(res)
     } catch (e) {
-      contractScanError.value = e?.message || '请稍后重试'
+      if (seq === scanSeq) contractScanError.value = e?.message || '请稍后重试'
     } finally {
       contractScanning.value = false
+    }
+  }
+  // 小助手保存/撤销后立即复检：不等 1500ms 防抖，不被在途 contractScanning 锁吞掉；
+  // 用 scanSeq 保证晚到的旧响应不会覆盖新结果。
+  async function runContractScanNow() {
+    if (!store.currentEpisodeId || !store.totalShots) return
+    const seq = ++scanSeq
+    try {
+      const res = await api.scanStoryboardContract(store.currentEpisodeId)
+      if (seq === scanSeq) applyScanResult(res)
+    } catch (e) {
+      contractScanError.value = e?.message || '复检失败，请稍后重试'
     }
   }
 
@@ -228,7 +261,7 @@ export function useStoryboardQc({ getStore = useProjectStore, onLocateShot } = {
     issueCount, warningGroups, warningTotal, autoFixing, fixedCount, fixRemaining, remainingGroups,
     semanticReviewing, semanticReviewIssues, semanticReviewSummary, semanticPendingShots,
     shotIdByNumber, resolveShotId,
-    runContractScan, runAutoFix, dismissFixRemaining, reviewStoryboardContent,
+    runContractScan, runContractScanNow, runAutoFix, dismissFixRemaining, reviewStoryboardContent,
     semanticStatus, SEMANTIC_STATUS_LABELS, locateIssue, loadFixRemaining, resetForEpisode,
   }
 }

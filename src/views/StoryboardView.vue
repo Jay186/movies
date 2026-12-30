@@ -1,6 +1,6 @@
 <script setup>
 import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRouter, useRoute } from 'vue-router'
 import { useProjectStore } from '../stores/project'
 import { api } from '../services/api'
 import { confirmDialog, toastInfo, toastWarn, toastError } from '../services/dialog'
@@ -26,12 +26,14 @@ import ShotPositionDialog from '../components/storyboard/ShotPositionDialog.vue'
 import ShotRegenDialog from '../components/storyboard/ShotRegenDialog.vue'
 import ShotVersionsDialog from '../components/storyboard/ShotVersionsDialog.vue'
 import SegmentSoundDialog from '../components/storyboard/SegmentSoundDialog.vue'
+import ShotIssueAssistDialog from '../components/storyboard/ShotIssueAssistDialog.vue'
 
 import { useStoryboardQc } from '../composables/useStoryboardQc'
 import { createAssetMentionTokenizer, hasTimingPlan as shotHasTimingPlan } from '../utils/storyboardWorkbench'
 
 const store = useProjectStore()
 const router = useRouter()
+const route = useRoute()
 
 // 工作台出片任务列表（声明须早于 flatSegments，避免 immediate watch 触发 TDZ）
 const videoJobs = ref([])
@@ -128,6 +130,11 @@ watch(flatSegments, (list) => {
 
 // ── 工作台只读扩展数据（参考包/中文六段/本场剧本原文）与生成历史任务 ──
 const stageContext = ref({ segments: {}, sceneScripts: {}, engine: null })
+// 当前选中分镜所属场的完整剧本原文（供右栏「本场剧本」高亮对照）
+const curSceneScriptText = computed(() => {
+  const sid = selectedItem.value?.scene?.id
+  return sid != null ? String(stageContext.value.sceneScripts?.[sid] || '') : ''
+})
 const stageLoading = ref(false)
 const stageError = ref('')
 const curSegCtx = computed(() => {
@@ -247,6 +254,40 @@ const warningsByShot = computed(() => {
   return map
 })
 
+// ── 三栏工作台布局状态：左分镜目录 · 中央影院舞台 · 右镜头稿 ──
+const leftRailOpen = ref(true)
+const shotRailOpen = ref(true)
+const shotRailWidth = ref(null) // null = 跟随 CSS clamp 默认宽；拖拽后存 px，双击恢复
+const shotRailDragging = ref(false)
+const workspaceColsClass = computed(() => ({
+  'left-closed': !leftRailOpen.value,
+  'right-closed': !shotRailOpen.value,
+}))
+const workspaceStyle = computed(() => (shotRailWidth.value ? { '--rr-w': `${shotRailWidth.value}px` } : {}))
+
+function onRailResizeDown(e) {
+  e.preventDefault()
+  shotRailDragging.value = true
+  const startX = e.clientX
+  const railEl = e.currentTarget?.closest?.('.shot-rail')
+  const startW = railEl?.getBoundingClientRect().width || shotRailWidth.value || 480
+  const move = (ev) => {
+    const maxW = Math.max(360, Math.min(680, Math.round(window.innerWidth * 0.48)))
+    const next = Math.round(startW + (startX - ev.clientX))
+    shotRailWidth.value = Math.max(360, Math.min(maxW, next))
+  }
+  document.body.style.userSelect = 'none'
+  const up = () => {
+    shotRailDragging.value = false
+    document.body.style.userSelect = ''
+    window.removeEventListener('pointermove', move)
+    window.removeEventListener('pointerup', up)
+  }
+  window.addEventListener('pointermove', move)
+  window.addEventListener('pointerup', up)
+}
+function resetRailWidth() { shotRailWidth.value = null }
+
 // ── 引用组件与定位 ──
 const pageRef = ref(null)
 const stageRef = ref(null)
@@ -258,6 +299,7 @@ async function locateShotById(shotId) {
   if (!target) return
   activeModal.value = null
   if (target.key !== selectedKey.value) selectSegment(target.segId, { manual: true })
+  shotRailOpen.value = true
   selectedShotId.value = Number(shotId) || shotId
   const idx = target.shots.findIndex((s) => String(s.id) === String(shotId))
   await nextTick()
@@ -343,9 +385,76 @@ const showImportModel = computed({
 
 async function refreshAfterWrite() {
   await store.refreshStoryboardShots()
-  await Promise.all([loadStageContext(), loadVideoJobs()])
+  await Promise.all([loadStageContext(), loadVideoJobs(), qc.runContractScanNow()])
 }
-function onDialogSaved() { refreshAfterWrite() }
+
+// ── 开拍前小调整（V2 小白引导）分发：单弹窗替换不叠加，复用现有编辑/时长/位置/声音弹窗 ──
+const assistLaunch = ref({ scope: 'guided', initialShotId: null, initialIssueCode: '', seq: 0 })
+let assistSeq = 0
+const editFocusField = ref('')
+
+function openAssistGuided() {
+  assistLaunch.value = { scope: 'guided', initialShotId: null, initialIssueCode: '', seq: ++assistSeq }
+  activeModal.value = 'assist'
+}
+function openAssistForShot({ shot, issueCode } = {}) {
+  assistLaunch.value = { scope: 'shot', initialShotId: shot?.id || null, initialIssueCode: issueCode || '', seq: ++assistSeq }
+  activeModal.value = 'assist'
+}
+function openAssistByIds(shotId, issueCode = '') {
+  const sh = allStoreShots.value.find((s) => Number(s.id) === Number(shotId))
+  assistLaunch.value = { scope: 'shot', initialShotId: sh?.id || shotId || null, initialIssueCode: issueCode || '', seq: ++assistSeq }
+  activeModal.value = 'assist'
+}
+
+const assistBarSummary = computed(() => {
+  const errs = qc.contractScan.value.userErrors || []
+  let autoN = 0
+  for (const it of errs) if (it.guide?.options?.[0]?.kind === 'quickAuto') autoN += 1
+  const manualN = errs.length - autoN
+  if (autoN > 0 && manualN > 0) return `${autoN} 处系统能直接帮你修，${manualN} 处给你推荐改法选一个就行 · 改前自动留底可撤销`
+  if (autoN > 0 && manualN === 0) return `${autoN} 处都是系统能直接修的，点一下帮你调好 · 改前自动留底可撤销`
+  return '给你现成改法选一个就行，或直接在卡上填好那一小格 · 改前自动留底可撤销'
+})
+
+function assetTabForGuide(guide) {
+  const m = String(guide?.title || '').match(/「([^」]+)」/)
+  const name = m?.[1] || ''
+  if (name) {
+    if ((store.characters || []).some((c) => c.name === name)) return 'characters'
+    if ((store.props || []).some((p) => p.name === name)) return 'props'
+  }
+  return 'scenes'
+}
+
+function handleAssistNav({ navTarget, shotId, guide } = {}) {
+  if (navTarget === 'locate') {
+    activeModal.value = null
+    if (shotId != null) locateShotById(shotId)
+    return
+  }
+  if (navTarget === 'qc') { activeModal.value = 'qc'; return }
+  if (navTarget === 'asset') {
+    const tab = assetTabForGuide(guide)
+    activeModal.value = null
+    router.push({ path: '/settings', query: { tab } })
+    return
+  }
+  const sh = allStoreShots.value.find((s) => Number(s.id) === Number(shotId))
+  if (navTarget === 'sound') {
+    const item = sh ? flatSegments.value.find((it) => it.shots.some((s) => Number(s.id) === Number(sh.id))) : null
+    openSoundModal(item || null)
+    return
+  }
+  if (!sh) { activeModal.value = null; return }
+  if (navTarget === 'duration') { activeModal.value = null; handleDurationAsk(sh); return }
+  if (navTarget === 'timing') { activeModal.value = null; openShotModal('timing', sh); return }
+  if (navTarget === 'position') { openPositionFor(sh); return }
+  if (navTarget === 'state') { openShotModal('state', sh); return }
+  editFocusField.value = guide?.focusField || ''
+  openShotModal('edit', sh)
+}
+function onDialogSaved() { editFocusField.value = ''; refreshAfterWrite() }
 async function onTimingSaved() {
   await refreshAfterWrite()
   if (activeModal.value === 'timing') activeModal.value = null
@@ -529,6 +638,28 @@ watch(() => store.currentEpisodeId, (id) => {
   resumeSbProgressIfActive()
 })
 
+// 支持外部跳转（如短片页「去分镜页修改」）带 ?segmentId=&shotId= 定位到指定分镜/镜头；
+// 消费后清掉 query，避免后续用户手动切换分镜被旧参数拉回。
+async function applyRouteQuery() {
+  const segIdRaw = route.query.segmentId
+  const shotIdRaw = route.query.shotId
+  if (segIdRaw == null && shotIdRaw == null) return
+  const segId = Number(segIdRaw)
+  const shotId = Number(shotIdRaw)
+  await nextTick()
+  if (Number.isInteger(segId) && segId > 0 && flatSegments.value.some((x) => x.segId === segId)) {
+    selectSegment(segId, { manual: true })
+  }
+  if (Number.isInteger(shotId) && shotId > 0) {
+    await locateShotById(shotId)
+  } else if (Number.isInteger(segId) && segId > 0) {
+    const target = flatSegments.value.find((x) => x.segId === segId)
+    if (target?.shots[0]?.id != null) await locateShotById(target.shots[0].id)
+  }
+  router.replace({ path: route.path })
+}
+watch(() => [route.query.segmentId, route.query.shotId], () => { applyRouteQuery() })
+
 onMounted(() => {
   document.addEventListener('keydown', onWindowKeydown)
   store.loadAlerts()
@@ -537,6 +668,7 @@ onMounted(() => {
   resumeSbProgressIfActive()
   loadStageContext()
   loadVideoJobs()
+  applyRouteQuery()
 })
 onBeforeUnmount(() => {
   document.removeEventListener('keydown', onWindowKeydown)
@@ -568,6 +700,21 @@ onBeforeUnmount(() => {
       @confirm-enter="goVideo()"
       @go-video="goVideo()"
     />
+
+    <!-- V2 开拍前小调整引导条：仅在有待处理项时出现，一行高度不挤视频区 -->
+    <div v-if="store.totalShots > 0 && qc.issueCount.value > 0" class="assist-guide-bar">
+      <div class="agb-left">
+        <span class="agb-icon">!</span>
+        <div class="agb-text">
+          <span class="agb-title">开拍前帮你看了下，有 {{ qc.issueCount.value }} 处小地方调一下更稳妥</span>
+          <span class="agb-sub">{{ assistBarSummary }}</span>
+        </div>
+      </div>
+      <div class="agb-right">
+        <button type="button" class="btn btn-line btn-xs" @click="activeModal = 'qc'">查看清单</button>
+        <button type="button" class="btn btn-primary btn-sm" @click="openAssistGuided">帮我一起调好 →</button>
+      </div>
+    </div>
 
     <!-- 条件细横幅（默认单行 28px；提醒列表点击展开为浮层，不吃工作区高度） -->
     <div v-if="store.storyboardStale || storyboardAlerts.length" class="alert-strip">
@@ -601,17 +748,20 @@ onBeforeUnmount(() => {
       <button type="button" class="link" @click="loadStageContext">重试</button>
     </div>
 
-    <!-- 三栏工作区 -->
-    <div class="workspace">
+    <!-- 三栏工作区：左分镜目录 · 中央影院舞台 · 右镜头稿 -->
+    <div class="workspace" :class="workspaceColsClass" :style="workspaceStyle">
       <StoryboardLeftRail
+        v-show="leftRailOpen"
         :items="flatSegments"
         :selected-segment-id="selectedItem?.segId ?? null"
         :jobs-by-seg="jobsBySegSummary"
         :stage-segments="stageContext.segments"
+        :errors-by-shot="errorsByShot"
         @select="(segId) => selectSegment(segId, { manual: true })"
+        @collapse="leftRailOpen = false"
       />
 
-      <!-- 中栏 -->
+      <!-- 中栏：视频主视觉舞台 -->
       <main class="center-stage">
         <template v-if="selectedItem">
           <StoryboardStage
@@ -623,6 +773,8 @@ onBeforeUnmount(() => {
             :viewing-job-id="viewingJobId"
             :selected-shot-id="selectedShotId"
             :playing-all="playingAll"
+            :left-rail-open="leftRailOpen"
+            :shot-rail-open="shotRailOpen"
             @update:viewing-job-id="(id) => { viewingJobId = id }"
             @update:selected-shot-id="(id) => { selectedShotId = id }"
             @select-segment="(segId, opts) => selectSegment(segId, { manual: !opts?.autoPlay })"
@@ -630,26 +782,8 @@ onBeforeUnmount(() => {
             @go-video="goVideo()"
             @open-sound="openSoundModal()"
             @open-review="activeModal = 'review'"
-          />
-
-          <StoryboardShotList
-            ref="shotListRef"
-            :item="selectedItem"
-            :seg-ctx="curSegCtx"
-            :selected-shot-id="selectedShotId"
-            :tokenizer="tokenizer"
-            :errors-by-shot="errorsByShot"
-            :warnings-by-shot="warningsByShot"
-            @select-shot="selectShotFromCard"
-            @open-duration="handleDurationAsk"
-            @open-timing="(sh) => openShotModal('timing', sh)"
-            @open-edit="(sh) => openShotModal('edit', sh)"
-            @open-position="openPositionFor"
-            @open-regen="(sh) => openShotModal('regen', sh)"
-            @open-versions="(sh) => openShotModal('versions', sh)"
-            @open-ref="openRefLightbox"
-            @open-sound="openSoundModal()"
-            @saved="refreshAfterWrite"
+            @open-left-rail="leftRailOpen = true"
+            @open-shot-rail="shotRailOpen = true"
           />
         </template>
 
@@ -658,24 +792,70 @@ onBeforeUnmount(() => {
           <div style="font-size:15px;color:var(--text-2);font-weight:500">还没有分镜脚本</div>
           <div style="font-size:12px;color:var(--text-3)">从剧本自动提取，或导入已有的分镜文件</div>
           <div style="display:flex;gap:8px">
+            <button v-if="!leftRailOpen" type="button" class="btn btn-line" @click="leftRailOpen = true">展开分镜目录</button>
             <button type="button" class="btn btn-primary" :disabled="store.aiLoading" @click="reextract">{{ store.aiLoading ? '提取中…' : '从剧本提取分镜' }}</button>
             <button type="button" class="btn btn-line" @click="activeModal = 'import'">导入分镜脚本</button>
           </div>
         </div>
       </main>
 
+      <!-- 右栏：分镜内镜头列表与镜头信息 -->
+      <aside v-show="shotRailOpen && selectedItem" class="shot-rail" :class="{ dragging: shotRailDragging }">
+        <div
+          class="rail-resizer"
+          title="左右拖动调整镜头栏宽度 · 双击恢复默认宽度"
+          @pointerdown="onRailResizeDown"
+          @dblclick="resetRailWidth"
+        ></div>
+        <StoryboardShotList
+          v-if="selectedItem"
+          ref="shotListRef"
+          :item="selectedItem"
+          :seg-ctx="curSegCtx"
+          :selected-shot-id="selectedShotId"
+          :tokenizer="tokenizer"
+          :errors-by-shot="errorsByShot"
+          :warnings-by-shot="warningsByShot"
+          :scene-script="curSceneScriptText"
+          @select-shot="selectShotFromCard"
+          @open-duration="handleDurationAsk"
+          @open-timing="(sh) => openShotModal('timing', sh)"
+          @open-edit="(sh) => openShotModal('edit', sh)"
+          @open-position="openPositionFor"
+          @open-regen="(sh) => openShotModal('regen', sh)"
+          @open-versions="(sh) => openShotModal('versions', sh)"
+          @open-ref="openRefLightbox"
+          @open-sound="openSoundModal()"
+          @open-issue="openAssistForShot"
+          @collapse-rail="shotRailOpen = false"
+          @saved="refreshAfterWrite"
+        />
+      </aside>
     </div>
 
     <!-- 导入弹窗（v-model 兼容） -->
     <ImportStoryboardDialog v-model="showImportModel" :episode-id="store.currentEpisodeId" @imported="handleStoryboardImported" />
 
     <!-- 单镜业务弹窗 -->
+    <ShotIssueAssistDialog
+      v-if="activeModal === 'assist'"
+      :key="assistLaunch.seq"
+      :episode-id="store.currentEpisodeId"
+      :qc="qc"
+      :scope="assistLaunch.scope"
+      :initial-shot-id="assistLaunch.initialShotId"
+      :initial-issue-code="assistLaunch.initialIssueCode"
+      @close="activeModal = null"
+      @open-nav="handleAssistNav"
+      @go-video="goVideo()"
+    />
     <ShotEditDialog
       v-if="activeModal === 'edit' && targetShot"
       :shot="targetShot"
       :episode-id="store.currentEpisodeId"
       :index-in-seg="targetItemMeta.indexInSeg"
-      @close="activeModal = null"
+      :focus-field="editFocusField"
+      @close="activeModal = null; editFocusField = ''"
       @saved="onDialogSaved"
       @open-timing="(sh) => { timingStartMode = ''; openShotModal('timing', sh) }"
       @open-state="(sh) => openShotModal('state', sh)"
@@ -716,6 +896,7 @@ onBeforeUnmount(() => {
       @open-sound="openSoundForTargetShot"
       @switch-shot="switchPositionShot"
       @open-timing="(sh) => { timingStartMode = ''; openShotModal('timing', sh) }"
+      @open-issue="(p) => openAssistByIds(p?.shotId, p?.code)"
     />
     <ShotRegenDialog
       v-if="activeModal === 'regen' && targetShot"
@@ -752,6 +933,8 @@ onBeforeUnmount(() => {
       :qc="qc"
       @close="activeModal = null"
       @locate-shot="locateShotById"
+      @open-issue="(p) => openAssistByIds(p?.shotId, p?.code)"
+      @open-guided="openAssistGuided"
     />
     <ConfirmFailDialog
       v-if="activeModal === 'confirmFail'"

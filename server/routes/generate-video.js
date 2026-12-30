@@ -1,5 +1,5 @@
 import { Router } from 'express'
-import { uploadsUrl, uploadsDir, shotVideoRelName, segmentVideoRelName, continuityTailImagePath } from '../paths.js'
+import { uploadsUrl, uploadsDir, shotVideoRelName, segmentVideoRelName, continuityTailImagePath, uploadsRelative } from '../paths.js'
 import path from 'node:path'
 import fs from 'node:fs'
 import { query, queryOne, execute } from '../db.js'
@@ -11,6 +11,7 @@ import { recordAlert, resolveAlertsByShot, buildPromptDegradeAlert, withReadOnly
 import { enqueueSalvage } from '../salvageWorker.js'
 import { config } from '../config.js'
 import { loadStoryboardReviewContext, semanticStateForStoredShot } from '../ai/storyboardReviewPersistence.js'
+import { evaluateVideoSemanticGate } from '../ai/videoSemanticGate.js'
 import { compileShotCard, createRefCollector, loadStyleAndAssetRows } from '../ai/compileShot.js'
 import { compileSegmentCard, loadSegment } from '../ai/compileSegment.js'
 import { runFfmpeg } from '../ai/ffmpeg.js'
@@ -22,11 +23,16 @@ import { recordQualitySnapshot } from '../ai/qualitySnapshots.js'
 import { qcRenderAfterRender } from '../ai/qcRender.js'
 import { qcSemanticAfterRender, qcIdentityAfterRender } from '../ai/semanticQc.js'
 import { CUT_TOLERANCE_SECONDS, matchRenderedCuts, alignDeclaredCuts, buildBestEffortRenderedTimeline } from '../ai/semanticQcTimeline.js'
-import { qcDialogueAudioAfterRender } from '../ai/audioSyncQc.js'
+import { qcDialogueAudioAfterRender, qcAudioTailCutAfterRender } from '../ai/audioSyncQc.js'
 import { runFeedGate } from '../ai/feedGate.js'
 import { loadSceneSpatialGroups } from '../ai/sceneAnchors.js'
-import { segmentContentFpById } from '../ai/shared.js'
-import { createVideoJob, listJobsForEpisode, registerVideoJobExecutor, videoJobConcurrency, cancelJobsForShots } from '../jobs/videoJobRunner.js'
+import { segmentContentFpById, cleanupStaleUploadTempDirs } from '../ai/shared.js'
+import { isPureTitleCardShot, isLocalStillShot, isLocalRenderShot, extractTitleCardText, segmentHasTitleCards, segmentHasLocalRender, segmentEndsWithTitleCard, splitTitleCardRuns, flattenTitleCardItems, alignLiveRunShots, subRunBlockingPlan } from '../ai/titleCard.js'
+import { parseDialogue } from '../ai/dialogue.js'
+import { validateActionIntent } from '../ai/actionIntent.js'
+import { renderTitleCardMp4, renderStillClip, concatRunsToMp4, probeVideoMedia, countVideoFrames, resolveTitleCardFontFile, TITLE_CARD_FPS } from '../ai/titleCardRender.js'
+import { segmentVideoReview, recordSegmentVideoReview } from '../ai/videoReview.js'
+import { createVideoJob, listJobsForEpisode, registerVideoJobExecutor, videoJobConcurrency, cancelJobById, cancelVideoJobsBatch } from '../jobs/videoJobRunner.js'
 import { VIDEO_ENGINES, DEFAULT_VIDEO_ENGINE, listEnginePacks, workflowKeyForEngine, getEnginePack, engineForWorkflowKey } from '../ai/videoEngines.js'
 import { resolveWorkflowId, getDefaultVideoWorkflowKey } from '../modelConfig.js'
 // 出片提示词管线（builtin/ctxir/sixseg，设计定稿 v2）：可用性判定与白名单（引擎白名单同款 fail loud）
@@ -73,34 +79,66 @@ function jobCancelToken(jobId) {
 // video_jobs.result_json——irTaskId 供超时任务人工打捞对账，usage 供 token 计费对账。
 // 零库迁移：result_json 本就是 TEXT JSON。builtin 任务也落 pipeline（irTaskId/usage 为 null），
 // 队列面板角标才能对全部任务生效。恢复类路径（重启自愈）无 meta 时不写，不覆盖既有值。
+function mergeJobResultJson(jobId, patch) {
+  if (!jobId || !patch || typeof patch !== 'object') return
+  try {
+    const row = queryOne('SELECT result_json FROM video_jobs WHERE id = ?', [jobId])
+    if (!row) return
+    let prev = {}
+    try { prev = JSON.parse(row.result_json || '{}') || {} } catch { prev = {} }
+    execute('UPDATE video_jobs SET result_json = ? WHERE id = ?',
+      [JSON.stringify({ ...prev, ...patch }), jobId])
+  } catch (e) {
+    console.warn(`[/generate/video-v4] result_json 合并回写失败（不影响成片）: job ${jobId}: ${e.message}`)
+  }
+}
+
 function writeJobPipelineMeta(jobId, { pipeline, irTaskId, usage } = {}) {
   if (!jobId || !pipeline) return
-  try {
-    execute('UPDATE video_jobs SET result_json = ? WHERE id = ?',
-      [JSON.stringify({ pipeline: String(pipeline), irTaskId: irTaskId ?? null, usage: usage ?? null }), jobId])
-  } catch (e) {
-    console.warn(`[/generate/video-v4] 管线追溯回写失败（不影响成片）: job ${jobId}: ${e.message}`)
-  }
+  mergeJobResultJson(jobId, { pipeline: String(pipeline), irTaskId: irTaskId ?? null, usage: usage ?? null })
+}
+
+// 当次出片提示词归档：编译成功即把最终提交英文稿与中文简报存进 video_jobs.result_json
+// （零表结构迁移，合并写不覆盖 pipeline/usage），供短片页看片弹窗只读回看历史当次稿。
+function writeJobPromptArchive(jobId, { prompt, briefZh } = {}) {
+  const text = String(prompt || '').trim()
+  if (!jobId || !text) return
+  mergeJobResultJson(jobId, { prompt: String(prompt), briefZh: String(briefZh || '') })
 }
 
 // 提交前校验（轻量、纯库内查询）：分镜容器契约 + 重试保护 + 参考图预检。
 // 任何一项不过都快速 4xx 失败，不建任务单不排队。
 // （2026-11-22 中英双轨退役：原「英文版就绪 422 门」随英文列体系删除——英文在编译期现场翻译，
 //  翻译失败直接报错可重试，不再有预存英文的 stale 概念。）
-function validateVideoSubmission(requestedShot, { forceRetry, segmentData = null } = {}) {
+// 与短片页卡片、任务队列面板一致的对外称呼：页面上的「分镜」= 内部一个 segment（一次生成单元），
+// 编号为「场号-段内序号」（如 分镜 1-2）；镜头本身用 shot_number（如 镜 1-3），不再混用「段 N」。
+function segmentUnitLabel(segment, shots = [], segmentId = segment?.id) {
+  if (!segment) return ''
+  const segNo = segment.segment_number
+  const sceneNo = segment.scene_number ?? shots[0]?.scene_number
+  const code = segNo != null && sceneNo != null ? `${sceneNo}-${segNo}` : String(segNo ?? segmentId ?? '?')
+  return `分镜 ${code}`
+}
+
+export function validateVideoSubmission(requestedShot, { forceRetry, segmentData = null, preview = false, confirmUnverified = false } = {}) {
   const segment = segmentData?.segment
   const unitShots = segmentData?.shots ?? [requestedShot]
-  if (!unitShots.length) return { ok: false, status: 422, error: '段内没有镜头' }
+  if (!unitShots.length) return { ok: false, status: 422, error: '分镜内没有镜头' }
   const shot = unitShots[0]
-  const unitLabel = segment ? `段 ${segment.segment_number}` : `镜 ${shot.shot_number}`
-  // 段按镜头总长提交，避免工作流静默拉长或截断越界时长。
+  const unitLabel = segment ? segmentUnitLabel(segment, unitShots) : `分镜 ${shot.shot_number || shot.id}`
+  const cardShotNumbers = new Set(unitShots.filter(isLocalRenderShot).map((row) => String(row.shot_number)))
+  const allCard = unitShots.every(isLocalRenderShot)
+  const isCardDurationIssue = (code, shotNumber) =>
+    (code === 'DURATION_INVALID' && cardShotNumbers.has(String(shotNumber)))
+    || (allCard && code === 'SEGMENT_DURATION_INVALID')
+  // 段按镜头总长提交，避免工作流静默拉长或截断越界时长（纯本地字卡段不受 AI 4s 下限限制）。
   if (segment) {
     const sum = unitShots.reduce((total, row) => total + (Number(row.duration) || 0), 0)
     const min = Math.max(1, Number(config.storyboard?.durationMin) || 4)
     const max = Math.max(min, Number(config.storyboard?.durationMax) || 15)
-    if (sum < min - 0.001 || sum > max + 0.001) {
+    if ((!allCard && sum < min - 0.001) || sum > max + 0.001) {
       return { ok: false, status: 422, segmentDurationInvalid: true,
-        error: `${unitLabel} 总时长 ${sum}s 超出段边界 ${min}-${max}s。请补齐段内镜头时长，或拆段、精简内容。` }
+        error: `${unitLabel} 总时长 ${sum}s 超出单次生成时长范围 ${min}-${max}s。请调整分镜内镜头时长，或拆分分镜、精简内容。` }
     }
   }
   // 误诊守门（2026-10-13，镜 1425/段 124 实锤）：episode_id 缺位时（段路径的 shots 行
@@ -140,7 +178,7 @@ function validateVideoSubmission(requestedShot, { forceRetry, segmentData = null
     // 纯 SELECT：不调 ensureSceneAnalysis（async + 可能触发 LLM + 写库）。
     sceneGroups: loadSceneSpatialGroups(shot.episode_id),
   })
-  const userContractErrors = (contractValidation.errors || []).filter(isUserActionable)
+  const userContractErrors = (contractValidation.errors || []).filter((e) => isUserActionable(e) && !isCardDurationIssue(e?.code, e?.shotNumber))
   for (const issue of (contractValidation.errors || []).filter((e) => !isUserActionable(e))) {
     const row = issue.shotNumber ? contractRows.find((r) => String(r.shot_number) === String(issue.shotNumber)) : null
     internalNotices.push({ shotId: issue.shotId ?? row?.id ?? null, shotNumber: issue.shotNumber || '', code: issue.code, message: issue.message })
@@ -182,6 +220,7 @@ function validateVideoSubmission(requestedShot, { forceRetry, segmentData = null
   // 回退后自动复检刷新（applyContractScan），读库即读最新判定。
   // 同样按 isUserActionable 过滤（与上方结构门及扫描页同口径）：内部规则不阻断，转为警告。
   const contractScopeIds = unitShots.map((row) => row.id)
+  const seenStoredMessages = new Set()
   const contractErrorMessages = []
   const contractIssues = []
   if (contractScopeIds.length) {
@@ -195,10 +234,15 @@ function validateVideoSubmission(requestedShot, { forceRetry, segmentData = null
       const errs = Array.isArray(parsed?.errors) ? parsed.errors : []
       for (const issue of errs) {
         const message = (issue && issue.message) || JSON.stringify(issue)
-        if (!isUserActionable(issue)) {
-          internalNotices.push({ shotId: row.id, shotNumber: row.shot_number || String(row.id), code: issue?.code || '', message })
+        if (!isUserActionable(issue) || isCardDurationIssue(issue?.code, row.shot_number)) {
+          if (!isUserActionable(issue)) internalNotices.push({ shotId: row.id, shotNumber: row.shot_number || String(row.id), code: issue?.code || '', message })
           continue
         }
+        // 同一镜完全相同的已落库报错只列一次（多层校验同码重复落库时 422 文案不再重复堆叠）；
+        // 阻断判定仍由 contractErrorMessages.length 决定，集合非空即拦，行为不变。
+        const seenKey = `${row.id}:${issue?.code || ''}:${message}`
+        if (seenStoredMessages.has(seenKey)) continue
+        seenStoredMessages.add(seenKey)
         contractErrorMessages.push(`镜 ${row.shot_number || row.id}：${message}`)
         contractIssues.push({ shotId: row.id, shotNumber: row.shot_number || String(row.id), code: issue?.code || '', message })
       }
@@ -213,6 +257,21 @@ function validateVideoSubmission(requestedShot, { forceRetry, segmentData = null
       shotNumber: contractIssues[0].shotNumber,
       contractIssues,
     }
+  }
+
+  // 出片主体契约硬门（2026-12-29）：动作主体必须在计划期声明主体类型；旧孤儿主体
+  // （不在 characters 中的群演、下摆/衣物等）在这里被拦下，要求回分镜重新规划。
+  const subjectGateErrors = []
+  for (const row of unitShots) {
+    if (isLocalRenderShot(row)) continue
+    // 不预过滤 subject 为空的 intent：有 action 但缺 subject/subjectKind 同样违反主体契约
+    // （ACTION_SUBJECT_REQUIRED / KIND_REQUIRED），由 validateActionIntent 内部统一判空。
+    const subjectIssues = validateActionIntent(row, [], { checkCamera: false, checkSpatial: false, requireSubjectKind: true })
+      .filter((issue) => String(issue?.code || '').startsWith('ACTION_SUBJECT_'))
+    for (const issue of subjectIssues) subjectGateErrors.push(`镜 ${row.shot_number || row.id}：${issue.message}`)
+  }
+  if (subjectGateErrors.length) {
+    return { ok: false, status: 422, error: `${unitLabel} 动作主体契约未通过：${subjectGateErrors.join('；')}` }
   }
 
   // 出片字段显式预检：容器结构通过不代表 provider 可读内容齐全；缺任一字段都直接 422，
@@ -241,18 +300,32 @@ function validateVideoSubmission(requestedShot, { forceRetry, segmentData = null
 
   const ctx = loadStyleAndAssetRows(shot.episode_id)
   const semanticContext = loadStoryboardReviewContext(shot.episode_id)
-  for (const row of unitShots) {
-    const state = semanticStateForStoredShot(row, semanticContext)
-    if (state.status !== 'pass' || !state.sourceChecked) return {
-      ok: false, status: 422, needSemanticReview: true, shotId: row.id, shotNumber: row.shot_number,
-      error: `${unitLabel} 镜 ${row.shot_number} ${state.status === 'clear-conflict' ? '存在已定位的内容冲突，请先修正' : '内容尚未核对或核对结果已过期，请先核对内容或人工确认当前稿'}。结构检查无错误不能代替内容核对`,
+  // 2026-12-27 出片语义门解耦：仅 clear-conflict 硬拦；uncertain/stale/未核对 需用户二次确认放行。
+  const liveUnitShots = unitShots.filter((row) => !isLocalRenderShot(row))
+  const semanticGate = liveUnitShots.length
+    ? evaluateVideoSemanticGate(
+      liveUnitShots,
+      (row) => semanticStateForStoredShot(row, semanticContext),
+      { unitLabel, preview, confirmUnverified }
+    )
+    : { ok: true, semanticWarnings: [] }
+  const semanticWarnings = semanticGate.semanticWarnings || []
+  if (!semanticGate.ok) {
+    return {
+      ok: false, status: 422, needSemanticReview: true,
+      ...(semanticGate.needSemanticConfirm ? { needSemanticConfirm: true, semanticWarnings } : {}),
+      shotId: semanticGate.shotId, shotNumber: semanticGate.shotNumber,
+      error: semanticGate.error,
     }
   }
   const referenceImageMissing = new Map()
+  const nameEnMissing = new Map()
   for (const row of unitShots) {
+    if (isLocalRenderShot(row)) continue
     const refCheck = validateShotReferences(row, ctx)
     if (!refCheck.ok) return { ...refCheck, shotId: row.id, shotNumber: row.shot_number }
     for (const item of refCheck.referenceImageMissing) referenceImageMissing.set(`${item.kind}:${item.label}`, item)
+    for (const label of refCheck.nameEnMissing || []) nameEnMissing.set(label, label)
   }
 
   // 段的返工历史独立于每个镜头；只有所有硬门通过后才提示是否强制重出。
@@ -261,6 +334,8 @@ function validateVideoSubmission(requestedShot, { forceRetry, segmentData = null
 
   // 被放行的内部规则项只提示当前提交范围内的镜头，并并入既有的非阻断警告通道（预检接口按 level:'warn' 展示）。
   return { ok: true, referenceImageMissing: [...referenceImageMissing.values()],
+    nameEnMissing: [...nameEnMissing.keys()],
+    semanticWarnings,
     continuityWarnings: [...scopedContinuityWarnings, ...internalNotices.filter(inScope)] }
 }
 
@@ -301,11 +376,62 @@ function validateShotReferences(shot, ctx) {
   if (noEnSubjects.length) {
     return { ok: false, status: 422, error: `镜 ${shot.shot_number} 的${noEnSubjects.join('、')}英文描述缺失，出片已阻断：出片只消费定稿数据、不再自动翻译。请到设定页重新保存对应资产以补齐英文后重试` }
   }
-  return { ok: true, referenceImageMissing }
+  // 主体英文名缺失（2026-12-30，与编译期 assetNameEnMissing 告警同口径）：不做 422 硬阻断
+  // （compile 会安全退化为通用占位 reference N），但在预检阶段提前给出可行动提示。
+  const nameEnMissing = [...new Set(collector.refs
+    .filter((r) => ['character', 'scene', 'prop'].includes(r.kind) && !String(r.labelEn || '').trim())
+    .map((r) => `${({ character: '角色', scene: '场景', prop: '道具' })[r.kind]}「${r.label}」`))]
+  return { ok: true, referenceImageMissing, nameEnMissing }
 }
 
 function formatStoryboardValidationError(v) {
   return (v.errors || []).map((e) => e.message).join('；')
+}
+
+function localUploadUrlToAbs(u) {
+  if (!/^\/uploads\//i.test(String(u || ''))) return ''
+  return path.join(uploadsDir, uploadsRelative(u))
+}
+
+async function resolveTitleCardSize(episodeId, excludeSegmentId = 0, aspectRatio = '') {
+  try {
+    const rows = query(
+      `SELECT g.video_url FROM segments g JOIN storyboard_scenes ss ON ss.id = g.storyboard_scene_id
+       WHERE ss.episode_id = ? AND g.id != ? AND g.video_generated = 1 AND g.video_url LIKE '/uploads/%'
+       ORDER BY g.id DESC LIMIT 5`,
+      [episodeId, Number(excludeSegmentId) || 0]
+    )
+    for (const r of rows) {
+      const abs = localUploadUrlToAbs(r.video_url)
+      if (!abs || !fs.existsSync(abs)) continue
+      const m = await probeVideoMedia(abs)
+      if (m.w > 0 && m.h > 0) return { width: m.w - (m.w % 2), height: m.h - (m.h % 2) }
+    }
+  } catch { }
+  const map = config.video?.titleCardSizeByRatio || { '9:16': [720, 1280] }
+  const key = Object.keys(map).find((k) => String(aspectRatio || '').startsWith(k)) || '9:16'
+  const [w, h] = map[key] || [720, 1280]
+  return { width: w - (w % 2), height: h - (h % 2) }
+}
+
+function prevSegmentCarryInfo(segment, shots, episodeId) {
+  const headShot = shots[0]
+  const segStartSec = Number(headShot?.start_time ?? headShot?.startTime) || 0
+  const prevSegRow = queryOne(
+    `SELECT g.id, g.segment_number, ss.scene_number AS scene_no, g.video_url, g.video_generated,
+            (SELECT MAX(t.end_time) FROM shots t WHERE t.segment_id = g.id) AS seg_end
+       FROM segments g JOIN storyboard_scenes ss ON g.storyboard_scene_id = ss.id
+      WHERE ss.episode_id = ? AND g.id != ? AND seg_end IS NOT NULL AND seg_end <= ?
+      ORDER BY seg_end DESC, g.id DESC LIMIT 1`,
+    [episodeId, segment.id, segStartSec]
+  ) || null
+  const prevEndsWithCard = prevSegRow
+    ? segmentEndsWithTitleCard(query('SELECT * FROM shots WHERE segment_id = ? ORDER BY start_time, id', [prevSegRow.id]))
+    : false
+  const prevTailReady = Boolean(prevSegRow && prevSegRow.video_generated === 1
+    && String(prevSegRow.video_url || '').trim() !== ''
+    && fs.existsSync(continuityTailImagePath(prevSegRow.id)))
+  return { prevSegRow, prevEndsWithCard, prevTailReady }
 }
 
 // ── V4 执行器：校验 → 编译（compileShot.js 唯一编译器）→ 提交 → 回写 ──
@@ -325,11 +451,42 @@ async function executeVideoV4Job(job, { updateProgress }) {
   const engine = job.engine || resolveDefaultEngine()
   const cancelToken = jobCancelToken(job.id)
 
-  const check = validateVideoSubmission(shot, { forceRetry })
+  const check = validateVideoSubmission(shot, { forceRetry, confirmUnverified: params.confirmUnverified === true })
   if (!check.ok) return { ...check, success: false }
 
   try {
+    if (isPureTitleCardShot(shot)) {
+      updateProgress({ phase: '本地字卡渲染中...' })
+      resolveTitleCardFontFile()
+      const { width, height } = await resolveTitleCardSize(shot.episode_id, 0, params.aspectRatio)
+      const rel = shotVideoRelName(shotId, 'titlecard')
+      await renderTitleCardMp4({ text: extractTitleCardText(shot), outPath: path.join(uploadsDir, rel), width, height, frames: Math.max(1, Math.round(shot.duration * TITLE_CARD_FPS)) })
+      if (cancelToken.cancelled) return { success: false, cancelled: true, error: '任务已取消', phase: '已取消' }
+      const final = await finalizeV4Video({
+        shot, shotId, episodeId: shot.episode_id, cloudUrl: uploadsUrl(rel), jobId: job.id,
+        tailAnchorUrl: '', rawFeedback: '', videoRefs: [], pipeline: params.pipeline || 'builtin', localTitleCard: true,
+      })
+      return { success: final.success, url: final.url, warning: final.warning, error: final.error }
+    }
+    if (isLocalStillShot(shot)) {
+      updateProgress({ phase: '本地静帧渲染中...' })
+      const stillUrl = String(shot.frame_url || shot.keyframe_url || '').trim()
+      const imageAbs = localUploadUrlToAbs(stillUrl)
+      if (!imageAbs || !fs.existsSync(imageAbs)) {
+        return { success: false, error: '本地静帧镜头缺少可读取的静帧图：请先在镜头生成或填写首帧图' }
+      }
+      const { width, height } = await resolveTitleCardSize(shot.episode_id, 0, params.aspectRatio)
+      const rel = shotVideoRelName(shotId, 'stillcard')
+      await renderStillClip({ imageAbs, outPath: path.join(uploadsDir, rel), width, height, frames: Math.max(1, Math.round(shot.duration * TITLE_CARD_FPS)) })
+      if (cancelToken.cancelled) return { success: false, cancelled: true, error: '任务已取消', phase: '已取消' }
+      const final = await finalizeV4Video({
+        shot, shotId, episodeId: shot.episode_id, cloudUrl: uploadsUrl(rel), jobId: job.id,
+        tailAnchorUrl: '', rawFeedback: '', videoRefs: [], pipeline: params.pipeline || 'builtin', localTitleCard: true,
+      })
+      return { success: final.success, url: final.url, warning: final.warning, error: final.error }
+    }
     const compiled = await compileShotCard({ shot, shotId, params, updateProgress, engine })
+    writeJobPromptArchive(job.id, { prompt: compiled.effectivePrompt, briefZh: compiled.briefZh || '' })
     // 投喂前门禁（2026-10-23）：与段路径同口径，对编译好的英文稿跑一遍机检，只报不拦。
     runFeedGate({ prompt: compiled.effectivePrompt, episodeId: shot.episode_id, shotId, shotNumber: shot.shot_number, unitLabel: `镜 ${shot.shot_number || shotId}` })
     if (cancelToken.cancelled) return { success: false, cancelled: true, error: '任务已取消', phase: '已取消' }
@@ -343,7 +500,7 @@ async function executeVideoV4Job(job, { updateProgress }) {
       // 段路径的 isCombat 是「段内任一镜是武戏」（resolveSegmentCombat.anyCombat），
       // 因为一段出一整条片，只要有打斗就该按武戏档跑。
       isCombat: compiled.isCombat === true, seed: compiled.seed != null ? compiled.seed : undefined, ...compiled.sampling, continuationVideoSrc: compiled.continuationVideoSrc || undefined },
-      // usageContext.episodeId（九宫格治理刀③）：v4Video 的 slot-audit 审计与 ai_calls 落库
+      // usageContext.episodeId：v4Video 的 slot-audit 审计与 ai_calls 落库
       // 都靠它按集归档——此前两处调用都没传，slot-audit 记录 episode_id 为空，台账按集查不到。
       { cancelToken, usageContext: { episodeId: shot.episode_id }, onProgress: (phase, info) => {
       updateProgress({ phase })
@@ -353,8 +510,8 @@ async function executeVideoV4Job(job, { updateProgress }) {
       onTaskId: (taskId) => updateProgress({ providerTaskId: String(taskId) }) })
 
     if (!result.success || !result.videoUrl) {
-      // L19：透传 timeout 标志——队列层凭它把超时任务转打捞（24h 内可捞回），见 videoJobRunner
-      return { success: false, error: result.error || '出片失败', taskId: result.taskId, timeout: result.timeout, phase: '云端出片失败' }
+      // L19：透传 timeout / queryFailure 标志——队列层凭它们把超时与连续查询失败任务转打捞（24h 内可捞回），见 videoJobRunner
+      return { success: false, error: result.error || '出片失败', taskId: result.taskId, timeout: result.timeout, queryFailure: result.queryFailure, cancelled: result.cancelled, phase: result.cancelled ? '已取消' : '云端出片失败' }
     }
 
     const final = await finalizeV4Video({
@@ -377,26 +534,33 @@ async function executeVideoV4Job(job, { updateProgress }) {
 }
 
 // ── 段路径执行器（任务#4）：compileSegmentCard → 一次生成（duration=Σ镜）→ finalizeV4Segment ──
-async function executeSegmentV4Job(job, { updateProgress }) {
+export async function executeSegmentV4Job(job, { updateProgress, compileSegment = compileSegmentCard, generateVideo = generateShotVideoV4, renderCard = renderTitleCardMp4, renderStill = renderStillClip, concatRuns = concatRunsToMp4 } = {}) {
   const segmentId = job.segment_id
   const loaded = loadSegment(segmentId)
-  if (!loaded) return { success: false, error: '段不存在' }
+  if (!loaded) return { success: false, error: '分镜不存在' }
   const { segment, shots } = loaded
   const params = JSON.parse(job.params_json || '{}')
   // 引擎跟随任务落库（与镜路径同口径）
   const engine = job.engine || resolveDefaultEngine()
   const cancelToken = jobCancelToken(job.id)
 
+  const titleCardRuns = splitTitleCardRuns(shots)
+  if (titleCardRuns.some((r) => r.type === 'card' || r.type === 'still')) {
+    return executeTitleCardSegmentJob({ job, segment, shots, runs: titleCardRuns, params, engine, cancelToken, updateProgress, deps: { compileSegment, generateVideo, renderCard, renderStill, concatRuns } })
+  }
+
   // 入队后数据仍可能变化，执行前复用同一套生成单元校验。
-  const check = validateVideoSubmission(shots[0], { forceRetry: params.forceRetry, segmentData: loaded })
+  const check = validateVideoSubmission(shots[0], { forceRetry: params.forceRetry, segmentData: loaded, confirmUnverified: params.confirmUnverified === true })
   if (!check.ok) return { ...check, success: false }
 
   // 声明「承接」的跨段接力前置门（2026-12-27）：在 LLM 编译与云端提交之前校验紧邻上一段成片与尾帧已就绪。
   // 未就绪直接失败返回（零 LLM 翻译费、零云端视频生成扣费、不挂起不占并发槽），不静默降级为无锚扣费出片，
   // 也不跨缺段抓更早段尾帧。批量并发时紧邻承接段须先出前段再出本段（避免靠尾帧锚的镜段在未就绪时裸奔）。
+  const prevCarry = prevSegmentCarryInfo(segment, shots, segment.episode_id)
+  const prevHasCardTail = prevCarry.prevEndsWithCard
   const headShotForCarry = shots[0]
   const carryTrIn = headShotForCarry?.transition_in ?? headShotForCarry?.transitionIn ?? ''
-  if (headShotForCarry && !isHardCutTransition(carryTrIn) && shouldCarryContinuityToNextShot(headShotForCarry)) {
+  if (!prevHasCardTail && headShotForCarry && !isHardCutTransition(carryTrIn) && shouldCarryContinuityToNextShot(headShotForCarry)) {
     const segStartSec = Number(headShotForCarry.start_time ?? headShotForCarry.startTime) || 0
     const prevSegRow = queryOne(
       `SELECT g.id, g.segment_number, ss.scene_number AS scene_no, g.video_url, g.video_generated,
@@ -410,20 +574,21 @@ async function executeSegmentV4Job(job, { updateProgress }) {
       && String(prevSegRow.video_url || '').trim() !== ''
       && fs.existsSync(continuityTailImagePath(prevSegRow.id))
     if (!prevTailReady) {
-      const prevDesc = prevSegRow ? `紧邻上一段（场 ${prevSegRow.scene_no}-段 ${prevSegRow.segment_number}）` : '时间轴上方的前置段（上方存在缺失段）'
+      const prevDesc = prevSegRow ? `紧邻的前一个分镜（编号 ${prevSegRow.scene_no}-${prevSegRow.segment_number}）` : '时间轴上方的前置分镜（上方存在缺失分镜）'
       return {
         success: false,
         phase: '承接前置检查未通过',
-        error: `段 ${segment.segment_number} 首镜声明了「承接」，但${prevDesc}尚未出片或尾帧未就绪。平台已在扣费前拦截无锚出片：请先生成上一段视频，待其成片落地后再重出本段（不会跨缺段错配更早段尾帧）。`,
+        error: `${segmentUnitLabel(segment, shots)} 首镜声明了「承接」，但${prevDesc}尚未出片或尾帧未就绪。平台已在扣费前拦截无锚出片：请先生成前一个分镜的视频，待成片落地后再重出本分镜（不会跨缺失分镜错配更早分镜的尾帧）。`,
       }
     }
   }
 
   try {
-    const compiled = await compileSegmentCard({ segment, shots, params, updateProgress, engine })
+    const compiled = await compileSegmentCard({ segment, shots, params, updateProgress, engine, allowTailAnchor: !prevHasCardTail })
+    writeJobPromptArchive(job.id, { prompt: compiled.effectivePrompt, briefZh: compiled.briefZh || '' })
     // 投喂前门禁（2026-10-23）：对编译好的英文稿跑一遍机检，全部 WARN、只报不拦。
     // 此前这一步完全空着——86 条护栏只在分镜中文态跑，而英文稿才是真正喂给模型的东西。
-    runFeedGate({ prompt: compiled.effectivePrompt, episodeId: segment.episode_id, shotId: shots[0]?.id ?? null, shotNumber: shots[0]?.shot_number || '', unitLabel: `段 ${segment.segment_number}` })
+    runFeedGate({ prompt: compiled.effectivePrompt, episodeId: segment.episode_id, shotId: shots[0]?.id ?? null, shotNumber: shots[0]?.shot_number || '', unitLabel: segmentUnitLabel(segment, shots) })
     if (cancelToken.cancelled) return { success: false, cancelled: true, error: '任务已取消', phase: '已取消' }
     updateProgress({ phase: '上传素材并提交云端...' })
     const result = await generateShotVideoV4({
@@ -450,7 +615,8 @@ async function executeSegmentV4Job(job, { updateProgress }) {
       onTaskId: (taskId) => updateProgress({ providerTaskId: String(taskId) }) })
 
     if (!result.success || !result.videoUrl) {
-      return { success: false, error: result.error || '出片失败', taskId: result.taskId, timeout: result.timeout, phase: '云端出片失败' }
+      // 与镜路径一致透传 queryFailure：runninghub 连续查询失败（queryFailure:true）必须能到 runJob 触发打捞
+      return { success: false, error: result.error || '出片失败', taskId: result.taskId, timeout: result.timeout, queryFailure: result.queryFailure, cancelled: result.cancelled, phase: result.cancelled ? '已取消' : '云端出片失败' }
     }
 
     const final = await finalizeV4Segment({
@@ -470,9 +636,328 @@ async function executeSegmentV4Job(job, { updateProgress }) {
   }
 }
 
+// 含纯字卡段的拆分渲染：连续字卡本地程序出黑底白字，连续实拍照原管线云端出，再按原帧数本地拼回该段。
+// 不改分镜分段、segment_number 或 shots.segment_id；最终视频写回该段原有 video_url 位置，合成器照常读取。
+async function executeTitleCardSegmentJob({ job, segment, shots, runs, params, engine, cancelToken, updateProgress, deps }) {
+  const segmentId = segment.id
+  const loaded = { segment, shots }
+  const check = validateVideoSubmission(shots[0], { forceRetry: params.forceRetry, segmentData: loaded, confirmUnverified: params.confirmUnverified === true })
+  if (!check.ok) return { ...check, success: false }
+
+  if (runs.some((r) => r.type === 'card')) {
+    try {
+      resolveTitleCardFontFile()
+    } catch (e) {
+      return { success: false, error: e.message, phase: '字卡渲染环境检查失败' }
+    }
+  }
+
+  const prevCarry = prevSegmentCarryInfo(segment, shots, segment.episode_id)
+  const headShot = shots[0]
+  const carryTrIn = headShot?.transition_in ?? headShot?.transitionIn ?? ''
+  if (!prevCarry.prevEndsWithCard && headShot && !isHardCutTransition(carryTrIn) && shouldCarryContinuityToNextShot(headShot) && !prevCarry.prevTailReady) {
+    return {
+      success: false,
+      phase: '承接前置检查未通过',
+      error: `${segmentUnitLabel(segment, shots)} 首镜声明了「承接」，但紧邻的前一个分镜尚未出片或尾帧未就绪。平台已在扣费前拦截无锚出片，请先生成前一个分镜。`,
+    }
+  }
+
+  const items = flattenTitleCardItems(runs)
+  const renderStill = deps.renderStill || renderStillClip
+  const pureLocal = items.every((it) => it.type !== 'live')
+  const roundMs = (n) => Math.round(Number(n || 0) * 1000) / 1000
+  // 本地字卡/静帧按各自计划时长精确取帧（不再被 live 取整差额按比例缩放）；
+  // 实拍子串先把每个实拍镜向上对齐到整数秒、子串总时长补足云端最短整数秒，
+  // 使「计划总时长 = 提交云端时长」，云端返回后按实际帧数整段保留（concatRuns 不裁任何一帧实拍）。
+  const localItemFrames = items.map((it) => (it.type === 'live' ? 0 : Math.max(1, Math.round(it.duration * TITLE_CARD_FPS))))
+  let alignedLiveByItem = []
+
+  const liveTimeline = []
+  const liveDeclaredCuts = []
+  const audioMappedShots = []
+  const itemSpans = []
+  let concatCursorFrames = 0
+  const recordItemSpan = (i, type, frames) => {
+    const startFrame = concatCursorFrames
+    concatCursorFrames += frames
+    const span = { index: i, type, startFrame, frames, startSec: roundMs(startFrame / TITLE_CARD_FPS), endSec: roundMs(concatCursorFrames / TITLE_CARD_FPS) }
+    itemSpans.push(span)
+    return span
+  }
+  // 把某镜映射到拼接后成片的真实秒区间（段内相对秒，0 起），供音频/尾部硬切 QC 按真实位置检测；
+  // 首镜 start_time=0 使 QC 内 min(start_time) 的段首偏移恒为 0。
+  const pushAudioMappedShot = (s, t0, t1) => {
+    const origStart = Number(s.start_time ?? s.startTime) || 0
+    const dlg = parseDialogue(s.dialogue).map((d) => ({
+      ...d,
+      ...(Number.isFinite(Number(d.startTime)) ? { startTime: roundMs(t0 + (Number(d.startTime) - origStart)) } : {}),
+      ...(Number.isFinite(Number(d.endTime)) ? { endTime: roundMs(t0 + (Number(d.endTime) - origStart)) } : {}),
+    }))
+    audioMappedShots.push({
+      ...s,
+      start_time: t0,
+      end_time: t1,
+      non_diegetic_music: s.non_diegetic_music || segment.non_diegetic_music || '',
+      dialogue: dlg.length ? JSON.stringify(dlg) : '[]',
+    })
+  }
+
+  const { width, height } = await resolveTitleCardSize(segment.episode_id, segment.id, params.aspectRatio)
+  cleanupStaleUploadTempDirs()
+  const tmpDir = fs.mkdtempSync(path.join(uploadsDir, '.titlecard_tmp_'))
+  const ownedLiveAbsPaths = []
+  const concatItems = []
+  const promptParts = []
+  const briefParts = []
+  const mergedRefs = new Map()
+  const mergedPromptDegrades = []
+  const runRecords = []
+  let firstLiveTailAnchorUrl = ''
+  let lastTaskId = null
+  let lastIrTaskId = null
+  let lastUsage = null
+
+  const cancelledResult = () => ({ success: false, cancelled: true, error: '任务已取消', phase: '已取消' })
+
+  try {
+    alignedLiveByItem = items.map((it) => (it.type === 'live'
+      ? alignLiveRunShots(it.shots, {
+          minDuration: config.video?.shotDurationMin ?? 4,
+          maxDuration: config.video?.shotDurationMax ?? 15,
+          tailSilenceMinSec: config.storyboard?.dialogueTailSilenceMinSec ?? 0.4,
+        })
+      : null))
+    for (let i = 0; i < items.length; i++) {
+      if (cancelToken.cancelled) return cancelledResult()
+      const it = items[i]
+      const phasePrefix = `片段 ${i + 1}/${items.length}`
+      const scopedProgress = (info) => {
+        if (typeof info === 'string') updateProgress({ phase: `${phasePrefix}｜${info}` })
+        else if (info && typeof info === 'object') {
+          updateProgress({ ...info, ...(info.phase ? { phase: `${phasePrefix}｜${info.phase}` } : {}) })
+        }
+      }
+
+      if (it.type === 'card') {
+        scopedProgress({ phase: '本地字卡渲染中...' })
+        const cardAbs = path.join(tmpDir, `card-${i}.mp4`)
+        const frames = localItemFrames[i]
+        await deps.renderCard({ text: it.text, outPath: cardAbs, width, height, frames })
+        concatItems.push({ absPath: cardAbs, hasAudio: true, frames })
+        const span = recordItemSpan(i, 'card', frames)
+        it.shots.forEach((s, j) => {
+          const t0 = roundMs(span.startSec + (j * it.duration) / Math.max(1, it.shots.length))
+          const t1 = j === it.shots.length - 1 ? span.endSec : roundMs(span.startSec + ((j + 1) * it.duration) / Math.max(1, it.shots.length))
+          pushAudioMappedShot(s, t0, t1)
+        })
+        runRecords.push({ type: 'card', shotIds: it.shots.map((s) => s.id), duration: it.duration, frames })
+        continue
+      }
+
+      if (it.type === 'still') {
+        scopedProgress({ phase: '本地静帧渲染中...' })
+        const stillAbs = localUploadUrlToAbs(it.stillUrl)
+        if (!stillAbs || !fs.existsSync(stillAbs)) {
+          return { success: false, error: `镜 ${it.shots[0]?.shot_number || ''} 的本地静帧图不存在或不可读：${it.stillUrl || '（空）'}`, phase: '本地静帧缺失' }
+        }
+        const stillAbsOut = path.join(tmpDir, `still-${i}.mp4`)
+        const frames = localItemFrames[i]
+        await renderStill({ imageAbs: stillAbs, outPath: stillAbsOut, width, height, frames })
+        concatItems.push({ absPath: stillAbsOut, hasAudio: true, frames })
+        const span = recordItemSpan(i, 'still', frames)
+        it.shots.forEach((s) => pushAudioMappedShot(s, span.startSec, span.endSec))
+        runRecords.push({ type: 'still', shotIds: it.shots.map((s) => s.id), duration: it.duration, frames, source: it.stillUrl })
+        continue
+      }
+
+      const alignedRun = alignedLiveByItem[i]
+      const runShots = alignedRun.shots
+      const isSubRun = i > 0 || items[0]?.type !== 'live'
+      const runSegCopy = {
+        ...segment,
+        duration: alignedRun.duration,
+        // 保留空间坐标系与调度信息、段级声景与配乐：非段首子串只把整段【人物初始位】替换为本子串承接声明。
+        blocking_plan: isSubRun ? subRunBlockingPlan(segment.blocking_plan) : segment.blocking_plan,
+        overall_soundscape: segment.overall_soundscape || '',
+        non_diegetic_music: segment.non_diegetic_music || '',
+        retry_feedback: '',
+        // 实拍子串口径：整数秒对齐后计划总时长 = 云端提交时长，拼接不再裁尾。
+        clipIsSubRun: isSubRun,
+        clipWillBeTrimmed: false,
+      }
+      const allowAnchor = i === 0 && !prevCarry.prevEndsWithCard
+      const compiled = await deps.compileSegment({
+        segment: runSegCopy, shots: runShots, params, updateProgress: scopedProgress, engine, allowTailAnchor: allowAnchor,
+      })
+      if (cancelToken.cancelled) return cancelledResult()
+
+      promptParts.push(String(compiled.effectivePrompt || ''))
+      briefParts.push(String(compiled.briefZh || ''))
+      writeJobPromptArchive(job.id, { prompt: promptParts.filter(Boolean).join('\n\n'), briefZh: briefParts.filter(Boolean).join('\n\n') })
+      try {
+        runFeedGate({ prompt: compiled.effectivePrompt, episodeId: segment.episode_id, shotId: it.shots[0]?.id ?? null, shotNumber: it.shots.map((s) => s.shot_number).join('、'), unitLabel: `${segmentUnitLabel(segment, shots)}（片段 ${i + 1}）` })
+      } catch { }
+
+      let itemTaskId = null
+      updateProgress({ phase: `${phasePrefix}｜上传素材并提交云端...` })
+      const result = await deps.generateVideo({
+        shotId: `seg-${segmentId}-r${i}`,
+        engine,
+        prompt: compiled.effectivePrompt,
+        refs: compiled.refs,
+        audioRefs: compiled.audioList,
+        aspectRatio: compiled.normalizedAspectRatio,
+        megapixels: compiled.normalizedMegapixels,
+        duration: compiled.normalizedDuration,
+        refImageSize: config.video?.refImageSize || 'match',
+        combatLoraStrength: compiled.isCombat ? String(config.video?.combatLoraStrength ?? '0.5') : '0',
+        isCombat: compiled.isCombat === true,
+        seed: params.seed != null ? params.seed : undefined,
+      }, {
+        cancelToken,
+        usageContext: { episodeId: segment.episode_id },
+        onProgress: (phase, info) => {
+          scopedProgress({ phase })
+          if (info?.taskId) { itemTaskId = String(info.taskId); updateProgress({ providerTaskId: itemTaskId }) }
+        },
+        onTaskId: (taskId) => { itemTaskId = String(taskId); updateProgress({ providerTaskId: itemTaskId }) },
+      })
+
+      if (!result?.success || !result?.videoUrl) {
+        // 不返回 timeout/queryFailure：单个子串任务不能进整段打捞队列（videoJobRunner 与 salvageWorker 另有双保险）。
+        return { success: false, error: result?.error || '出片失败', phase: '云端出片失败' }
+      }
+      if (cancelToken.cancelled) return cancelledResult()
+
+      let liveAbs = localUploadUrlToAbs(result.videoUrl)
+      if (!liveAbs || !fs.existsSync(liveAbs)) {
+        liveAbs = path.join(tmpDir, `live-${i}.mp4`)
+        let downloaded = false
+        for (let attempt = 1; attempt <= 3 && !downloaded; attempt++) {
+          try {
+            const buf = await insecureDownload(result.videoUrl)
+            if (!isPlausibleMp4(buf)) throw new Error(`下载内容不是有效 mp4（${buf ? buf.length : 0} 字节）`)
+            fs.writeFileSync(liveAbs, buf)
+            downloaded = true
+          } catch (e) {
+            if (attempt === 3) return { success: false, error: `实拍片段本地化失败：${e.message}`, phase: '成片本地化失败' }
+            await new Promise((r) => setTimeout(r, 2000 * attempt))
+          }
+        }
+      } else if (path.basename(liveAbs).includes(`shot_seg-${segmentId}-r${i}_`)) {
+        ownedLiveAbsPaths.push(liveAbs)
+      }
+
+      const media = await probeVideoMedia(liveAbs)
+      // 不裁尾硬约束：读取云端返回片的真实总帧数，拼接区间 [0, liveFrames) 即全集（一帧不裁、一秒不剪）。
+      const probedFrames = await countVideoFrames(liveAbs).catch(() => 0)
+      const liveFrames = Math.max(1, probedFrames || Math.round((media.duration || alignedRun.duration) * TITLE_CARD_FPS))
+      concatItems.push({ absPath: liveAbs, hasAudio: media.hasAudio, frames: liveFrames })
+      const span = recordItemSpan(i, 'live', liveFrames)
+      const runBaseStart = Number(runShots[0]?.start_time) || 0
+      runShots.forEach((s, j) => {
+        const t0 = j === 0 ? span.startSec : roundMs(span.startSec + ((Number(s.start_time) - runBaseStart) || 0))
+        const t1 = j === runShots.length - 1 ? span.endSec : roundMs(span.startSec + ((Number(runShots[j + 1].start_time) - runBaseStart) || 0))
+        // 语义/身份质检抽帧按 shot 的 timing_plan 与 plannedDuration 对齐窗口：必须传对齐后的镜副本，
+        // 且子串首镜的进镜态用本镜 description（与简报同源，不混本地字卡/上一镜元素）。
+        const shotForQc = {
+          ...s,
+          ...(isSubRun && j === 0 ? { world_state_in: s.description || s.world_state_in } : {}),
+        }
+        liveTimeline.push({ shot: shotForQc, start: t0, end: t1, plannedDuration: s.duration, confident: true })
+        if (j > 0) liveDeclaredCuts.push(t0)
+        pushAudioMappedShot(s, t0, t1)
+      })
+
+      if (i === 0) firstLiveTailAnchorUrl = compiled.tailAnchorUrl || ''
+      for (const r of compiled.refs || []) {
+        const key = `${r.kind}|${r.assetId ?? ''}|${r.image || ''}|${r.label || ''}`
+        if (!mergedRefs.has(key)) mergedRefs.set(key, r)
+      }
+      for (const pd of compiled.promptDegrades || []) mergedPromptDegrades.push(pd)
+      lastTaskId = result.taskId || itemTaskId || lastTaskId
+      lastIrTaskId = compiled.irTaskId ?? lastIrTaskId
+      lastUsage = compiled.usage ?? lastUsage
+      runRecords.push({
+        type: 'live', shotIds: it.shots.map((s) => s.id), duration: alignedRun.duration, frames: liveFrames,
+        cloudDuration: compiled.normalizedDuration, providerTaskId: result.taskId || itemTaskId || null, irTaskId: compiled.irTaskId || null,
+      })
+    }
+
+    if (cancelToken.cancelled) return cancelledResult()
+    const finalRel = segmentVideoRelName(segmentId, 'titlecard')
+    const finalAbs = path.join(uploadsDir, finalRel)
+    const finalUrl = uploadsUrl(finalRel)
+    updateProgress({ phase: '拼接实拍与本地字卡...' })
+    if (pureLocal && concatItems.length === 1) {
+      fs.copyFileSync(concatItems[0].absPath, finalAbs)
+    } else {
+      await deps.concatRuns({ items: concatItems, outPath: finalAbs, width, height, fps: TITLE_CARD_FPS })
+    }
+
+    const final = await finalizeV4Segment({
+      segment, shots, segmentId, episodeId: segment.episode_id,
+      cloudUrl: finalUrl, taskId: lastTaskId || null, jobId: job.id,
+      promptDegrades: mergedPromptDegrades,
+      tailAnchorUrl: items[0]?.type === 'live' ? firstLiveTailAnchorUrl : '',
+      rawFeedback: pureLocal ? '' : String(segment.retry_feedback || '').trim(),
+      videoRefs: [...mergedRefs.values()],
+      pipeline: params.pipeline || 'builtin', irTaskId: lastIrTaskId ?? null, usage: lastUsage ?? null,
+      titleCardFinalize: {
+        pureLocal,
+        skipTailAnchor: segmentEndsWithTitleCard(shots),
+        liveShots: items.filter((it) => it.type === 'live').flatMap((it) => it.shots),
+        liveTimeline,
+        audioShots: audioMappedShots,
+        spliceCuts: itemSpans.slice(0, -1).map((sp) => sp.endSec),
+        liveDeclaredCuts,
+      },
+    })
+    mergeJobResultJson(job.id, {
+      titleCard: { mode: pureLocal ? 'pure-local' : 'mixed', fps: TITLE_CARD_FPS, totalFrames: concatCursorFrames, width, height, runs: runRecords },
+    })
+    return { success: final.success, url: final.url, taskId: lastTaskId || undefined, warning: final.warning, error: final.error, cancelled: final.cancelled || undefined }
+  } catch (err) {
+    console.error('[/generate/video-v4] 字卡拆分渲染失败', { segmentId, error: err.message })
+    return { success: false, error: err.message }
+  } finally {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }) } catch { }
+    for (const abs of ownedLiveAbsPaths) {
+      try { if (fs.existsSync(abs)) fs.unlinkSync(abs) } catch { }
+    }
+  }
+}
+
 // 切点校验门（PoC 遗留项，任务#4）：ffmpeg 场景切换检测与声明切点对账。
 // 阈值口径来自 PoC 实测（scdet 0.3 稳定复现；0.5s 容差内为合格）。
 // 只对多切点段检测；误报面（闪光/叠化/快运动）按 warning 落库，不阻断。
+async function detectSceneCuts(absVideoPath) {
+  const scdThreshold = Number(config.video?.cutDetectScdThreshold) || 8
+  // 用现代 scdet 的 lavfi.scd.score（0–100 量纲）替代旧 scene（0–1 量纲）单阈值。
+  // metadata=print:key=...:file=- 输出到 stdout；按行序配对学生 (pts_time, lavfi.scd.score)。
+  const { stdout } = await runFfmpeg([
+    '-hide_banner', '-nostats', '-copyts', '-start_at_zero', '-i', absVideoPath,
+    '-map', '0:v:0', '-an', '-vf', `scdet=threshold=${scdThreshold},metadata=mode=print:key=lavfi.scd.score:file=-`, '-f', 'null', '-',
+  ])
+  const lines = String(stdout || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+  const detected = []
+  for (let i = 0; i < lines.length; i++) {
+    const pm = lines[i].match(/pts_time:([\d.]+)/)
+    if (!pm) continue
+    for (let j = i + 1; j < Math.min(lines.length, i + 4); j++) {
+      const sm = lines[j].match(/lavfi\.scd\.score=([\d.]+)/)
+      if (sm) {
+        if (Number(sm[1]) >= scdThreshold) detected.push(Number(Number(pm[1]).toFixed(4)))
+        break
+      }
+      if (/pts_time:/.test(lines[j])) break
+    }
+  }
+  const uniqueDetected = [...new Set(detected.map((t) => Number(t.toFixed(4))))].sort((a, b) => a - b)
+  return uniqueDetected
+}
+
 async function checkSegmentCutPoints(absVideoPath, shots) {
   const k = shots.length
   if (k < 2) return null
@@ -484,30 +969,9 @@ async function checkSegmentCutPoints(absVideoPath, shots) {
     acc += Math.max(0.1, Math.round((Number(shots[i].duration) || 0) * 1000) / 1000)
     acc = Math.round(acc * 1000) / 1000
   }
-  const scdThreshold = Number(config.video?.cutDetectScdThreshold) || 8
   const durationApprox = acc
   try {
-    // 用现代 scdet 的 lavfi.scd.score（0–100 量纲）替代旧 scene（0–1 量纲）单阈值。
-    // metadata=print:key=...:file=- 输出到 stdout；按行序配对学生 (pts_time, lavfi.scd.score)。
-    const { stdout } = await runFfmpeg([
-      '-hide_banner', '-nostats', '-copyts', '-start_at_zero', '-i', absVideoPath,
-      '-map', '0:v:0', '-an', '-vf', `scdet=threshold=${scdThreshold},metadata=mode=print:key=lavfi.scd.score:file=-`, '-f', 'null', '-',
-    ])
-    const lines = String(stdout || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
-    const detected = []
-    for (let i = 0; i < lines.length; i++) {
-      const pm = lines[i].match(/pts_time:([\d.]+)/)
-      if (!pm) continue
-      for (let j = i + 1; j < Math.min(lines.length, i + 4); j++) {
-        const sm = lines[j].match(/lavfi\.scd\.score=([\d.]+)/)
-        if (sm) {
-          if (Number(sm[1]) >= scdThreshold) detected.push(Number(Number(pm[1]).toFixed(4)))
-          break
-        }
-        if (/pts_time:/.test(lines[j])) break
-      }
-    }
-    const uniqueDetected = [...new Set(detected.map((t) => Number(t.toFixed(4))))].sort((a, b) => a - b)
+    const uniqueDetected = await detectSceneCuts(absVideoPath)
     const aligned = alignDeclaredCuts(declared, uniqueDetected, { tolerance: CUT_TOLERANCE_SECONDS })
     // deviations 只对一对一保序匹配成功的切点对计算（杜绝把多个声明切点 nearest 到同一个实测切点）。
     const deviations = aligned.pairs.map((p) => ({ cut: p.cut, nearest: p.nearest, deviation: p.deviation }))
@@ -519,7 +983,7 @@ async function checkSegmentCutPoints(absVideoPath, shots) {
     const detail = ok
       ? `切点全部命中（一对一匹配 ${aligned.pairs.length} 个，最大偏差 ${maxDev}s）`
       : !uniqueDetected.length
-        ? `未检测到场景切换（声明切点 ${declared.length} 个）——段内切可能未执行或同色调不可分，需人工看片核对`
+        ? `未检测到场景切换（声明切点 ${declared.length} 个）——分镜内切镜可能未执行或同色调不可分，需人工看片核对`
         : [
             `切点部分匹配（一对一命中 ${aligned.pairs.length}/${declared.length} 个，已匹配最大偏差 ${maxDev}s）`,
             unmatchedTexts.length ? `未检出独立切换的声明切点：${unmatchedTexts.join('、')}（需人工看片确认是否合并）` : '',
@@ -534,31 +998,147 @@ async function checkSegmentCutPoints(absVideoPath, shots) {
   }
 }
 
+// 高频闪烁/抖动连发簇过滤（纯函数）：相邻检出间隔 ≤ clusterGapSec 归为同一簇；
+// 单点检出保留（真切点）；多帧连发且整簇跨度 < minSpanSec 判为闪光/频闪抖动整簇剔除。
+export function dropFlickerCutClusters(detected = [], { clusterGapSec = 0.35, minSpanSec = 0.3 } = {}) {
+  const det = (Array.isArray(detected) ? detected : []).map(Number).filter(Number.isFinite).sort((a, b) => a - b)
+  const clusters = []
+  for (const t of det) {
+    const last = clusters[clusters.length - 1]
+    if (last && t - last.end <= clusterGapSec + 1e-6) { last.end = t; last.count += 1 }
+    else clusters.push({ start: t, end: t, count: 1 })
+  }
+  return clusters
+    .filter((c) => c.count === 1 || (c.end - c.start) >= minSpanSec - 1e-6)
+    .map((c) => c.start)
+}
+
+// 只挑「多切出来的镜头」所对应的切点（纯函数，最小总偏差一对一分配）：
+// 声明切点数 >= 实测切点数说明没有多出镜头（切点提前/推迟属时间偏差，不按自加切镜硬拦）；
+// 实测切点数 > 声明切点数时，先把每个声明切点分配给互不相同的最近似实测切点（总偏差最小），
+// 剩余未分配到的实测切点才是真正多出镜头的切点。真片标定：15 段真片命中 2 段，抽帧核实 2 段均为多切镜头，0 误报。
+export function extraCutsAfterAssignment(declared = [], detected = []) {
+  const dec = (Array.isArray(declared) ? declared : []).map(Number).filter(Number.isFinite).sort((a, b) => a - b)
+  const det = (Array.isArray(detected) ? detected : []).map(Number).filter(Number.isFinite).sort((a, b) => a - b)
+  if (det.length <= dec.length) return []
+  const n = dec.length, m = det.length
+  if (m <= 18) {
+    const size = 1 << m
+    const dp = new Float64Array(size).fill(Infinity)
+    const parent = new Int32Array(size).fill(-1)
+    dp[0] = 0
+    let reachable = [0]
+    for (let i = 0; i < n; i++) {
+      const next = []
+      for (const mask of reachable) {
+        const base = dp[mask]
+        for (let j = 0; j < m; j++) {
+          if (mask & (1 << j)) continue
+          const nm = mask | (1 << j)
+          const cost = base + Math.abs(det[j] - dec[i])
+          if (cost < dp[nm] - 1e-9) {
+            if (dp[nm] === Infinity) next.push(nm)
+            dp[nm] = cost
+            parent[nm] = mask
+          }
+        }
+      }
+      reachable = next
+    }
+    let bestMask = -1, bestCost = Infinity
+    for (let mask = 0; mask < size; mask++) {
+      if (dp[mask] < bestCost) {
+        let bits = 0, mm = mask
+        while (mm) { bits += mm & 1; mm >>= 1 }
+        if (bits === n) { bestCost = dp[mask]; bestMask = mask }
+      }
+    }
+    if (bestMask < 0) return []
+    return det.filter((_, j) => !(bestMask & (1 << j)))
+  }
+  const used = new Set()
+  for (const d of dec) {
+    let bestJ = -1, bestD = Infinity
+    for (let j = 0; j < m; j++) if (!used.has(j) && Math.abs(det[j] - d) < bestD) { bestD = Math.abs(det[j] - d); bestJ = j }
+    if (bestJ >= 0) used.add(bestJ)
+  }
+  return det.filter((_, j) => !used.has(j))
+}
+
+// 混合段切点对账（纯函数，可确定性验证）：
+// ① 平台自身拼接边界 spliceCuts（字卡/静帧 ↔ 实拍的精确帧交接点）± spliceTol 内的实测切换全部豁免；
+// ② 剩余实测切换先过滤高频闪烁连发簇，再与实拍子串声明切点做最小总偏差一对一分配；
+// ③ 只有「分配完声明切点后仍多出来的切点」（= 模型自加镜头造成的额外切镜）才进 errors 拦截；
+//    声明切点提前/推迟/未独立检出只进 warnings，不误拦时间偏差。
+export function evaluateMixedCutAlignment({ uniqueDetected = [], spliceCuts = [], liveDeclaredCuts = [], duration = 0, spliceTol = 0.15 } = {}) {
+  const det = (Array.isArray(uniqueDetected) ? uniqueDetected : []).map(Number).filter(Number.isFinite).sort((a, b) => a - b)
+  const splices = (Array.isArray(spliceCuts) ? spliceCuts : []).map(Number).filter(Number.isFinite).sort((a, b) => a - b)
+  const declaredInner = (Array.isArray(liveDeclaredCuts) ? liveDeclaredCuts : []).map(Number).filter(Number.isFinite).sort((a, b) => a - b)
+  const isSplice = (t) => splices.some((s) => Math.abs(t - s) <= spliceTol)
+  const spliceExempted = det.filter(isSplice)
+  const rawInnerDetected = det.filter((t) => !isSplice(t))
+  const innerDetected = dropFlickerCutClusters(rawInnerDetected, {
+    clusterGapSec: Number(config.video?.cutFlickerClusterGapSec) || 0.35,
+    minSpanSec: Number(config.video?.cutFlickerMinSpanSec) || 0.3,
+  })
+  const durationKnown = Number(duration) > 0
+  const tailIgnore = Math.max(0, Number(config.video?.cutTailIgnoreSec) || 0)
+  const unexpectedCuts = extraCutsAfterAssignment(declaredInner, innerDetected)
+    .filter((t) => !durationKnown || t <= Number(duration) - tailIgnore)
+  const aligned = alignDeclaredCuts(declaredInner, innerDetected, { tolerance: CUT_TOLERANCE_SECONDS })
+  const missingInnerCuts = (aligned.unmatchedDeclared || []).map((u) => Number(u.cut)).filter(Number.isFinite)
+  const warnings = missingInnerCuts.length
+    ? [`未检出 ${missingInnerCuts.length} 个声明的实拍内切点独立切换：${missingInnerCuts.map((t) => `${t}s`).join('、')}（可能切镜合并或同色调不可分）`]
+    : []
+  const errors = unexpectedCuts.length
+    ? [`实拍片段内检出 ${unexpectedCuts.length} 处多余切镜（模型自加了计划外镜头）：${unexpectedCuts.map((t) => `${t.toFixed(2)}s`).join('、')}——已豁免平台拼接点与声明切点，判定为非预期切镜`]
+    : []
+  return { ok: errors.length === 0, unexpectedCuts, missingInnerCuts, spliceExempted, innerDetected, warnings, errors }
+}
+
+export async function checkMixedSegmentCuts(absVideoPath, { spliceCuts = [], liveDeclaredCuts = [] } = {}) {
+  try {
+    const uniqueDetected = await detectSceneCuts(absVideoPath)
+    const duration = Number((await probeVideoMedia(absVideoPath))?.duration) || 0
+    const spliceTol = Number(config.video?.spliceCutExemptSec) || 0.15
+    return { ...evaluateMixedCutAlignment({ uniqueDetected, spliceCuts, liveDeclaredCuts, duration, spliceTol }), detected: uniqueDetected, spliceCuts, declaredInnerCuts: liveDeclaredCuts }
+  } catch (e) {
+    // 检测器自身异常不伪造成「模型切镜」：降级为提示，不误拦正常片
+    return { ok: true, skipped: true, detail: `含字卡分镜的切点检测失败：${e.message}`, unexpectedCuts: [], warnings: [`含字卡分镜的切点检测未完成：${e.message}`], errors: [] }
+  }
+}
+
 // ── QC 完成态管线（2026-11-04）────────────────────────────────────────────
 // 成片落地 → pending → 三道 QC 并行跑完 → 终态回写。
 // 合成门读 qc_status 列，"没有告警"不再伪装成"已验完"——pending = 正在查，空 = 没跑过。
 // 异步调用（不阻塞出片响应）；内部全 try/catch，管线自身异常标 error 不留死 pending。
-async function runQcPipeline({ episodeId, shotId = null, segmentId = null, shotNumber = '', resultUrl, absPath, videoRefs = [], shots: qcShots = [], renderedCuts, cutAlignment = null }) {
+async function runQcPipeline({ episodeId, shotId = null, segmentId = null, shotNumber = '', resultUrl, absPath, videoRefs = [], shots: qcShots = [], renderedCuts, cutAlignment = null, skipRenderQc = false, allowExpectedSkips = false, audioShots = null, extraHardFail = false }) {
   const table = segmentId ? 'segments' : 'shots'
   const rowId = segmentId || shotId
   if (!rowId) return
   try {
     execute(`UPDATE ${table} SET qc_status = 'pending' WHERE id = ?`, [rowId])
     // 四道检查的名称与下方数组一一对应，用于向用户说明是哪一项没有完成。
-    const QC_CHECK_NAMES = ['画面质检', '语义质检', '台词音频质检', '角色身份质检']
+    const QC_CHECK_NAMES = ['画面质检', '语义质检', '台词音频质检', '角色身份质检', '尾部硬切质检']
     const results = await Promise.allSettled([
-      qcRenderAfterRender({ resultUrl, absPath, episodeId, shotId, shotNumber }),
+      skipRenderQc ? Promise.resolve({ ok: true, alerts: 0 }) : qcRenderAfterRender({ resultUrl, absPath, episodeId, shotId, shotNumber }),
       qcSemanticAfterRender({ resultUrl, absPath, episodeId, shotId, shotNumber, videoRefs, shots: qcShots, renderedCuts, cutAlignment }),
-      qcDialogueAudioAfterRender({ resultUrl, absPath, episodeId, shotId, shotNumber, shots: qcShots }),
+      qcDialogueAudioAfterRender({ resultUrl, absPath, episodeId, shotId, shotNumber, shots: audioShots || qcShots }),
       qcIdentityAfterRender({ resultUrl, absPath, episodeId, shotId, shotNumber, videoRefs, shots: qcShots, renderedCuts, cutAlignment }),
+      qcAudioTailCutAfterRender({ resultUrl, absPath, episodeId, shotId, shotNumber, shots: audioShots || qcShots }),
     ])
     // 身份门实锤（高置信角色漂移）优先于一切：判 fail，合成门默认拒收。
     // 其次看「是否有质检项没跑完（degraded/skipped）」：此前 hasAlerts 排在 hasDegraded 前，导致
     //「检出了几条 warn + 身份质检根本没跑成」被标成 warn 而非 degraded，绕过合成门的 qc_status 检查。
     const identityFail = results.some(r => r.status === 'fulfilled' && r.value?.identityFail)
+    const semanticHardFail = results[1]?.status === 'fulfilled' && results[1].value?.hardFail === true
+    // 尾部硬切（声明到镜末的台词在拼接点被剪断）= 结构化事实 + 声学证据同时成立，判 fail。
+    const audioTailFail = results[4]?.status === 'fulfilled' && results[4].value?.hardFail === true
     const hasAlerts = results.some(r => r.status === 'fulfilled' && (r.value?.alerts || 0) > 0)
-    const hasDegraded = results.some(r => r.status === 'fulfilled' && (r.value?.degraded || r.value?.skipped))
-    const status = identityFail ? 'fail' : (hasDegraded ? 'degraded' : (hasAlerts ? 'warn' : 'pass'))
+    const hasDegraded = allowExpectedSkips
+      ? results.some((r) => r.status === 'rejected' || (r.status === 'fulfilled' && r.value?.degraded === true))
+      : results.some((r) => r.status === 'fulfilled' && (r.value?.degraded || r.value?.skipped))
+    const status = (identityFail || semanticHardFail || audioTailFail || extraHardFail) ? 'fail' : (hasDegraded ? 'degraded' : (hasAlerts ? 'warn' : 'pass'))
     // 降级/跳过原因落告警（2026-12-18）：此前只写 qc_status='degraded'，原因仅进控制台，
     // 合成门对 degraded 又没有分支，等于默认通过。只提醒不拦截。
     if (hasDegraded) {
@@ -579,7 +1159,16 @@ async function runQcPipeline({ episodeId, shotId = null, segmentId = null, shotN
 }
 
 // 段成片落地 + 回写：finalizeV4Video 的段版（回写 segments 表 + 段级尾帧锚 + 切点校验门）。
-async function finalizeV4Segment({ segment, shots, segmentId, episodeId, cloudUrl, taskId, jobId = '', promptDegrades = [], tailAnchorUrl = '', rawFeedback = '', warning: upstreamWarning = '', videoRefs = [], pipeline = '', irTaskId = null, usage = null } = {}) {
+function isVideoJobCancelled(jobId) {
+  if (!jobId) return false
+  try { return queryOne('SELECT status FROM video_jobs WHERE id = ?', [jobId])?.status === 'cancelled' } catch { return false }
+}
+
+export async function finalizeV4Segment({ segment, shots, segmentId, episodeId, cloudUrl, taskId, jobId = '', promptDegrades = [], tailAnchorUrl = '', rawFeedback = '', warning: upstreamWarning = '', videoRefs = [], pipeline = '', irTaskId = null, usage = null, titleCardFinalize = null } = {}) {
+  // 入口先拦已取消任务：避免在 9 秒+下载重试后才查取消态，导致失败分支已提前写入打捞与误报告警。
+  if (isVideoJobCancelled(jobId)) {
+    return { success: false, cancelled: true, url: '', warning: '任务已被取消（分镜内镜头内容已变更），成片未写入' }
+  }
   // 管线追溯（设计定稿 v2 §5.4）：先落 result_json，再走成片落地流程（回写失败不影响成片）
   writeJobPipelineMeta(jobId, { pipeline, irTaskId, usage })
   let resultUrl = cloudUrl
@@ -604,21 +1193,21 @@ async function finalizeV4Segment({ segment, shots, segmentId, episodeId, cloudUr
     }
     if (localized) {
       resultUrl = `${uploadsUrl(localName)}`
-    } else {
+    } else if (!isVideoJobCancelled(jobId)) {
       // 段内切（2026-10-14，任务#6）：段任务本地化失败与镜路径对齐——登记段级打捞队列，
       // 此前只落 warning 不打捞，云端 URL 24h 过期后这条成片就永久丢了（镜路径有 enqueueSalvage）。
       recordAlert({ episodeId, shotId: shots[0]?.id ?? null, shotNumber: shots.map((s) => s.shot_number).join('、'), source: 'writeback', level: 'error',
-        message: `段 ${segmentId}（${shots.map((s) => s.shot_number).join('、')}）成片本地化失败（3 次重试全灭）：段 video_url 仍是云端 URL——已登记打捞队列，后台每 5 分钟自动重捞（24 小时窗口）`,
+        message: `${segmentUnitLabel(segment, shots, segmentId)}（镜 ${shots.map((s) => s.shot_number).join('、')}）成片本地化失败（3 次重试全灭）：分镜仍是云端视频链接——已登记打捞队列，后台每 5 分钟自动重捞（24 小时窗口）`,
         detail: lastSegErr })
       enqueueSalvage({ segmentId, shotId: shots[0]?.id ?? 0, shotNumber: shots.map((s) => s.shot_number).join('、'), episodeId, taskId: taskId || null, url: resultUrl })
-      warning = [warning, '成片本地化失败，段 video_url 仍是云端 URL（已登记打捞队列）'].filter(Boolean).join('；')
+      warning = [warning, '成片本地化失败，分镜仍是云端视频链接（已登记打捞队列）'].filter(Boolean).join('；')
     }
   }
   if (jobId) {
     try {
       const jobStatus = queryOne('SELECT status FROM video_jobs WHERE id = ?', [jobId])?.status
       if (jobStatus === 'cancelled') {
-        return { success: false, cancelled: true, url: '', warning: '任务已被取消（段内镜头内容已变更），成片未写入' }
+        return { success: false, cancelled: true, url: '', warning: '任务已被取消（分镜内镜头内容已变更），成片未写入' }
       }
     } catch { }
   }
@@ -628,6 +1217,7 @@ async function finalizeV4Segment({ segment, shots, segmentId, episodeId, cloudUr
       .map((r) => ({
         kind: String(r.kind || ''), name: String(r.label || ''), nameEn: String(r.labelEn || ''),
         url: String(r.image || ''), descEn: String(r.descEn || ''), lightingEn: String(r.lightingEn || ''),
+        audioUrl: String(r.audioUrl || ''),
         stateEn: String(r.stateEn || ''),
         // 场景结构化字段（2026-10-24）：与镜路径同口径进快照，改介质/时段后段成片同样判过时。
         airMediumEn: String(r.airMediumEn || ''), timeOfDayEn: String(r.timeOfDayEn || ''),
@@ -656,49 +1246,103 @@ async function finalizeV4Segment({ segment, shots, segmentId, episodeId, cloudUr
   }
   const segDegradeAlert = buildPromptDegradeAlert(promptDegrades, {
     episodeId, shotId: shots[0]?.id ?? null, shotNumber: shots[0]?.shot_number || '',
-    unitLabel: `段 ${segment.segment_number}（首镜 ${shots[0]?.shot_number || '?'}）`,
+    unitLabel: `${segmentUnitLabel(segment, shots, segmentId)}（首镜 ${shots[0]?.shot_number || '?'}）`,
   })
   if (segDegradeAlert) {
     recordAlert(segDegradeAlert)
     console.warn(`[/generate/video-v4] segment ${segmentId} 出片落库但 prompt 降级，已记 warn 告警：${segDegradeAlert.message}`)
   }
 
-  // 切点校验门：本地成片与声明切点对账，结果落 segments.contract_issues_json（warning 级）
+  // 切点校验门：本地成片与声明切点对账。普通段对账声明切点偏差（warning 级）；
+  // 混合段豁免平台自身拼接点后，只拦截实拍片段内模型自生成的非预期切镜（error 级 + qc_status=fail 拒收）。
   if (/^\/uploads\//i.test(String(resultUrl || ''))) {
     const abs = path.join(uploadsDir, String(resultUrl).replace(/^\/?uploads\//i, ''))
     if (fs.existsSync(abs)) {
       let renderedCuts, cutAlignment = null
-      try {
-        const cut = await checkSegmentCutPoints(abs, shots)
-        renderedCuts = cut?.renderedCuts
-        cutAlignment = cut?.alignment || null
-        if (cut && !cut.ok) {
-          // 只记录真实超差（一对一匹配后 |偏差|>容差）与未检出声明切点，不再写一对多 nearest 的假 -3.9s 偏差。
-          const deviations = Array.isArray(cut.deviations) ? cut.deviations : []
-          const errors = deviations.filter((d) => Math.abs(d.deviation) > CUT_TOLERANCE_SECONDS)
-            .map((d) => `切点偏差超 ${CUT_TOLERANCE_SECONDS}s：声明 ${d.cut}s / 实测 ${d.nearest}s（${d.deviation > 0 ? '+' : ''}${d.deviation}s）`)
-          const missingCutNotes = (cut.unmatchedCuts || []).map((t) => `未检出声明切点 ${t} 处的独立画面切换（可能切镜合并或同色调不可分，请人工看片核对）`)
-          execute(`UPDATE segments SET contract_issues_json = ? WHERE id = ?`,
-            [JSON.stringify({ scannedAt: new Date().toISOString(), source: 'cut-point-gate', warnings: [cut.detail], errors: [...errors, ...missingCutNotes], deviations, unmatchedCuts: cut.unmatchedCuts || [] }), segmentId])
-          recordAlert({ episodeId, shotId: shots[0]?.id ?? null, shotNumber: shots[0]?.shot_number || '', source: 'cutPointGate', level: 'warn',
-            message: `段 ${segment.segment_number} 切点校验：${cut.detail}` })
-        } else if (cut && cut.ok) {
-          // 切点已达标时清掉上一版失败记录（本列在 segments 上只由本门写入，重置接口也写 ''），
-          // 避免新片已合格但段详情仍挂旧片的「切点超偏」报错。
-          execute(`UPDATE segments SET contract_issues_json = '' WHERE id = ?`, [segmentId])
+      let mixedCutHardFail = false
+      if (titleCardFinalize) {
+        for (const s of shots) {
+          for (const src of ['qc-render', 'qcStatus', 'audioTailCutQc']) resolveAlertsByShot(s.id, 'regen', src)
+          resolveAlertsByShot(s.id, 'regen', 'cutPointGate')
         }
-      } catch (e) {
-        console.warn(`[/generate/video-v4] segment ${segmentId} 切点校验异常（不影响成片）: ${e.message}`)
+        if (titleCardFinalize.pureLocal) {
+          execute(`UPDATE segments SET contract_issues_json = '' WHERE id = ?`, [segmentId])
+        } else {
+          const cut = await checkMixedSegmentCuts(abs, {
+            spliceCuts: titleCardFinalize.spliceCuts || [],
+            liveDeclaredCuts: titleCardFinalize.liveDeclaredCuts || [],
+          })
+          if (cut.skipped) {
+            execute(`UPDATE segments SET contract_issues_json = ? WHERE id = ?`,
+              [JSON.stringify({ scannedAt: new Date().toISOString(), source: 'cut-point-gate', warnings: cut.warnings || [], errors: [] }), segmentId])
+            recordAlert({ episodeId, shotId: shots[0]?.id ?? null, shotNumber: shots[0]?.shot_number || '', source: 'cutPointGate', level: 'warn',
+              message: `${segmentUnitLabel(segment, shots, segmentId)} 切点校验：${cut.detail || '检测未完成'}` })
+          } else if (!cut.ok) {
+            mixedCutHardFail = true
+            execute(`UPDATE segments SET contract_issues_json = ? WHERE id = ?`,
+              [JSON.stringify({ scannedAt: new Date().toISOString(), source: 'cut-point-gate', mode: 'mixed-exempt-splice', warnings: cut.warnings || [], errors: cut.errors, unexpectedCuts: cut.unexpectedCuts, spliceCuts: cut.spliceCuts, declaredInnerCuts: cut.declaredInnerCuts, detected: cut.detected }), segmentId])
+            recordAlert({ episodeId, shotId: shots[0]?.id ?? null, shotNumber: shots[0]?.shot_number || '', source: 'cutPointGate', level: 'error',
+              message: `${segmentUnitLabel(segment, shots, segmentId)} 切点门拦截：${cut.errors.join('；')}` })
+            console.warn(`[/generate/video-v4] segment ${segmentId} 混合段检出模型自加切镜，判不合格：${cut.unexpectedCuts.join(', ')}`)
+          } else {
+            execute(`UPDATE segments SET contract_issues_json = ? WHERE id = ?`,
+              [(cut.warnings && cut.warnings.length)
+                ? JSON.stringify({ scannedAt: new Date().toISOString(), source: 'cut-point-gate', mode: 'mixed-exempt-splice', warnings: cut.warnings, errors: [] })
+                : '', segmentId])
+          }
+        }
+      } else {
+        try {
+          const cut = await checkSegmentCutPoints(abs, shots)
+          renderedCuts = cut?.renderedCuts
+          cutAlignment = cut?.alignment || null
+          if (cut && !cut.ok) {
+            // 只记录真实超差（一对一匹配后 |偏差|>容差）与未检出声明切点，不再写一对多 nearest 的假 -3.9s 偏差。
+            const deviations = Array.isArray(cut.deviations) ? cut.deviations : []
+            const errors = deviations.filter((d) => Math.abs(d.deviation) > CUT_TOLERANCE_SECONDS)
+              .map((d) => `切点偏差超 ${CUT_TOLERANCE_SECONDS}s：声明 ${d.cut}s / 实测 ${d.nearest}s（${d.deviation > 0 ? '+' : ''}${d.deviation}s）`)
+            const missingCutNotes = (cut.unmatchedCuts || []).map((t) => `未检出声明切点 ${t} 处的独立画面切换（可能切镜合并或同色调不可分，请人工看片核对）`)
+            execute(`UPDATE segments SET contract_issues_json = ? WHERE id = ?`,
+              [JSON.stringify({ scannedAt: new Date().toISOString(), source: 'cut-point-gate', warnings: [cut.detail], errors: [...errors, ...missingCutNotes], deviations, unmatchedCuts: cut.unmatchedCuts || [] }), segmentId])
+            recordAlert({ episodeId, shotId: shots[0]?.id ?? null, shotNumber: shots[0]?.shot_number || '', source: 'cutPointGate', level: 'warn',
+              message: `${segmentUnitLabel(segment, shots, segmentId)} 切点校验：${cut.detail}` })
+          } else if (cut && cut.ok) {
+            // 切点已达标时清掉上一版失败记录（本列在 segments 上只由本门写入，重置接口也写 ''），
+            // 避免新片已合格但段详情仍挂旧片的「切点超偏」报错。
+            execute(`UPDATE segments SET contract_issues_json = '' WHERE id = ?`, [segmentId])
+          }
+        } catch (e) {
+          console.warn(`[/generate/video-v4] segment ${segmentId} 切点校验异常（不影响成片）: ${e.message}`)
+        }
       }
-      // 段级尾帧锚：按 segmentId 命名空间抽取，供下一段接力（compileSegment 读取同一路径）
-      try {
-        await extractLastFrameForContinuity(segmentId, abs)
-      } catch (e) {
-        console.warn(`[/generate/video-v4] segment ${segmentId} 尾帧抽取失败（不影响成片）: ${e.message}`)
+      if (titleCardFinalize?.skipTailAnchor) {
+        // 段末是本地字卡：黑底白字尾帧不能当下一段的承接锚，清掉旧尾帧 jpg。
+        try { fs.rmSync(continuityTailImagePath(segmentId), { force: true }) } catch { }
+      } else {
+        try {
+          await extractLastFrameForContinuity(segmentId, abs)
+        } catch (e) {
+          console.warn(`[/generate/video-v4] segment ${segmentId} 尾帧抽取失败（不影响成片）: ${e.message}`)
+        }
       }
-      // 出片后自动质检（2026-11-04 QC 完成态升级）：三道检测统一走 runQcPipeline，
-      // 落 pending → 跑完回写终态；合成门读 qc_status，不再把"还没查完"伪装成"没有问题"。
-      runQcPipeline({ episodeId, shotId: shots[0]?.id ?? null, segmentId, shotNumber: shots[0]?.shot_number || '', resultUrl, absPath: abs, videoRefs, shots, renderedCuts, cutAlignment })
+      if (titleCardFinalize?.pureLocal) {
+        for (const s of shots) {
+          for (const src of ['semanticQc', 'identityQc', 'audioSyncQc']) resolveAlertsByShot(s.id, 'regen', src)
+        }
+        execute(`UPDATE segments SET qc_status = 'pass' WHERE id = ?`, [segmentId])
+      } else if (titleCardFinalize) {
+        runQcPipeline({
+          episodeId, shotId: shots[0]?.id ?? null, segmentId, shotNumber: shots[0]?.shot_number || '', resultUrl, absPath: abs,
+          videoRefs, shots: titleCardFinalize.liveShots || shots, renderedCuts: null,
+          cutAlignment: titleCardFinalize.liveTimeline ? { timeline: titleCardFinalize.liveTimeline } : null,
+          skipRenderQc: true, allowExpectedSkips: true, audioShots: titleCardFinalize.audioShots || shots,
+          extraHardFail: mixedCutHardFail,
+        })
+      } else {
+        // 出片后自动质检（2026-11-04 QC 完成态升级）：三道检测统一走 runQcPipeline，
+        // 落 pending → 跑完回写终态；合成门读 qc_status，不再把"还没查完"伪装成"没有问题"。
+        runQcPipeline({ episodeId, shotId: shots[0]?.id ?? null, segmentId, shotNumber: shots[0]?.shot_number || '', resultUrl, absPath: abs, videoRefs, shots, renderedCuts, cutAlignment })
+      }
     }
   }
   try {
@@ -706,12 +1350,25 @@ async function finalizeV4Segment({ segment, shots, segmentId, episodeId, cloudUr
     // 导致合成 decideSeamDissolve 的「锚状态双查」误信旧值而对不连续画面做叠化鬼影。
     execute('UPDATE segments SET continuity_url = ? WHERE id = ?', [tailAnchorUrl || '', segmentId])
   } catch { }
+  if (titleCardFinalize?.pureLocal) {
+    try {
+      const review = segmentVideoReview(episodeId, segmentId)
+      if (review?.canAccept && review.status !== 'accepted') {
+        recordSegmentVideoReview(episodeId, segmentId, { fingerprint: review.fingerprint, status: 'accepted', notes: '本地确定性字卡，自动验收' })
+      }
+    } catch (e) {
+      console.warn(`[/generate/video-v4] segment ${segmentId} 本地字卡自动验收失败（不影响成片）: ${e.message}`)
+    }
+  }
   return { success: true, url: resultUrl, warning }
 }
 
 // 成片落地 + 回写：V4 执行器与「重启自愈凭云端 taskId 找回」共用此函数。
 // cloudUrl 非 /uploads 时下载本地化（含备用节点与 salvage 兜底），然后回写 shots。
-async function finalizeV4Video({ shot, shotId, episodeId, cloudUrl, taskId, jobId = '', promptDegrades = [], tailAnchorUrl = '', rawFeedback = '', warning: upstreamWarning = '', videoRefs = [], pipeline = '', irTaskId = null, usage = null } = {}) {
+async function finalizeV4Video({ shot, shotId, episodeId, cloudUrl, taskId, jobId = '', promptDegrades = [], tailAnchorUrl = '', rawFeedback = '', warning: upstreamWarning = '', videoRefs = [], pipeline = '', irTaskId = null, usage = null, localTitleCard = false } = {}) {
+  if (isVideoJobCancelled(jobId)) {
+    return { success: false, cancelled: true, url: '', warning: '任务已被取消（镜头内容已变更），成片未写入' }
+  }
   // 管线追溯（设计定稿 v2 §5.4）：先落 result_json，再走成片落地流程（回写失败不影响成片）
   writeJobPipelineMeta(jobId, { pipeline, irTaskId, usage })
   let resultUrl = cloudUrl
@@ -759,13 +1416,13 @@ async function finalizeV4Video({ shot, shotId, episodeId, cloudUrl, taskId, jobI
       }
       if (localized) {
         resultUrl = `${uploadsUrl(localName)}`
-      } else {
+      } else if (!isVideoJobCancelled(jobId)) {
         recordAlert({ episodeId, shotId, shotNumber: shot.shot_number, source: 'writeback', level: 'error',
           message: `镜 ${shot.shot_number} 成片本地化失败（3 次重试 + 备用节点全灭）：video_url 仍是云端 URL——已登记打捞队列，后台每 5 分钟自动重捞（24 小时窗口）`,
           detail: lastErr })
         enqueueSalvage({ shotId, shotNumber: shot.shot_number, episodeId, taskId, url: resultUrl })
       }
-    } else {
+    } else if (!isVideoJobCancelled(jobId)) {
       recordAlert({ episodeId, shotId, shotNumber: shot.shot_number, source: 'writeback', level: 'error',
         message: `镜 ${shot.shot_number} 成片本地化失败（3 次重试耗尽）：video_url 仍是云端 URL——已登记打捞队列，后台每 5 分钟自动重捞（24 小时窗口）`,
         detail: lastErr })
@@ -799,6 +1456,7 @@ async function finalizeV4Video({ shot, shotId, episodeId, cloudUrl, taskId, jobI
           url: String(r.image || ''),
           descEn: String(r.descEn || ''),
           lightingEn: String(r.lightingEn || ''),
+          audioUrl: String(r.audioUrl || ''),
           stateEn: String(r.stateEn || ''),
           // 场景结构化字段（2026-10-24）：已进出片提示词，必须进快照——
           // 否则改介质/时段后 videoStale 判不出过时（改了不生效的静默形态）。
@@ -828,13 +1486,19 @@ async function finalizeV4Video({ shot, shotId, episodeId, cloudUrl, taskId, jobI
     const rel = String(resultUrl).replace(/^\/?uploads\//i, '')
     const abs = path.join(uploadsDir, rel)
     if (fs.existsSync(abs)) {
-      try {
-        await extractLastFrameForContinuity(shotId, abs)
-      } catch (e) {
-        console.warn(`[/generate/video-v4] shot ${shotId} 恢复路径尾帧抽取失败（不影响成片，仅影响下一镜续接锚）: ${e.message}`)
+      if (localTitleCard) {
+        try { fs.rmSync(continuityTailImagePath(shotId), { force: true }) } catch { }
+        for (const src of ['qc-render', 'qcStatus', 'semanticQc', 'identityQc', 'audioSyncQc']) resolveAlertsByShot(shotId, 'regen', src)
+        execute(`UPDATE shots SET qc_status = 'pass' WHERE id = ?`, [shotId])
+      } else {
+        try {
+          await extractLastFrameForContinuity(shotId, abs)
+        } catch (e) {
+          console.warn(`[/generate/video-v4] shot ${shotId} 恢复路径尾帧抽取失败（不影响成片，仅影响下一镜续接锚）: ${e.message}`)
+        }
+        // 出片后自动质检（2026-11-04 QC 完成态升级）：与段路径同款 runQcPipeline。
+        runQcPipeline({ episodeId, shotId, shotNumber: shot.shot_number, resultUrl, absPath: abs, videoRefs, shots: [shot] })
       }
-      // 出片后自动质检（2026-11-04 QC 完成态升级）：与段路径同款 runQcPipeline。
-      runQcPipeline({ episodeId, shotId, shotNumber: shot.shot_number, resultUrl, absPath: abs, videoRefs, shots: [shot] })
     }
   }
   // 重生成功只清「本镜自愈型」告警：跨镜一致性类（降级摘参考图、锚画幅失配、余量过薄、
@@ -923,7 +1587,7 @@ router.post('/video-v4', (req, res) => {
   // refImageSize / h3VideoContinuation（2026-11-18 补解构）：编译器早已支持任务级 A/B 覆盖
   //（compileShot.js refImageSizeOverride / videoContOverride，2026-11-04 注释声称已支持），
   // 但本入口此前不解构这两个字段 → params 固化时永远丢掉 → 两个 A/B 特性全链不可达、无报错。
-  const { shotId, aspectRatio, megapixels, duration, seed, forceRetry, refImageSize, h3VideoContinuation, pipeline: rawPipeline } = req.body
+  const { shotId, aspectRatio, megapixels, duration, seed, forceRetry, refImageSize, h3VideoContinuation, pipeline: rawPipeline, confirmUnverified } = req.body
   if (!shotId) return res.status(400).json({ error: 'shotId 必填' })
   // 引擎（2026-10-15）：缺省 = 默认引擎（兼容老前端）；给了但不在白名单内 → fail loud 400，
   // 不静默回落到别的引擎——用错链路等于按 A 的价格出 B 的片，事后无法从成片分辨。
@@ -940,12 +1604,6 @@ router.post('/video-v4', (req, res) => {
     if (!isKnownPipelineValue(p)) {
       return res.status(400).json({ error: `未知出片管线「${p}」` })
     }
-    if (p === 'ctxir' && !isCtxirReady()) {
-      return res.status(400).json({ error: `智能增强通道未就绪：${ctxirUnavailableReason()}` })
-    }
-    if (p === 'sixseg' && !isSixsegReady()) {
-      return res.status(400).json({ error: `自写六段通道未就绪：${sixsegUnavailableReason()}` })
-    }
     pipeline = p
   }
   // 出片链路审计（2026-10-16）：把「前端传的什么引擎 → 实际用哪套工作流」当场打进日志。
@@ -961,7 +1619,17 @@ router.post('/video-v4', (req, res) => {
   const segmentId = shot.segment_id || null
   const segmentData = segmentId ? loadSegment(segmentId) : null
   if (segmentId && !segmentData?.shots.length) {
-    return res.status(422).json({ error: '段不存在或段内没有镜头', shotId: shot.id, shotNumber: shot.shot_number, segmentId })
+    return res.status(422).json({ error: '分镜不存在或分镜内没有镜头', shotId: shot.id, shotNumber: shot.shot_number, segmentId })
+  }
+  // 纯本地字卡渲染不调用文本/IR 模型，无需对应通道 Key 就绪；混合段与非字卡段保持原通道就绪校验。
+  const allCardUnit = segmentData ? segmentData.shots.every(isLocalRenderShot) : isLocalRenderShot(shot)
+  if (!allCardUnit) {
+    if (pipeline === 'ctxir' && !isCtxirReady()) {
+      return res.status(400).json({ error: `智能增强通道未就绪：${ctxirUnavailableReason()}` })
+    }
+    if (pipeline === 'sixseg' && !isSixsegReady()) {
+      return res.status(400).json({ error: `自写六段通道未就绪：${sixsegUnavailableReason()}` })
+    }
   }
   const submissionShot = segmentData?.shots[0] || shot
 
@@ -972,12 +1640,13 @@ router.post('/video-v4', (req, res) => {
     || queryOne(`SELECT p.aspect_ratio AS ar FROM episodes e JOIN projects p ON p.id = e.project_id WHERE e.id = ?`, [shot.episode_id])?.ar
     || ''
 
-  const check = validateVideoSubmission(submissionShot, { forceRetry, segmentData })
+  const check = validateVideoSubmission(submissionShot, { forceRetry, segmentData, confirmUnverified: confirmUnverified === true })
   if (!check.ok) {
     return res.status(check.status).json({
       ...videoSubmissionIssue(check, submissionShot, segmentId),
       retryGate: check.retryGate === true,
       ...(check.needSemanticReview ? { needSemanticReview: true } : {}),
+      ...(check.needSemanticConfirm ? { needSemanticConfirm: true, semanticWarnings: check.semanticWarnings || [] } : {}),
       ...(check.segmentDurationInvalid ? { segmentDurationInvalid: true } : {}),
     })
   }
@@ -993,7 +1662,7 @@ router.post('/video-v4', (req, res) => {
       // 段内切（任务#4）：镜已挂段 → 建段任务（同段多镜提交在 createVideoJob 按段查重去重）
       segmentId,
       engine,
-      params: { aspectRatio: resolvedAspectRatio, megapixels, duration, seed, forceRetry, refImageSize, h3VideoContinuation, pipeline },
+      params: { aspectRatio: resolvedAspectRatio, megapixels, duration, seed, forceRetry, refImageSize, h3VideoContinuation, pipeline, confirmUnverified: confirmUnverified === true },
     }))
   } catch (e) {
     if (e.status) return res.status(e.status).json({ error: e.message, shotId: shot.id })
@@ -1070,12 +1739,12 @@ router.post('/video-precheck', async (req, res) => {
       if (segmentId) checkedSegments.add(segmentId)
       const segmentData = segmentId ? loadSegment(segmentId) : null
       if (segmentId && (!segmentData || !segmentData.shots.length)) {
-        issues.push({ shotId: shot.id, shotNumber: shot.shot_number, segmentId, level: 'error', message: '段不存在或段内没有镜头' })
+        issues.push({ shotId: shot.id, shotNumber: shot.shot_number, segmentId, level: 'error', message: '分镜不存在或分镜内没有镜头' })
         continue
       }
       const submissionShot = segmentData?.shots?.[0] || shot
       // 即使需要强制重出，仍应完成编译预检，确保真正的硬错误不会藏在返工提示后面。
-      const check = validateVideoSubmission(submissionShot, { segmentData, forceRetry: true })
+      const check = validateVideoSubmission(submissionShot, { segmentData, preview: true, forceRetry: true })
       if (!check.ok) {
         const { error: message, ...issue } = videoSubmissionIssue(check, submissionShot, segmentId)
         issues.push({ ...issue, level: 'error', message,
@@ -1084,7 +1753,7 @@ router.post('/video-precheck', async (req, res) => {
         continue
       }
       const segment = segmentData?.segment
-      const retryIssue = videoRetryIssue(segment ?? submissionShot, segment ? `段 ${segment.segment_number}` : `镜 ${submissionShot.shot_number}`)
+      const retryIssue = videoRetryIssue(segment ?? submissionShot, segment ? segmentUnitLabel(segment, segmentData?.shots) : `分镜 ${submissionShot.shot_number}`)
       if (retryIssue) {
         issues.push({ shotId: submissionShot.id, shotNumber: submissionShot.shot_number, segmentId,
           level: 'warn', needForceRetry: true, message: retryIssue.error })
@@ -1093,6 +1762,12 @@ router.post('/video-precheck', async (req, res) => {
         issues.push({
           shotId: submissionShot.id, shotNumber: submissionShot.shot_number, segmentId, level: 'warn',
           message: `无参考图，将按文字描述出片：${check.referenceImageMissing.map((r) => `${r.kind}:${r.label}`).join('、')}`,
+        })
+      }
+      if (check.nameEnMissing?.length) {
+        issues.push({
+          shotId: submissionShot.id, shotNumber: submissionShot.shot_number, segmentId, level: 'warn',
+          message: `主体英文名缺失：${check.nameEnMissing.join('、')}——出片提示词里该主体会退化为通用占位 reference N，建议到设定页重新保存对应资产补齐英文名`,
         })
       }
       for (const warning of check.continuityWarnings || []) {
@@ -1105,7 +1780,61 @@ router.post('/video-precheck', async (req, res) => {
           message: warning.message,
         })
       }
+      for (const warning of check.semanticWarnings || []) {
+        issues.push({
+          shotId: warning.shotId || submissionShot.id,
+          shotNumber: warning.shotNumber || submissionShot.shot_number,
+          segmentId,
+          level: 'warn',
+          code: 'SEMANTIC_REVIEW_PENDING',
+          needSemanticReview: true,
+          needSemanticConfirm: true,
+          status: warning.status,
+          message: warning.message,
+        })
+      }
       if (precheckPipeline === 'sixseg') continue
+      if (!segmentData && isLocalRenderShot(submissionShot)) continue
+      if (segmentData && segmentHasLocalRender(segmentData.shots)) {
+        // 字卡/静帧部分本地出片不进预检编译；纯本地段直接跳过编译（严格零 LLM）。混合段只编译实拍串，
+        // 口径与运行时 executeTitleCardSegmentJob 一致（整数秒对齐 + 非段首子串替换调度卡）。
+        const items = flattenTitleCardItems(splitTitleCardRuns(segmentData.shots))
+        for (let i = 0; i < items.length; i++) {
+          const it = items[i]
+          if (it.type !== 'live') continue
+          const aligned = alignLiveRunShots(it.shots, {
+            minDuration: config.video?.shotDurationMin ?? 4,
+            maxDuration: config.video?.shotDurationMax ?? 15,
+            tailSilenceMinSec: config.storyboard?.dialogueTailSilenceMinSec ?? 0.4,
+          })
+          const isSubRun = i > 0 || items[0]?.type !== 'live'
+          const runSegCopy = {
+            ...segment,
+            duration: aligned.duration,
+            blocking_plan: isSubRun ? subRunBlockingPlan(segment.blocking_plan) : segment.blocking_plan,
+            overall_soundscape: segment.overall_soundscape || '',
+            non_diegetic_music: segment.non_diegetic_music || '',
+            retry_feedback: '',
+            // 与运行时 executeTitleCardSegmentJob 同口径：子串标记必须带上，ctxir 简报的
+            // 开场态/承接声明依赖 clipIsSubRun，缺了预检简报会退化成整段首镜态。
+            clipIsSubRun: isSubRun,
+            clipWillBeTrimmed: false,
+          }
+          const compiled = await compileSubmissionPrecheck(aligned.shots[0], { segment: runSegCopy, shots: aligned.shots }, precheckEngine)
+          const promptChars = String(compiled?.effectivePrompt || '').length
+          const limit = Number(config.storyboard?.h3PromptCharLimit) || 20000
+          if (promptChars > limit) {
+            console.log(`[video-precheck:internal] 段 ${segment.segment_number} 实拍片段提示词 ${promptChars} 字，超过内部参考线 ${limit} 字（已放行且不提示用户）`)
+          }
+          if (compiled?.promptDegrades?.length) {
+            issues.push({
+              shotId: submissionShot.id, shotNumber: submissionShot.shot_number, segmentId, level: 'warn',
+              message: `提示词有 ${compiled.promptDegrades.length} 处内容降级；提交前请检查英文数据与首尾状态`,
+            })
+          }
+        }
+        continue
+      }
       const compiled = await compileSubmissionPrecheck(submissionShot, segmentData, precheckEngine)
       const promptChars = String(compiled?.effectivePrompt || '').length
       const limit = Number(config.storyboard?.h3PromptCharLimit) || 20000
@@ -1139,15 +1868,26 @@ router.post('/video-precheck', async (req, res) => {
   res.json({ success: true, checked: shotIds.length, issues })
 })
 
+// 手动批量取消本集出片任务（2026-12-28）：只按 episode_id + kind='video' 精确改任务状态，
+// 不连带镜头/段，也不作废打捞队列（与删镜/内容变更联动的 cancelJobsForShots 分开）。
+// includeRunning=false 只取消排队中（不产生费用）；true 连执行中一起取消（云端已产生费用不退）。
+router.post('/video-jobs/cancel-batch', (req, res) => {
+  const episodeId = Number(req.body?.episodeId)
+  if (!Number.isInteger(episodeId) || episodeId <= 0) return res.status(400).json({ error: 'episodeId 必填且为正整数' })
+  const counts = cancelVideoJobsBatch(episodeId, { includeRunning: req.body?.includeRunning === true })
+  res.json({ success: true, ...counts })
+})
+
 // U3（2026-10-10）取消在途出片任务：queued 直接作废不再执行；running 标记取消——
 // L10 回写守卫会拦住已取消任务的成片落库，云端已提交的费用无法退还（提示里如实说）。
+// 2026-12-28：手动取消改用 cancelJobById，只改这一条任务行，不按 shot_id 连带、不作废打捞。
 router.post('/video-jobs/:jobId/cancel', (req, res) => {
   const job = queryOne('SELECT * FROM video_jobs WHERE id = ?', [req.params.jobId])
   if (!job) return res.status(404).json({ error: '任务不存在' })
   if (!['queued', 'running'].includes(job.status)) {
     return res.status(409).json({ error: `任务已是「${job.status}」状态，无需取消` })
   }
-  const n = cancelJobsForShots([job.shot_id])
+  const n = cancelJobById(job.id)
   res.json({ success: true, cancelled: n > 0, jobId: job.id })
 })
 
@@ -1161,6 +1901,9 @@ for (const engine of VIDEO_ENGINES) {
     if (job.segment_id) {
       const loaded = loadSegment(job.segment_id)
       if (!loaded) return { success: false }
+      if (segmentHasLocalRender(loaded.shots)) {
+        return { success: false, error: '含本地字卡/静帧的拆分分镜，拒绝将单个云端子片段回写为整个分镜成片，请重新出片该分镜' }
+      }
       return finalizeV4Segment({ segment: loaded.segment, shots: loaded.shots, segmentId: job.segment_id, episodeId: job.episode_id, cloudUrl: localUrl, jobId: job.id })
     }
     const shot = loadShot(job.shot_id)

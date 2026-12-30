@@ -5,6 +5,7 @@
 import { config } from './config.js'
 import { query, queryOne, execute, transaction } from './db.js'
 import { openaiChatUrl, openaiModelsUrl } from './ai/openaiUrl.js'
+import { fetchWithProxyFallback } from './httpFetch.js'
 
 // 账号 = 用途通道：text=文本大模型通道，image=生图通道，video=视频通道（RunningHub 工作流）。
 // 一个通道恰好承载一套 base_url + api_key；ai_model_entries.account_key 与 kind 一一对应（写入时强制 equal）。
@@ -609,7 +610,7 @@ export function setDefault(id) {
   return true
 }
 
-// ── 连通测试（轻量探测：不跑工作流、不消耗计费；视频通道只探测账号信息接口，不覆盖出片所用的上传接口；超时上限 AbortController）──
+// ── 连通测试（轻量探测：不跑工作流、不消耗计费；视频通道探测账号信息接口并走出片同一代理链路，不覆盖出片所用的上传接口；超时上限 AbortController）──
 async function fetchProbe(url, init) {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS)
@@ -699,10 +700,15 @@ async function testVideoChannel() {
   const root = String(baseURL || '').replace(/\/+$/, '')
   try {
     // 官方账号信息端点（仅校验鉴权，不跑工作流、不消耗计费）
-    const res = await fetchProbe(`${root}/uc/openapi/accountStatus`, {
+    const res = await fetchWithProxyFallback(`${root}/uc/openapi/accountStatus`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
       body: JSON.stringify({ apikey: apiKey }),
+    }, {
+      timeoutMs: PROBE_TIMEOUT_MS,
+      proxy: config.runninghub.proxy,
+      connectTimeoutMs: config.runninghub.connectTimeoutMs,
+      retryDirectOnNetworkError: true,
     })
     const latencyMs = Date.now() - startedAt
     let jr = null

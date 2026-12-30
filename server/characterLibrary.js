@@ -5,6 +5,7 @@ import { findIpCharacterForName } from './ai/ipRouter.js'
 import { recordAlert } from './ai/alerts.js'
 import { guardAssetDescription } from './ai/assetDescGuard.js'
 import { assetNameKey } from './ai/shared.js'
+import { propagateAssetRename } from './ai/assetIds.js'
 
 // performance_profile（角色表演档案）进主档字段表：否则 updateProjectCharacter 会把它当
 // 未知字段丢掉，用户在资产页填的档案保存后即蒸发（字段存在但读写链断一截 = 死字段）。
@@ -118,6 +119,15 @@ export function updateProjectCharacter(masterId, data = {}, { allowClear = false
     const value = String(incoming)
     if (value === '' && !allowClear) continue
     next[f] = value
+  }
+  // 改名后旧英文名不再对应当前名字：未显式提交「新英文名」一律清空，由 ensureCharactersEnglish
+  // 按新名字重译（否则出片 subject_definitions 仍用旧英文名指代新角色）。
+  const nameChanged = next.name !== undefined && next.name !== (current.name || '')
+  if (nameChanged) {
+    const incomingNameEn = next.name_en
+    if (incomingNameEn === undefined || incomingNameEn === '' || incomingNameEn === (current.name_en || '')) {
+      next.name_en = ''
+    }
   }
   // 中英同步根治（2026-10-24）：中文外观变更 → 英文派生必须失效，否则出片英文
   // 通道照旧值渲染（seg218 黑白熊猫事故：修图改了中文「棕白」，旧英文 black-and-white 仍在 refs）。
@@ -247,6 +257,17 @@ export function replaceEpisodeCharacters(episodeId, projectId, characters = [], 
   // IP 锚定纠正了外观的 master：其英文外观需按正确中文重译（事务内不能调 LLM），
   // 收集后由 async 调用方在事务外补齐。
   const pendingEnglish = []
+  // 批量编辑保存显式改写/清空形象或音色时，被替换的旧文件候选（由调用方在事务提交后走引用过滤回收）
+  const staleFiles = []
+  // 服饰版本快照（video_refs_json.version）跨整表重建沿用：重建前旧行版本 + 本次外观是否变化，
+  // 否则每次保存/提取都把该集版本重置为 1，版本比对漏报「服饰版本变更」。
+  const previousRows = query('SELECT project_character_id, name, description, appearance, appearance_version FROM characters WHERE episode_id = ?', [episodeId])
+  const previousByMaster = new Map()
+  const previousByName = new Map()
+  for (const r of previousRows) {
+    if (r.project_character_id != null) previousByMaster.set(Number(r.project_character_id), r)
+    previousByName.set(assetNameKey(r.name), r)
+  }
   transaction(() => {
     execute('DELETE FROM characters WHERE episode_id = ?', [episodeId])
     for (const c of characters) {
@@ -305,6 +326,22 @@ export function replaceEpisodeCharacters(episodeId, projectId, characters = [], 
           // 【无 assetDescGuard，备案】本处直接 UPDATE 写描述列，未经资产描述可见性否定闸门。
           // 评估为可接受：写入内容是 IP 策展库的可信外观，不是用户手输文本，也不是 LLM 产物。
           // 若要收紧这条路径，从这里入手（判脏则不覆盖 incoming，改为只绑定 + 告警）。
+          // 被 IP 覆盖/清掉的原项目主档旧图先补入版本带（未入历史时，裸 URL 去重）便于对照回退，
+          // 旧形象/音色 URL 记入 staleFiles 由调用方在写库提交后过引用过滤回收。
+          const prevIpDriftImage = String(master.image_url || '')
+          const prevIpDriftAudio = String(master.audio_url || '')
+          if (prevIpDriftImage && imageNorm(prevIpDriftImage) !== imageNorm(ipFacts.image_url)) {
+            const histRows = query("SELECT image_url FROM asset_image_history WHERE asset_type = 'character' AND asset_id = ?", [master.id])
+            if (!histRows.some((h) => imageNorm(h.image_url) === imageNorm(prevIpDriftImage))) {
+              execute(
+                'INSERT INTO asset_image_history (asset_type, asset_id, image_url, description, source, instruction) VALUES (?, ?, ?, ?, ?, ?)',
+                ['character', master.id, imageNorm(prevIpDriftImage), String(master.description || ''), 'initial', 'IP 锚定前历史形象']
+              )
+            }
+            staleFiles.push(prevIpDriftImage)
+          }
+          if (prevIpDriftAudio && imageNorm(prevIpDriftAudio) !== imageNorm(ipFacts.audio_url)) staleFiles.push(prevIpDriftAudio)
+          const prevMasterNameBeforeIp = String(master.name || '')
           execute(
             `UPDATE project_characters
                SET ip_character_id=?, name=?, role=?, description=?, appearance=?, image_url=?,
@@ -314,6 +351,17 @@ export function replaceEpisodeCharacters(episodeId, projectId, characters = [], 
               ipFacts.image_url, ipFacts.audio_url, ipFacts.color, '', '', master.id]
           )
           master = queryOne('SELECT * FROM project_characters WHERE id = ?', [master.id])
+          // 与主档改名（projectCharacters PUT）同口径：IP 纠正覆盖主档后同步全部绑定集级行，
+          // 避免其它集 DB 行还是旧描述/旧名而读侧 mergeMaster 展示新主档名、分镜 shots 又指旧名；
+          // 若主档名也被改成 IP 规范名，对绑定过该主档的全部集（含本集，幂等）按主档 ID 传播分镜引用。
+          syncProjectCharacterToEpisodes(master.id)
+          if (prevMasterNameBeforeIp && prevMasterNameBeforeIp !== ipFacts.name) {
+            const epIds = new Set([Number(episodeId)])
+            for (const r of query('SELECT DISTINCT episode_id FROM characters WHERE project_character_id = ?', [master.id])) epIds.add(Number(r.episode_id))
+            for (const eid of epIds) {
+              propagateAssetRename(eid, { kind: 'character', assetId: master.id, oldName: prevMasterNameBeforeIp, newName: ipFacts.name })
+            }
+          }
           pendingEnglish.push(master.id)
         } else if (!sameBind) {
           // 外观正确但未绑定：只回填绑定，保留已有（正确的）英文
@@ -322,7 +370,8 @@ export function replaceEpisodeCharacters(episodeId, projectId, characters = [], 
         }
         // 已绑定且外观一致：外观保持 IP，incoming 一律不覆盖，无需动作
       } else if (!master) {
-        master = createProjectCharacter(projectId, incoming)
+        // 编辑保存（非提取）同样只信中文：不接受前端回传的旧英文，英文留空由 ensureCharactersEnglish 补齐。
+        master = createProjectCharacter(projectId, isExtractWrite ? incoming : { ...incoming, name_en: '', description_en: '' })
       } else if (isExtractWrite) {
         if (mergeStrategy === 'overwrite') {
           // 提取值覆盖主设定（含清空），并同步到所有引用集。
@@ -353,16 +402,61 @@ export function replaceEpisodeCharacters(episodeId, projectId, characters = [], 
           }
         }
       } else {
-        master = updateProjectCharacter(master.id, incoming, { allowClear: true })
+        // 编辑保存：英文是派生数据，不接受前端回传的旧英文直接覆写中文源指纹。只 patch 调用方实际提交的键——
+        // 未提交的字段（如补建调用方只传 { name }）绝不能用 '' 当「主动清空」去抹掉共享主档的参考图/音色/描述
+        // 并经 syncProjectCharacterToEpisodes 清空其它集；显式传 '' 的字段仍按 allowClear 清空（表单清空调语义不变）。
+        const prevImageUrl = String(master.image_url || '')
+        const prevAudioUrl = String(master.audio_url || '')
+        const prevDescription = String(master.description || '')
+        const masterPatch = { performance_profile: incoming.performance_profile }
+        for (const [col, altKey] of [
+          ['name', null], ['role', null], ['description', null], ['appearance', null],
+          ['image_url', 'imageUrl'], ['audio_url', 'audioUrl'], ['color', null],
+        ]) {
+          if (c[col] !== undefined || (altKey && c[altKey] !== undefined)) masterPatch[col] = incoming[col]
+        }
+        master = updateProjectCharacter(master.id, masterPatch, { allowClear: true })
         syncProjectCharacterToEpisodes(master.id)
+        // 批量编辑保存显式改写形象：补版本带（旧图初始版 + 新图留存），旧图文件候选交引用过滤；
+        // 音色无版本带，旧文件直接进回收候选（仍被其它角色/主档/IP 引用时过滤保护保留）。
+        const normSavedUrl = (u) => String(u || '').split('?')[0]
+        const nextImageUrl = String(master?.image_url || '')
+        const nextAudioUrl = String(master?.audio_url || '')
+        if (prevImageUrl && normSavedUrl(prevImageUrl) !== normSavedUrl(nextImageUrl)) {
+          staleFiles.push(prevImageUrl)
+        }
+        if (normSavedUrl(prevImageUrl) !== normSavedUrl(nextImageUrl)) {
+          const histRows = query("SELECT image_url FROM asset_image_history WHERE asset_type = 'character' AND asset_id = ?", [master.id])
+          if (prevImageUrl && !histRows.some((h) => normSavedUrl(h.image_url) === normSavedUrl(prevImageUrl))) {
+            execute(
+              'INSERT INTO asset_image_history (asset_type, asset_id, image_url, description, source, instruction) VALUES (?, ?, ?, ?, ?, ?)',
+              ['character', master.id, normSavedUrl(prevImageUrl), prevDescription, 'initial', '历史版本']
+            )
+          }
+          if (normSavedUrl(nextImageUrl) && !histRows.some((h) => normSavedUrl(h.image_url) === normSavedUrl(nextImageUrl))) {
+            execute(
+              'INSERT INTO asset_image_history (asset_type, asset_id, image_url, description, source, instruction) VALUES (?, ?, ?, ?, ?, ?)',
+              ['character', master.id, normSavedUrl(nextImageUrl), String(master.description || ''), 'upload', '编辑保存换图']
+            )
+          }
+        }
+        if (prevAudioUrl && normSavedUrl(prevAudioUrl) !== normSavedUrl(nextAudioUrl)) staleFiles.push(prevAudioUrl)
       }
 
       const effective = master || incoming
       const english = resolveCharacterDescriptionEnglish(master || {
         ...incoming, description_en_source_fp: incoming.description_en ? charDescSourceFp(incoming) : '',
       })
+      const previous = (master?.id != null ? previousByMaster.get(Number(master.id)) : null)
+        || previousByName.get(assetNameKey(effective.name))
+      const appearanceChanged = Boolean(previous)
+        && ((previous.description || '') !== (effective.description || '')
+          || (previous.appearance || '') !== (effective.appearance || ''))
+      const appearanceVersion = previous
+        ? Math.max(1, Number(previous.appearance_version) || 1) + (appearanceChanged ? 1 : 0)
+        : 1
       execute(
-        'INSERT INTO characters (episode_id, name, role, description, appearance, image_url, color, audio_url, project_character_id, name_en, description_en, description_en_source_fp, performance_profile) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'INSERT INTO characters (episode_id, name, role, description, appearance, image_url, color, audio_url, project_character_id, name_en, description_en, description_en_source_fp, performance_profile, appearance_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         [
           episodeId,
           effective.name,
@@ -378,11 +472,12 @@ export function replaceEpisodeCharacters(episodeId, projectId, characters = [], 
           english.sourceFp,
           // 主档优先（effective 已是 master || incoming）：主档没填时保住集级行自己填的
           effective.performance_profile || incoming.performance_profile || '',
+          appearanceVersion,
         ]
       )
     }
   })
-  return { risk: false, pendingEnglish }
+  return { risk: false, pendingEnglish, staleFiles }
 }
 
 // 存量项目角色的 IP 锚定 reconcile：对名字命中 IP 但未绑定 / 外观漂移的 master，

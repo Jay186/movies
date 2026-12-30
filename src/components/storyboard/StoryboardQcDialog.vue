@@ -9,7 +9,7 @@ const props = defineProps({
 })
 // reactive 代理会自动解包对象属性里的 ref，模板里可直接写 qc.issueCount / qc.contractScan
 const qc = reactive(props.qc)
-const emit = defineEmits(['close', 'locate-shot'])
+const emit = defineEmits(['close', 'locate-shot', 'open-issue', 'open-guided'])
 const store = useProjectStore()
 
 function topIssueCodes(counts = {}) {
@@ -55,32 +55,58 @@ function stageClass(stage) {
       <button type="button" class="btn btn-line btn-sm" :disabled="qc.contractScanning" @click="qc.runContractScan">重新扫描</button>
     </div>
 
-    <!-- 阻断问题 -->
+    <!-- 待调整问题（V2 人话化 + 去处理直达，保留一键修复与定位老手入口） -->
     <div class="qc-sec">
       <div class="qc-sec-head">
-        <span>影响出片的结构问题（<b :style="{ color: qc.issueCount ? 'var(--danger)' : 'var(--ok)' }">{{ qc.issueCount }}</b> 处）</span>
-        <div style="display:flex;gap:6px">
+        <span>开拍前建议调好的地方（<b :style="{ color: qc.issueCount ? 'var(--warn)' : 'var(--ok)' }">{{ qc.issueCount }}</b> 处 · 不调好出片时会被拦，不扣钱）</span>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
           <button type="button" class="btn btn-line btn-xs" :disabled="qc.contractScanning || !store.totalShots" @click="qc.runContractScan">{{ qc.contractScanning ? '扫描中…' : '重新扫描' }}</button>
           <button
             v-if="qc.issueCount"
             type="button"
-            class="btn btn-primary btn-xs"
+            class="btn btn-line btn-xs"
+            title="自动处理时间轴重排、开场承接刷新等机械项（会作用于整集未锁定镜头）"
             :disabled="qc.autoFixing"
             @click="qc.runAutoFix"
-          >{{ qc.autoFixing ? '修复中…' : '一键修复质检问题' }}</button>
+          >{{ qc.autoFixing ? '修复中…' : '自动修复机械项' }}</button>
+          <button
+            v-if="qc.issueCount"
+            type="button"
+            class="btn btn-primary btn-xs"
+            title="按顺序一题一题给你推荐改法，改前自动留底可撤销"
+            @click="emit('open-guided')"
+          >按引导逐处调好 →</button>
         </div>
       </div>
       <div v-if="!store.totalShots" class="muted" style="font-size:12px">还没有分镜，暂不进行质检。</div>
-      <div v-else-if="qc.issueCount" class="style-list" style="max-height:220px;overflow-y:auto">
-        <div v-for="(it, i) in qc.contractScan.userErrors" :key="i" class="qc-item" style="border-left:2px solid var(--danger)">
-          <button v-if="qc.resolveShotId(it)" type="button" class="q-loc" title="定位到对应镜头卡" @click="emit('locate-shot', qc.resolveShotId(it))">原镜号 {{ it.shotNumber || '' }}</button>
-          <div style="min-width:0">
-            <span class="muted" style="font-size:10.5px;margin-right:5px">{{ issueCode(it) }}</span>
-            <span style="color:var(--text-1)">{{ issueText(it) }}</span>
+      <div v-else-if="qc.contractScan.userErrors.length" class="style-list" style="max-height:300px;overflow-y:auto">
+        <div v-for="(it, i) in qc.contractScan.userErrors" :key="i" class="qc-item" style="border-left:2px solid var(--warn);align-items:flex-start">
+          <div style="min-width:0;flex:1">
+            <div style="color:var(--text-1);font-weight:600;font-size:12.5px">{{ it.guide?.title || issueText(it) }}</div>
+            <div style="color:var(--text-2);font-size:11.5px;margin-top:3px;line-height:1.6">{{ it.guide?.explain || issueText(it) }}</div>
+            <div class="muted" style="font-size:10.5px;margin-top:4px" :title="issueCode(it)">原镜号 {{ it.shotNumber || '' }}</div>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:5px;align-items:flex-end;flex-shrink:0">
+            <button
+              v-if="qc.resolveShotId(it)"
+              type="button"
+              class="btn btn-line btn-xs"
+              style="color:var(--accent);border-color:var(--accent-line)"
+              title="打开这一处的小调整卡（不在大表单里找字段）"
+              @click="emit('open-issue', { shotId: qc.resolveShotId(it), code: it.code })"
+            >去处理</button>
+            <button
+              v-if="qc.resolveShotId(it)"
+              type="button"
+              class="mini-btn"
+              style="font-size:10.5px;height:20px"
+              title="只滚到对应镜头卡片查看"
+              @click="emit('locate-shot', qc.resolveShotId(it))"
+            >定位</button>
           </div>
         </div>
       </div>
-      <div v-else class="pos-ok">✓ 质检无阻断问题</div>
+      <div v-else class="pos-ok">✓ 没有卡住出片的问题</div>
 
       <!-- 手动修复剩余项（跨刷新保留） -->
       <template v-if="qc.remainingGroups.length">

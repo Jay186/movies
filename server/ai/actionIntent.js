@@ -8,6 +8,9 @@ const DIRECT_TRAVEL = /^\s*(?:走|跑|滚|移)(?:入|向|到|至)?\s*/
 const ACTION_SENTENCE_BREAK = /[。；;！？!?\r\n]+|(?<!\d)\.|\.(?!\d)/
 const ACTION_TIME_PREFIX = /^(?:At\s+\d+(?:\.\d+)?\s*s\b|\d+(?:\.\d+)?\s*(?:s|秒)?\s*[-~–—]\s*\d+(?:\.\d+)?\s*(?:s|秒)\s*[:：]|\d+(?:\.\d+)?\s*(?:s|秒)\s*[:：])\s*[:：]?\s*/i
 
+// 主动作主体的结构化类型。object 必须同时给 subjectOwner，避免把衣物/局部当成独立演员。
+export const SUBJECT_KINDS = Object.freeze(['character', 'group', 'unbound_identity', 'object', 'environment'])
+
 const clean = (value) => String(value ?? '').trim()
 const compact = (value) => clean(value).replace(/[\s，。；;、,.!?！？]/g, '')
 
@@ -30,6 +33,15 @@ export function normalizeActionIntent(raw) {
     target: clean(value.target),
     causeSpan: clean(value.causeSpan ?? value.cause_span),
   }
+  const rawKind = value.subjectKind ?? value.subject_kind
+  if (rawKind != null && rawKind !== '') out.subjectKind = clean(rawKind)
+  const rawOwner = value.subjectOwner ?? value.subject_owner
+  if (rawOwner != null && rawOwner !== '') out.subjectOwner = clean(rawOwner)
+  // 首句台词与主动作的先后关系（2026-12-28）：默认 parallel 不落键；非法值不在 normalize 静默吞掉，
+  // 由 dialogueOrderIssues 在计划层给出明确诊断供模型重试修正。
+  const rawOrder = value.dialogueOrder
+  const order = typeof rawOrder === 'string' ? rawOrder.trim() : rawOrder
+  if (order != null && order !== '') out.dialogueOrder = order
   // 这里只透传声明，合法字段与动作依据由共享状态校验器核对；非法形状不能静默丢掉。
   if (Object.hasOwn(value, 'stateChanges')) out.stateChanges = Array.isArray(value.stateChanges)
     ? value.stateChanges.map((entry) => entry && typeof entry === 'object' && !Array.isArray(entry)
@@ -37,6 +49,105 @@ export function normalizeActionIntent(raw) {
       : entry)
     : value.stateChanges
   return Object.values(out).some((v) => typeof v === 'string' ? v : Array.isArray(v) || v != null && typeof v === 'object') ? out : null
+}
+
+// 首句台词相对主动作的开口时机：parallel（默认，与 2026-12-27 并行口径一致）/ after_action（主动作完成后开口）。
+export const DIALOGUE_ORDERS = Object.freeze(['parallel', 'after_action'])
+
+export function dialogueOrderIssues(rawIntent, lines = []) {
+  let value = rawIntent
+  if (typeof rawIntent === 'string') {
+    try { value = JSON.parse(rawIntent || 'null') } catch { value = null }
+  }
+  const intent = value && typeof value === 'object' && !Array.isArray(value) ? value : {}
+  const rawOrder = intent.dialogueOrder
+  if (rawOrder == null || rawOrder === '') return []
+  const order = typeof rawOrder === 'string' ? rawOrder.trim() : ''
+  if (!order || !DIALOGUE_ORDERS.includes(order)) {
+    return ['actionIntent.dialogueOrder 只能填 parallel（台词与主动作并行，默认）或 after_action（主动作完成后开口），不要自造其他值']
+  }
+  const causeSpan = clean(intent.causeSpan ?? intent.cause_span)
+  if (order === 'after_action' && causeSpan && Array.isArray(lines)) {
+    const causeKey = causeSpan.replace(/\s+/g, '')
+    const hit = lines.some((line) => {
+      const text = clean(line && typeof line === 'object' ? (line.text ?? line.line ?? line.content) : line).replace(/\s+/g, '')
+      return text && text.includes(causeKey)
+    })
+    if (hit) {
+      return ['actionIntent.causeSpan（台词触发动作）与 dialogueOrder=after_action（动作完成后才开口）先后方向相反，会形成循环依赖；二者只留一个：先听台词再做动作用 causeSpan 并把 dialogueOrder 设为 parallel；先做完动作再开口则删掉 causeSpan']
+    }
+  }
+  return []
+}
+
+export function castNamesOf(characters) {
+  let raw = characters
+  if (typeof raw === 'string') {
+    try { raw = JSON.parse(raw || '[]') } catch { raw = [] }
+  }
+  if (!Array.isArray(raw)) raw = []
+  return raw.map((x) => clean(x && typeof x === 'object' ? x.name : x).replace(/^@/, '')).filter(Boolean)
+}
+
+// 计划层/出片前的主体契约：动作主体必须有明确类型；角色和群演必须有资产，物件必须说清归属。
+export function subjectContractIssues(rawIntent, characters = [], { requireKind = false } = {}) {
+  const intent = normalizeActionIntent(rawIntent)
+  const errors = []
+  if (!intent || (!intent.subject && !intent.action)) return errors
+  const subject = clean(intent.subject).replace(/^@/, '')
+  const chars = castNamesOf(characters)
+  const kind = intent.subjectKind
+  if (!kind) {
+    if (requireKind) {
+      errors.push({
+        code: 'ACTION_SUBJECT_KIND_REQUIRED',
+        message: `actionIntent「${subject || intent.action || '（空）'}」缺少 subjectKind：有主要动作时必须声明 character / group / unbound_identity / object / environment 之一；character/group 的 subject 必须在 characters 中，object 必须同时给 subjectOwner`,
+      })
+    }
+    return errors
+  }
+  if (!SUBJECT_KINDS.includes(kind)) {
+    errors.push({
+      code: 'ACTION_SUBJECT_KIND_INVALID',
+      message: `actionIntent.subjectKind「${kind}」非法：只能取 character / group / unbound_identity / object / environment`,
+    })
+    return errors
+  }
+  if (!subject) {
+    errors.push({ code: 'ACTION_SUBJECT_REQUIRED', message: 'actionIntent 有主要动作时必须填写 subject（动作发起者）' })
+    return errors
+  }
+  if (kind === 'character' || kind === 'group') {
+    if (!chars.includes(subject)) {
+      errors.push({
+        code: 'ACTION_SUBJECT_NOT_IN_CAST',
+        message: kind === 'group'
+          ? `actionIntent.subject「${subject}」标为 group，但不在本镜 characters 中：群像作为主动作时必须先在项目里建群演角色卡（role=龙套）并写进 characters，再绑定参考图`
+          : `actionIntent.subject「${subject}」标为 character，但不在本镜 characters 中：已建卡角色的动作必须让该角色出现在 characters 中并绑定参考图`,
+      })
+    }
+  } else if (kind === 'unbound_identity') {
+    if (chars.includes(subject)) {
+      errors.push({
+        code: 'ACTION_SUBJECT_SHOULD_BE_BOUND',
+        message: `actionIntent.subject「${subject}」已在 characters 中，请把 subjectKind 改为 character 或 group（已建卡主体不得标成 unbound_identity）`,
+      })
+    }
+  } else if (kind === 'object') {
+    const owner = clean(intent.subjectOwner).replace(/^@/, '')
+    if (!owner) {
+      errors.push({
+        code: 'ACTION_SUBJECT_OWNER_REQUIRED',
+        message: `actionIntent.subject「${subject}」标为 object，但缺少 subjectOwner：若是无人物件动作必须写清是谁或什么带动它；衣物、下摆、手、背影等局部不要标成 object，请把所属的人写成 subject 并标为 character/group/unbound_identity`,
+      })
+    } else if (owner === subject) {
+      errors.push({
+        code: 'ACTION_SUBJECT_OWNER_SELF',
+        message: `actionIntent.subject「${subject}」的 subjectOwner 不能等于 subject 本身；请写清真正带动它的人或环境`,
+      })
+    }
+  }
+  return errors
 }
 
 function stateSideOf(worldState, name) {
@@ -82,7 +193,7 @@ function directedApproaches(text, names, intent) {
   return results
 }
 
-export function validateActionIntent(shot = {}, previousShots = [], { checkCamera = true, checkSpatial = true } = {}) {
+export function validateActionIntent(shot = {}, previousShots = [], { checkCamera = true, checkSpatial = true, requireSubjectKind = false } = {}) {
   const errors = []
   const intent = normalizeActionIntent(shot.actionIntent ?? shot.action_intent_json)
   const description = clean(shot.description)
@@ -135,6 +246,10 @@ export function validateActionIntent(shot = {}, previousShots = [], { checkCamer
         message: `「${subject}」要接近「${target}」，但目标在画面${targetSide}侧，动作却写向画面${direction}侧——运动会远离目标；在锁定站位的创作层必须把方向改为画面${targetSide}侧`,
       })
     }
+  }
+
+  if (requireSubjectKind) {
+    errors.push(...subjectContractIssues(shot.actionIntent ?? shot.action_intent_json, shot.characters, { requireKind: true }))
   }
 
   return errors

@@ -49,8 +49,11 @@ try {
   scope.registerVideoJobExecutor = (key, executor) => executors.set(key, executor)
   scope.generateShotVideoV4 = prohibited
   scope.recordQualitySnapshot = () => {}
-  const router = vm.runInNewContext(ast.filter((node) => !['ImportDeclaration', 'ExportDefaultDeclaration'].includes(node.type))
-    .map((node) => source.slice(node.start, node.end)).join('\n') + '\nrouter', scope, { filename: file })
+  const router = vm.runInNewContext(ast.filter((node) => !['ImportDeclaration', 'ExportDefaultDeclaration'].includes(node.type)
+      && !(node.type === 'ExportNamedDeclaration' && !node.declaration))
+    .map((node) => node.type === 'ExportNamedDeclaration' && node.declaration
+      ? source.slice(node.declaration.start, node.declaration.end)
+      : source.slice(node.start, node.end)).join('\n') + '\nrouter', scope, { filename: file })
   async function post(route, body) {
     const layer = router.stack.find((entry) => entry.route?.path === route && entry.route.methods.post)
     assert(layer, `找不到原路由 ${route}`)

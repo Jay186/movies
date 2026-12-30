@@ -19,10 +19,34 @@ import { getEffectiveLlm } from '../modelConfig.js'
 import { runFfmpeg } from './ffmpeg.js'
 import { readFrameBuffer } from './geometryQc.js'
 import { parseDialogue } from './dialogue.js'
+import { normalizeShotType } from './shotTypes.js'
+import { SHOT_SIZE_MAX_SCOPE, VISIBLE_SCOPE_EN_HINT } from './shotSizeScope.js'
 import { buildIrBrief } from './ctxirBrief.js'
-import { clean as cleanShared, CJK_DIRTY_RE } from './shared.js'
+import { loadSkillRules } from './skillRules.js'
+import { extractRuleSection } from './storyboardRuleContext.js'
+import { clean as cleanShared, CJK_DIRTY_RE, stripQuotedVisibleText } from './shared.js'
 
 export const SIXSEG_PIPELINE_VALUE = 'sixseg'
+export const SIXSEG_OPENING_PHRASE = 'Clean uncaptioned raw cinema footage, text-free visual frame, no subtitles, no on-screen text, no watermarks;'
+
+// 景别硬边界（分镜规则快照 §2.4）——写稿层此前拿不到任何导演规则：loadSkillRules 的消费方只有
+// doubao.js（分镜/剧本/资产）与规则装配，写稿与装配层一个都不加载，写稿模型只看到字段派生的简报
+// + 官方参考模式指南 + 平台自抄的一条纪律（纪律 6），而纪律 6 没有任何机检兜底。段 591 实测稿
+// 就是「close-up … stands upright and empty-handed」——特写里要求空手垂立，模型只能拉远成中景。
+// 这里把快照章节原样注入写稿系统提示词（单点事实源，不另抄第二份）；章节缺失即硬失败，
+// 与 skillRules「缺失即硬失败」同口径，不静默降级成无边界写稿。
+export const SHOT_SIZE_RULE_TITLE = '2.4 景别与表演幅度绑定'
+
+// 词数质量门（2026-12-27）：官方 ref-en 建议 detailed_description 约 350-500 词；
+// 机检允许 500-600 作为宽容带（只告警），超过 600 或单镜超过 130 词则整稿重试。
+// 单镜 100 词为告警线、130 词为硬上限：既覆盖官方整段区间，也防止把 400 词堆进一个镜。
+export const SIXSEG_WORD_BUDGET = Object.freeze({
+  detailedMin: 350,
+  detailedTargetMax: 500,
+  detailedHardMax: 600,
+  shotWarnMax: 100,
+  shotHardMax: 130,
+})
 
 export function isSixsegPipeline(params = {}) {
   return String(params?.pipeline || '') === SIXSEG_PIPELINE_VALUE
@@ -71,22 +95,27 @@ const PLATFORM_ADDENDUM = `
 EXECUTION ADDENDUM (platform rules; follow together with the official guide above)
 1. Output PLAIN TEXT only: no markdown code fences, no preface, no explanation. The six headings are verbatim, one per line, in order:
    subject_definitions: / summary: / retention_analysis: / detailed_description: / overall_soundscape: / non_diegetic_music:
-2. Label discipline: refer to characters, scenes and props in the body ONLY as <Subject N> from the binding table. Never write a Chinese or English character name outside <d> tags (replace every "@name" marker in the brief with its <Subject N>). Use no label that is not in the binding table. <Picture N> must not exceed the actual picture count and <Audio N> must not exceed the actual audio count.
-3. subject_definitions: one line per <Subject N> ("<Subject N> is ... in <Picture j>, <core visible features>"). Keep the facts from the given appearance source (colors, garments, accessories, materials) but drop anatomy filler like "upright torso, two arms and two legs, standing on both feet" and omit age numbers unless essential. If audio references exist, add official <Audio N> lines (<Audio N> is the voice-timbre reference for <Subject N> (Sx).) following the exact binding table.
+2. Label discipline: refer to characters, scenes and props in the body ONLY as <Subject N> from the binding table. Never write a Chinese or English character name outside <d> tags (replace every "@name" marker in the brief with its <Subject N>). Use no label that is not in the binding table. <Picture N> must not exceed the actual picture count and <Audio N> must not exceed the actual audio count. Exception (official §4.5): text physically printed or carved on an in-scene surface (plaque, signboard, banner, edict paper) is preserved verbatim inside English double quotation marks, including original Chinese characters such as a plaque reading "营业中" — that quoted string is not a character name, never wrap visible surface text inside <d> tags, and never translate it.
+3. subject_definitions: one line per <Subject N> ("<Subject N> is ... in <Picture j>, <core visible features>"). Keep the facts from the given appearance source (colors, garments, accessories, materials) but drop anatomy filler like "upright torso, two arms and two legs, standing on both feet" and omit age numbers unless essential. For a scene or prop definition, describe only its fixed appearance and material; do not bake per-shot open/closed, held, or visible-content states into the definition, and do not change the number of objects (one referenced object remains one; never turn a single prop into a pair or group). If audio references exist, add official <Audio N> lines using the exact definition sentence given in the binding table (for a speaker mapped to a defined subject: "<Audio N> is the voice-timbre reference for <Subject N> (Sx)."; for a speaker with no <Subject> such as off-screen speech, per official §2.4: "<Audio N> is the voice-timbre reference for the off-screen voice of <english name or speaker id> (Sx)." — never attach an unrelated <Subject> to an audio reference).
 4. summary: start with the square-bracket task-type prefix that matches the actual reference roles (e.g. [reference generation] or [reference generation + audio reference]; add keyframe completion when the binding table lists a frame anchor; never audio reuse, video editing or video continuation). Then 1-3 sentences summarizing what happens and naming what the main reference assets are used for (scene, key prop, voice timbre). Do not list shot-by-shot actions. Never introduce labels that are not defined in subject_definitions. Translate Chinese metaphors by their visible meaning (e.g. do NOT translate "人也还你" literally as "returns the man").
 5. retention_analysis: one line per label, EXACT official format:
    <Subject 1> (appears in [Shot 1], [Shot 3]): fully_preserved - <what is kept>
    Use the fixed visual markers (fully_preserved / partially_preserved / attribute_transfer / weak_reference) and fixed audio markers (fully_copy / partially_copy / reference / weak_reference). Copy the "appears in [...]" lists EXACTLY from the binding table. <Audio N> lines have no "appears in" list ("<Audio N>: reference - ..."). Write concrete retained features, not "retained exactly as defined". NEVER write (Sx) in this section.
 6. detailed_description:
-   - Before [Shot 1], write 1-2 English sentences establishing the style/medium, key light direction and "no on-screen text, subtitles, or watermarks" (this exact negative phrase is required and allowed).
+   - Before [Shot 1], the body MUST start with this exact phrase verbatim, character for character: ${SIXSEG_OPENING_PHRASE} Immediately after it, write ONE style/key-light sentence ending with a period "." and then put [Shot 1] after the period and a space (the [Shot 1] marker must be preceded by ". " and followed by a capital letter or "<", never put [Shot 1] right after the semicolon). When the brief explicitly states physical text on an in-scene surface (plaque, signboard, banner, document), render that quoted surface text verbatim per official §4.5 without adding another negative phrase; full-screen transition title cards are never part of the AI shots.
    - Use "[Shot 1]" with NO timestamp; later shots must be "[Shot k] At MM:SS.mmm," copying the cut strings given in the input character-for-character (keep 3-digit milliseconds). Use official cut phrases such as "the camera cuts to" / "the shot cuts to".
+   - Do not write the aspect ratio or frame dimensions (e.g. 9:16, 16:9, 1920x1080) in the prompt body; the ratio is supplied separately in the payload.
    - Write each shot as ONE flowing English paragraph: framing, camera angle, movement, positions, facing, action changes and lighting woven into natural sentences. NO field labels like Starts:, End:, Timing:, Tone:, Environment:. NO semicolon chains. Mention the position, facing and current action of important <Subject N> at their first clear appearance; later shots keep the same label without redefining appearance. Do not copy reference picture compositions.
+   - Shot size is a hard framing constraint, not a suggestion: 特写 = close-up (head and shoulders only, face fills much of the frame — never waist, legs or full body), 近景 = near shot (head and chest), 中景 = medium shot (waist up), 全景/远景 = full/wide shot. Open each shot with that framing phrase and keep it for the whole shot; when the size is 特写 or 近景 do not describe legs, feet or full-body stance (e.g. avoid "stands upright" alone — anchor the framing to head and shoulders).
    - END EACH SHOT with a natural closing sentence stating the final state that must hold at the end of that shot (e.g. "The shot ends with ..."), reflecting the given end-frame state (who is where, posture, facing, held items) and matching the next shot's opening state.
    - Dialogue: keep the exact Chinese words inside <d>[Chinese] ...</d> without adding or omitting any character. The speaker stays outside <d> as "<Subject N> (Sx) says ..., <d>[Chinese] ...</d>"; cite <Audio N> in that sentence when the speaker has one. Do not repeat the line text outside <d>. If a line time window is given in the brief, you may add a short timing note after the line (e.g. "Complete the line by approximately MM:SS.mmm.").
    - Delivery facts in the brief are directions: render each line's stated manner (语气) in the way it is spoken. A line marked 在画面外说 or 以画外旁白说 is off-screen speech: keep the same speaker form and mark it "off-screen" (official guide), and keep the on-screen characters' mouths closed. Where the brief gives a within-shot schedule (时间计划), stage that shot's action and dialogue in the same order and at the same times, including a stated final hold (保持) until the cut.
-   - Length: target 350-500 English words for the whole section (dialogue-dense content prioritizes fitting the complete spoken timeline).
+   - Length: target 350-500 English words for the whole section (dialogue-dense content prioritizes fitting the complete spoken timeline). Keep each shot at or below 100 words; hard cap: 600 words total and 130 words in any single shot. If over, compress description and transitions, but keep every required fact, exact dialogue, exact time range, and final state.
 7. overall_soundscape: ONE paragraph covering the ambience and physical sounds of the whole clip in natural order (merge duplicates; state that physical sounds are generated independently of the voice-reference recordings when <Audio N> exists). Keep dialogue and singing out of this section. Non-verbal performative human voices explicitly listed in the brief's 【段级声音】 as 表演性人声 (such as gasps, sobs, breaths, low groans) MUST be included here as brief English descriptions and never dropped. non_diegetic_music: "N/A" when there is no score.
-8. Faithfulness: invent nothing absent from the brief (no extra characters, props, plot events, camera moves or lines). Do not upgrade action intensity ("presses down" not "presses down with force"). Express negative states as positive visible physical facts ("left slightly ajar" not "not fully closed"), avoiding no/not/never/without except in the required "no on-screen text, subtitles, or watermarks" phrase.`
+8. Faithfulness: invent nothing absent from the brief (no extra characters, props, plot events, camera moves or lines). Do not upgrade action intensity ("presses down" not "presses down with force"). Express negative states as positive visible physical facts ("left slightly ajar" not "not fully closed"), avoiding no/not/never/without except inside the required opening phrase "Clean uncaptioned raw cinema footage, text-free visual frame, no subtitles, no on-screen text, no watermarks;". Describe light as concrete illumination on surfaces (e.g. "warm lantern light falls across the stone floor"); do not use light-effect words such as glowing, glow, radiant, luminescent, or emits light.
+9. Repair requirements: if the brief contains a 【修复要求】 section (defects listed from a rejected previous take), this take MUST fix EVERY listed item while keeping all other facts, exact dialogue, time windows and final states unchanged.
+10. Director-only brief intent: brief items 叙事目的 (purpose), 镜头角色 (主镜/辅助镜) and 表演 are directing guidance, not on-screen facts. Realize them only through concrete staging, framing choices and visible acting; never write labels or meta-intent phrases such as "narrative purpose", "shot role", "main shot" as a role label, or "acting purpose" into the English prompt prose.
+11. Partial-body attribution, unbound figures and background crowds (overrides rule 2 <Subject>-only wording and rule 8 "no extra characters" for figures or groups explicitly described in the brief that have NO bound <Subject> and NO reference picture): write an English identity noun phrase from the brief (e.g. "the seated emperor", "the figure behind the bead curtain") as the sentence subject with its posture and position stated, then a possessive ("his" / "her" / "the seated emperor's") body part or garment (e.g. "his bright-yellow dragon-robe hem sways once as his torso leans slightly forward"); NEVER write a garment hem/sleeve as a standalone object hanging beside furniture, NEVER invent a proper character name, NEVER invent a <Subject N> tag or <Picture N> for them. Literary micro-motions (e.g. a faint stir) become small visible body-driven movements without increasing force. Unnamed crowd/extra groups from the brief are written as group noun phrases (group identity + position + collective action, e.g. "several grey-robed attendants along the wall step back half a pace") with shallow depth of field and soft out-of-focus background faces, no individual close-ups, no <Subject> tag and no invented name; keep individually detailed characters to at most 3 per 15-second unit when the brief allows. Visible surface text follows official §4.5 in English double quotation marks "原文" (never inside <d>, never translated into an English meaning).`
 
 // ── 切点与时长归一（切点必须落在提交时长内）────────────────────────────────
 const round3 = (n) => Math.round(Number(n) * 1000) / 1000
@@ -99,20 +128,16 @@ const mmssMmm = (sec) => {
 
 export function buildNormalizedCutTable(shots = [], duration = 0) {
   const list = Array.isArray(shots) ? shots : []
-  const segDur = Number(duration) || 0
-  const rawDurs = list.map((s) => Math.max(0.1, round3(Number(s.duration) || 0)))
-  const rawSum = rawDurs.reduce((a, b) => a + b, 0)
-  const scale = rawSum > 0 ? segDur / rawSum : 1
   let acc = 0
-  let prevCut = -1
   const cutTimes = []
-  rawDurs.forEach((d, i) => {
-    if (i > 0) {
-      const t = Math.max(round3(acc), round3(prevCut + 0.001))
-      cutTimes.push(mmssMmm(t))
-      prevCut = t
-    }
-    acc = round3(acc + d * scale)
+  // 切点必须取计划镜长毫秒累计值（与简报【逐镜描述】秒区间、renderTimingPlan 时间戳、
+  // checkSegmentCutPoints 声明切点同一口径）。旧实现按比例把累计切点拉伸到云端整数时长 segDur，
+  // 同一份 user 输入里会同时出现「[Shot 2] At 00:02.000」与简报「[镜头2｜1.5-3 秒] / 00:01.500」两套矛盾切点；
+  // 云端向上取整多出的零头只落在末镜尾部保持，不改前序切点。
+  list.forEach((s, i) => {
+    if (i > 0) cutTimes.push(mmssMmm(acc))
+    const d = Math.max(0.1, round3(Number(s.duration) || 0))
+    acc = round3(acc + d)
   })
   return cutTimes
 }
@@ -136,7 +161,7 @@ const parseNames = (json) => {
 }
 
 export function buildSixsegBindings({ refs = [], audioRefs = [], shots = [], slotNumbers }) {
-  const { picNum, sceneAngles, supplementaryRefs } = slotNumbers
+  const { picNum } = slotNumbers
   const speakerIds = computeSpeakerIds(shots)
   const declaredNamesPerShot = shots.map((s) => [
     ...parseNames(s.characters), ...parseNames(s.scene_assets), ...parseNames(s.prop_assets),
@@ -153,19 +178,13 @@ export function buildSixsegBindings({ refs = [], audioRefs = [], shots = [], slo
   const subjectOfRef = new Map()
   let seq = 0
   for (const r of refs) {
-    if (supplementaryRefs.has(r) || r.kind === 'continuity') continue
+    if (r.kind === 'continuity') continue
     seq += 1
     const tag = `<Subject ${seq}>`
     subjectOfRef.set(r, tag)
     const pictures = []
     const p = picNum(r)
     if (p) pictures.push(`<Picture ${p}>`)
-    if (r.kind === 'scene') {
-      for (const extra of sceneAngles.get(r) || []) {
-        const ep = picNum(extra)
-        if (ep) pictures.push(`<Picture ${ep}>`)
-      }
-    }
     const baseName = String(r.sourceName || r.label || '').replace(/·.*$/, '').trim()
     const labelClean = String(r.label || '').replace(/·.*$/, '').trim()
     const names = [...new Set([baseName, labelClean].filter(Boolean))]
@@ -182,9 +201,22 @@ export function buildSixsegBindings({ refs = [], audioRefs = [], shots = [], slo
 
   const audioList = audioRefs.map((a, i) => {
     const label = String(a.label || '').trim()
+    const labelEn = String(a.labelEn || '').trim()
     const sid = speakerIds.get(label) || ''
-    const subj = subjects.find((s) => s.label === label)
-    return { tag: `<Audio ${i + 1}>`, label, speakerId: sid, subjectTag: subj?.tag || '' }
+    // 优先按音色条目携带的 subjectNum（对应 refs 下标 + 1）定位精确 ref，再取其 sixseg Subject 标签；
+    // 避免画外无图说话人被错挂，或 Subject 编号因中间夹 continuity 槽而与 builtin 下标错位。
+    const refAtSlot = a.subjectNum ? refs[Number(a.subjectNum) - 1] : null
+    const exactTag = refAtSlot && refAtSlot.kind === 'character' && String(refAtSlot.label || '') === label ? subjectOfRef.get(refAtSlot) : ''
+    const subjTag = exactTag || subjects.find((s) => s.kind === 'character' && s.label === label)?.tag || ''
+    const speakerSuffix = sid ? ` (${sid})` : ''
+    // 官方 §2.4：无对应 <Subject> 的说话人写「稳定声线描述 + (Sx)」，不挂任何 <Subject>。
+    // 声线描述用英文（CJK 门禁禁 <d> 外中文名）；无英文名时用全局说话人号保证唯一可指。
+    const voiceDesc = labelEn ? `the off-screen voice of ${labelEn}` : (sid ? `the off-screen speaker ${sid}` : 'the off-screen speaker')
+    const tag = `<Audio ${i + 1}>`
+    const defLine = subjTag
+      ? `${tag} is the voice-timbre reference for ${subjTag}${speakerSuffix}.`
+      : `${tag} is the voice-timbre reference for ${voiceDesc}${speakerSuffix}.`
+    return { tag, label, labelEn, speakerId: sid, subjectTag: subjTag, voiceDesc, defLine }
   })
 
   // 提交给模型的标签绑定说明（Subject 与 Picture 的对应由代码给定，模型照用）
@@ -198,7 +230,7 @@ export function buildSixsegBindings({ refs = [], audioRefs = [], shots = [], slo
     lines.push(`${f.tag} = 帧锚：上一段末帧（[Shot 1] first frame，不是主体，不要分配 <Subject>，retention 中写 partially_preserved）`)
   }
   for (const a of audioList) {
-    lines.push(`${a.tag} = 「${a.label}」的音色参考（主体标签 ${a.subjectTag || '未匹配'}，说话人编号 ${a.speakerId ? `(${a.speakerId})` : '无'}）`)
+    lines.push(`${a.tag} = 「${a.label}」的音色参考（说话人编号 ${a.speakerId ? `(${a.speakerId})` : '无'}）；subject_definitions 定义行照写：${a.defLine}`)
   }
   for (const [name, sid] of speakerIds) {
     const subj = subjects.find((s) => s.label === name)
@@ -307,18 +339,23 @@ export function validateSixsegPrompt(rawText, meta = {}) {
   const sec = (i) => text.slice(pos[i], i + 1 < SECTION_HEADINGS.length ? pos[i + 1] : text.length)
   const linesOf = (s) => s.split('\n').map((l) => l.trim()).filter(Boolean)
 
-  // 2. <d> 外无中文与全角标点
-  const outside = text.replace(/<d>[\s\S]*?<\/d>/g, '')
+  // 2. <d> 与官方 §4.5 英文双引号画内文字之外无中文与全角标点
+  const outside = stripQuotedVisibleText(text.replace(/<d>[\s\S]*?<\/d>/g, ''))
   if (CJK_DIRTY_RE.test(outside)) {
     const hits = [...outside.matchAll(CJK_RUN_RE)].map((m) => m[0]).slice(0, 5)
-    errors.push(`<d> 标签之外出现中文或全角标点残留（如：${hits.join('、')}），人物/场景/道具名请改用 <Subject N>，正文写英文并用半角标点`)
+    errors.push(`<d> 标签与英文双引号画内文字之外出现中文或全角标点残留（如：${hits.join('、')}），人物/场景/道具名请改用 <Subject N>，正文写英文并用半角标点`)
   }
 
   // 3. 台词逐字保真（去标点后比对；跨镜场景全段总账兜底）
   const detail = sec(3)
   const bodyText = detail.replace(/^detailed_description:\s*/, '').trim()
+  if (!bodyText.startsWith(SIXSEG_OPENING_PHRASE)) {
+    errors.push(`detailed_description 必须以完整无字幕底片声明原句逐字开头：${SIXSEG_OPENING_PHRASE}（紧跟一句句号结尾的风格/光句，再接 [Shot 1]）`)
+  }
   const markers = shotMarkers(bodyText)
   const blocks = markers.map((x, i) => bodyText.slice(x.at, i + 1 < markers.length ? markers[i + 1].at : bodyText.length))
+  const wordCount = bodyText.split(/\s+/).filter(Boolean).length
+  const shotWordCounts = blocks.map((b) => b.split(/\s+/).filter(Boolean).length)
   markers.forEach((x, i) => {
     if (x.num !== i + 1) errors.push(`镜头标记必须从 [Shot 1] 起连续编号：第 ${i + 1} 个镜头块的标记是 [Shot ${x.num}]`)
   })
@@ -386,6 +423,20 @@ export function validateSixsegPrompt(rawText, meta = {}) {
   const noRetention = [...defLines.keys()].filter((k) => !retention.has(k))
   if (noRetention.length) errors.push(`retention_analysis 缺少这些已定义标签的保留分析行（官方要求一标签一行）：${noRetention.map((k) => `<${k}>`).join('、')}`)
 
+  // 5b-2. retention 保留标记硬格式（2026-12-27 实测缺口：模型写成
+  // "<Subject 3> (appears in ...): partial visual visibility ... partially_preserved." 也能放行）。
+  // 官方固定格式：视觉标签用 fully_preserved / partially_preserved / attribute_transfer / weak_reference，
+  // 音频标签用 fully_copy / partially_copy / reference / weak_reference，且标记后必须跟 " - "。
+  const VISUAL_RETENTION_MARKERS = ['fully_preserved', 'partially_preserved', 'attribute_transfer', 'weak_reference']
+  const AUDIO_RETENTION_MARKERS = ['fully_copy', 'partially_copy', 'reference', 'weak_reference']
+  for (const [key, line] of retention.entries()) {
+    const marker = line.match(/^<[^>]+>(?:[^:]*):\s*([a-z_]+)\s+-\s+/)?.[1] || ''
+    const allowed = key.startsWith('Audio ') ? AUDIO_RETENTION_MARKERS : VISUAL_RETENTION_MARKERS
+    if (!allowed.includes(marker)) {
+      errors.push(`retention_analysis 的 <${key}> 行必须是官方格式 "<${key}> ...: ${allowed[0]} - <what is kept>"（标记只能用 ${allowed.join(' / ')}，且后跟 " - "），实测该行未按格式写保留标记`)
+    }
+  }
+
   const bindings = Array.isArray(meta.bindings?.subjects) ? meta.bindings : null
   const audioCount = Number(meta.audioCount) || 0
   const frameAnchors = bindings ? (bindings.frameAnchors || []) : []
@@ -399,12 +450,40 @@ export function validateSixsegPrompt(rawText, meta = {}) {
       const ret = retention.get(key)
       if (ret && s.appearsIn && !ret.includes(`(appears in ${s.appearsIn})`)) errors.push(`<${key}> 的 appears in 列表必须与绑定表逐字一致 "(appears in ${s.appearsIn})"，实测 "${(ret.match(/\(appears in [^)]*\)/) || [''])[0] || '（无）'}"`)
     }
+    for (const s of bindings.subjects) {
+      if (s.kind !== 'prop') continue
+      const key = `Subject ${labelKey(s.tag)}`
+      const def = defLines.get(key)
+      if (def && /\b(pair of|multiple|several|a set of)\b/i.test(def)) {
+        warnings.push(`<${key}> 是单件道具却出现复数/组数措辞（pair of / multiple / several / a set of），请确认参考图是否真为多件；单件道具不要写成多件`)
+      }
+    }
     for (const f of frameAnchors) {
       if (!defLines.has(`Picture ${labelKey(f.tag)}`)) errors.push(`帧锚 ${f.tag} 必须在 subject_definitions 单独一行定义（官方：<Picture N> is the first frame of [Shot 1], ...）`)
     }
   }
   for (let n = 1; n <= audioCount; n++) {
     if (!defLines.has(`Audio ${n}`)) errors.push(`<Audio ${n}> 必须在 subject_definitions 定义（官方：<Audio N> is the voice-timbre reference for <Subject N> (Sx).）`)
+  }
+  // 音色槽 ↔ 说话人绑定对账（官方 §2.4）：防止模型把 <Audio N> 挂到别的 <Subject M> 或写错 (Sx) 串嗓，
+  // 或给无 <Subject> 的画外说话人硬挂主体标签。只在调用方提供了 bindings.audios（buildSixsegPrompt 恒提供）时启用。
+  const bindingAudios = bindings && Array.isArray(bindings.audios) ? bindings.audios : []
+  for (const a of bindingAudios) {
+    const key = String(a.tag || '').replace(/[<>]/g, '')
+    if (!key) continue
+    const def = defLines.get(key)
+    if (!def) continue // 缺定义行已由上方 audioCount 循环报出
+    const subsInDef = [...def.matchAll(/<Subject \d+>/g)].map((m) => m[0])
+    if (a.subjectTag) {
+      if (subsInDef.length !== 1 || subsInDef[0] !== a.subjectTag) {
+        errors.push(`${a.tag} 的定义行必须且只能绑定到它所属说话人的主体 ${a.subjectTag}，实测为 ${subsInDef.length ? subsInDef.join('、') : '（未引用 <Subject>）'}——音色绑错主体会直接串嗓`)
+      }
+    } else if (subsInDef.length) {
+      errors.push(`${a.tag} 对应未入画/画外说话人「${a.label}」（无 <Subject> 图槽），按官方 §2.4 定义行应写稳定英文声线描述、不得挂靠任何 <Subject>，实测写了 ${subsInDef.join('、')}`)
+    }
+    if (a.speakerId && !def.includes(`(${a.speakerId})`)) {
+      errors.push(`${a.tag} 的定义行必须带所属说话人的全局编号 (${a.speakerId})（官方 §2.4，不得自行重编号），实测缺少或不一致`)
+    }
   }
 
   // 5c. summary 任务类型前缀：官方枚举内的值，且与实际参考角色一致（ref-en §3「按各参考素材的实际角色选任务类型」）
@@ -436,15 +515,37 @@ export function validateSixsegPrompt(rawText, meta = {}) {
     if (markers[i].time !== want) errors.push(`[Shot ${i + 1}] 开头必须紧跟切点时刻 "[Shot ${i + 1}] At ${want},"，实测为 ${markers[i].time ? `[Shot ${i + 1}] At ${markers[i].time},` : '缺失或位置/格式错误'}`)
   }
 
+  // 6b. 词数质量门（2026-12-27）：官方 350-500 词；500-600 仅告警，>600 重试；
+  // 单镜 >100 告警，>130 重试。六段机检此前只查字符，导致 982/1115 词稿也直接放行。
+  if (wordCount > SIXSEG_WORD_BUDGET.detailedHardMax) {
+    errors.push(`detailed_description 共 ${wordCount} 词，超过硬上限 ${SIXSEG_WORD_BUDGET.detailedHardMax}（官方建议 ${SIXSEG_WORD_BUDGET.detailedMin}-${SIXSEG_WORD_BUDGET.detailedTargetMax}）；请压缩环境/光影复述与次要动作，保留全部事实、台词、时间范围和末态`)
+  } else if (wordCount > SIXSEG_WORD_BUDGET.detailedTargetMax) {
+    warnings.push(`detailed_description 共 ${wordCount} 词，超过官方建议上限 ${SIXSEG_WORD_BUDGET.detailedTargetMax}（硬上限 ${SIXSEG_WORD_BUDGET.detailedHardMax}）；建议再压到 ${SIXSEG_WORD_BUDGET.detailedMin}-${SIXSEG_WORD_BUDGET.detailedTargetMax} 词`)
+  } else if (wordCount < SIXSEG_WORD_BUDGET.detailedMin) {
+    warnings.push(`detailed_description 仅 ${wordCount} 词，低于官方建议下限 ${SIXSEG_WORD_BUDGET.detailedMin}；请检查是否漏了动作、空间或声音事实`)
+  }
+  const heavyShots = shotWordCounts.map((n, i) => ({ shot: i + 1, words: n })).filter((x) => x.words > SIXSEG_WORD_BUDGET.shotWarnMax)
+  const overHardShots = heavyShots.filter((x) => x.words > SIXSEG_WORD_BUDGET.shotHardMax)
+  if (overHardShots.length) {
+    errors.push(`以下镜头超过单镜硬上限 ${SIXSEG_WORD_BUDGET.shotHardMax} 词：${overHardShots.map((x) => `Shot ${x.shot}(${x.words}词)`).join('、')}；请拆减次要动作/环境复述，不要删事实与台词`)
+  } else if (heavyShots.length) {
+    warnings.push(`以下镜头超过单镜建议 ${SIXSEG_WORD_BUDGET.shotWarnMax} 词：${heavyShots.map((x) => `Shot ${x.shot}(${x.words}词)`).join('、')}`)
+  }
+
   // 7. 总长上限（沿用平台现有配置，不擅自改 .env）
   const limit = Number(meta.charLimit) || 20000
   if (text.length > limit) errors.push(`整稿长度 ${text.length} 字符超出上限 ${limit}，请精简 subject_definitions 与 retention_analysis 套话、把正文压回官方 350-500 词区间`)
 
+  // 7b. 光效词软提示（2026-12-27）：feedGate 的 PROP_GLOW_EN 会命中 glowing/radiant/luminescent/emits light，
+  // 容易让 H3 给道具加发光描边。这里提前在写稿机检里暴露，不改稿（只告警）。
+  const lightEffectHits = [...new Set([...text.matchAll(/\b(glowing|luminescent|radiant|emits?\s+light)\b/gi)].map((m) => m[0].toLowerCase()))]
+  if (lightEffectHits.length) {
+    warnings.push(`正文出现光效词「${lightEffectHits.join('、')}」：H3 可能给道具/灯笼加发光描边；请改成具体受光描写（如 "warm lantern light falls on ..."）`)
+  }
+
   // 软门（只告警，不重试不阻断）。只看 <Subject> 行：帧锚保留行官方写法是 "<Picture N> ([Shot 1] first frame): ..."，本就不带 appears in。
   const retLines = sec(2).split('\n').filter((l) => /^<Subject \d+>/.test(l.trim()))
   if (retLines.some((l) => !/\(appears in \[Shot \d+/.test(l))) warnings.push('retention_analysis 建议写成官方格式 <Subject N> (appears in [Shot ...]): marker - ...')
-  const wordCount = bodyText.split(/\s+/).filter(Boolean).length
-
   return { ok: errors.length === 0, text, errors, warnings, wordCount }
 }
 
@@ -452,7 +553,7 @@ export function validateSixsegPrompt(rawText, meta = {}) {
 // token 用量记在 ai_calls（task=h3-sixseg-write），不混入 result_json 的 usage 语义（那是 ctxir 独立通道的对账字段）。
 export async function buildSixsegPrompt({
   segment = null, shot = null, shots = [], refs = [], audioRefs = [], slotNumbers = null,
-  ctx = {}, duration = 0, ratio = '', episodeId = null, updateProgress = () => {},
+  ctx = {}, duration = 0, ratio = '', episodeId = null, updateProgress = () => {}, repairFeedback = '',
 } = {}) {
   if (!slotNumbers) return { ok: false, reason: '缺少参考槽位编号计算结果（slotNumbers）' }
   const unitShots = Array.isArray(shots) && shots.length ? shots : (shot ? [shot] : [])
@@ -460,6 +561,16 @@ export async function buildSixsegPrompt({
 
   let guide = ''
   try { guide = loadOfficialRefGuide() } catch (e) { return { ok: false, reason: e.message } }
+
+  let shotSizeRule = ''
+  try {
+    shotSizeRule = extractRuleSection(loadSkillRules().storyboard, SHOT_SIZE_RULE_TITLE)
+  } catch (e) {
+    return { ok: false, reason: `规则快照加载失败：${e.message}` }
+  }
+  if (!shotSizeRule) {
+    return { ok: false, reason: `规则快照缺少「${SHOT_SIZE_RULE_TITLE}」章节：写稿层拿不到景别硬边界，拒绝无边界写稿` }
+  }
 
   const segDur = Math.min(
     config.video?.shotDurationMax ?? 15,
@@ -470,7 +581,7 @@ export async function buildSixsegPrompt({
 
   let briefBuilt
   try {
-    briefBuilt = buildIrBrief({ segment, shot: unitShots[0], shots: unitShots, refs, audioRefs, ctx, duration: segDur, ratio })
+    briefBuilt = buildIrBrief({ segment, shot: unitShots[0], shots: unitShots, refs, audioRefs, ctx, duration: segDur, ratio, repairFeedback })
   } catch (e) {
     return { ok: false, reason: `构建中文简报失败：${e.message}` }
   }
@@ -486,13 +597,30 @@ export async function buildSixsegPrompt({
     '',
     '=== Clip spec and exact shot markers (copy after each marker verbatim) ===',
     `Duration: ${segDur} seconds. Shot count: ${unitShots.length}. Aspect ratio: ${briefBuilt.ratio || ratio}`,
+    `Detailed description budget: target ${SIXSEG_WORD_BUDGET.detailedMin}-${SIXSEG_WORD_BUDGET.detailedTargetMax} English words; hard max ${SIXSEG_WORD_BUDGET.detailedHardMax}. Per shot: target <=${SIXSEG_WORD_BUDGET.shotWarnMax} words; hard max ${SIXSEG_WORD_BUDGET.shotHardMax}.`,
     ...markerLines,
+    '',
+    '=== Per-shot framing envelope (hard limit on how much of the subject may be visible in frame; never widen framing to fit local body parts) ===',
+    ...unitShots.map((s, i) => {
+      const size = normalizeShotType(s.shot_type ?? s.shotType)
+      const maxScope = SHOT_SIZE_MAX_SCOPE[size] || '上半'
+      const declared = String(s.visible_scope ?? s.visibleScope ?? '').trim()
+      const declaredHint = declared && VISIBLE_SCOPE_EN_HINT[declared] ? `${declared} (${VISIBLE_SCOPE_EN_HINT[declared]})` : declared
+      return `[Shot ${i + 1}] shot size: ${size}; max subject visible extent: ${maxScope} (${VISIBLE_SCOPE_EN_HINT[maxScope] || ''})${declared ? `; storyboard declared visibleScope: ${declaredHint}` : ''}`
+    }),
     '',
     '=== Chinese storyboard brief (the ONLY source of facts; "参考图N"/"参考音频N" map to <Picture N>/<Audio N> by slot order) ===',
     briefBuilt.brief,
   ].join('\n')
 
-  const system = `${guide}${PLATFORM_ADDENDUM}`
+  const system = `${guide}${PLATFORM_ADDENDUM}
+
+────────────────────────────────────────
+SHOT-SIZE HARD BOUNDARY (platform storyboard rule §2.4, verbatim from the rule snapshot; where it is stricter than addendum rule 6, it wins).
+本节为平台规则原文（中文），只作输入约束；输出仍须全英文，仅 <d> 台词与画内文字保留原语言。
+${shotSizeRule}
+
+写稿硬边界执行口径：英文正文必须按上方 Per-shot framing envelope 的逐镜上限控制主体可见范围。当分镜动作句点到手、袖口、指尖、腰带等局部时，只能在允许取景范围内写局部入画或局部动作（如特写里只写唇/下颌/指节边缘、背景虚化不展开全身姿态），绝不为了把某个身体部位拍全而把特写拉成近景/中景、或把近景拉成全身。`
   const dialogues = unitShots.map((s) => (parseDialogue(s.dialogue) || [])
     .map((d) => cleanShared(d?.text || d?.line || d?.content)).filter(Boolean).join(''))
   const validateMeta = {
@@ -550,7 +678,7 @@ export async function buildSixsegPrompt({
         meta.wordCount = check.wordCount || 0
         meta.chars = check.text.length
         // 返回机检后的干净文本（只剥了外层可能的 markdown 围栏，未改任何句子）
-        return { ok: true, prompt: check.text, meta }
+        return { ok: true, prompt: check.text, meta, brief: briefBuilt.brief || '' }
       }    } catch (e) {
       meta.attempts = attempt + 1
       return { ok: false, reason: `写稿模型调用失败（第 ${attempt + 1} 次）：${e?.message || e}` }

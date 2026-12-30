@@ -364,7 +364,6 @@ const STICKY_ALERT_SOURCES = Object.freeze([
   'sceneMissingZeroAnchor',    // 零场景锚（按文字出片，环境一致性弱）
   'refDedupeDrop',             // 同图去重丢弃（资产无独立参考）
   'continuityBreak',           // 声明承接但无锚（接缝跳变风险）
-  'sceneGridStale',            // 九宫格过时
   'renderMediumCompileGuard',  // 出片稿含写实材质/摄影词（渲染媒介漂移风险）
   'noVoiceReference',          // 说话人无参考音色（随机配嗓）
   'audioOverLimitDropped',     // 超音色槽上限丢弃（随机配嗓）

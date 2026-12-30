@@ -6,7 +6,7 @@ export const STORAGE_KEYS = {
   IMAGE_MODEL: 'assetImageModel',
   VIDEO_MODEL: 'shotVideoModel',
   // 出片提示词管线（builtin/ctxir）：会话级默认选择，模式与 VIDEO_MODEL 完全一致
-  PIPELINE: 'shotPromptPipeline',
+  PIPELINE: 'shotPromptPipeline.v2',
 }
 export const STORAGE_KEY_PREFIX = {
   EXTRACT_FP: 'extract-fp-',

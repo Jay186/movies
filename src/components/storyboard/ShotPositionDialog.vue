@@ -17,7 +17,7 @@ const props = defineProps({
   qcWarnings: { type: Array, default: () => [] },
   otherShotSegLabel: { type: String, default: '' },
 })
-const emit = defineEmits(['close', 'saved', 'open-state', 'open-sound', 'switch-shot', 'open-timing'])
+const emit = defineEmits(['close', 'saved', 'open-state', 'open-sound', 'switch-shot', 'open-timing', 'open-issue'])
 const store = useProjectStore()
 
 const locked = computed(() => !!props.shot.locked)
@@ -174,16 +174,22 @@ async function save() {
     </div>
 
     <div v-if="nonPosErrors.length">
-      <div class="pos-sec-title" style="color:#FF9B95">其它质检阻断问题（{{ nonPosErrors.length }} 条，不影响位置但会影响出片）</div>
-      <div v-for="(it, i) in nonPosErrors" :key="i" class="issue-card error">
-        <span class="ic-code">{{ it.code }}</span>{{ issueText(it) }}
+      <div class="pos-sec-title" style="color:var(--warn)">另外这几条不归位置管，但出片前要调好（{{ nonPosErrors.length }} 条）</div>
+      <div v-for="(it, i) in nonPosErrors" :key="i" class="issue-card" style="border-color:rgba(232,163,61,0.28);background:rgba(232,163,61,0.06)">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+          <div style="min-width:0" :title="issueCode(it)">
+            <div style="color:var(--text-1);font-weight:600">{{ it.guide?.title || issueText(it) }}</div>
+            <div style="color:var(--text-2);font-size:11.5px;margin-top:3px">{{ it.guide?.shortTag ? (it.guide?.explain || issueText(it)) : issueText(it) }}</div>
+          </div>
+          <button type="button" class="btn btn-line btn-xs" style="color:var(--accent);border-color:var(--accent-line);flex-shrink:0" @click="posGuardJump(() => emit('open-issue', { shotId: props.shot.id, code: it.code }))">去处理这条 →</button>
+        </div>
       </div>
     </div>
 
     <div class="pos-sec-title">位置和前后衔接（{{ posIssues.length }} 条要注意）</div>
     <div v-if="posIssues.length">
       <div v-for="(it, i) in posIssues" :key="i" class="issue-card">
-        <span v-if="issueCode(it)" class="ic-code">{{ issueCode(it) }}</span>{{ issueText(it) }}
+        <span :title="issueCode(it)">{{ issueText(it) }}</span>
       </div>
     </div>
     <div v-else class="pos-ok">✓ 位置和前后衔接没发现问题</div>

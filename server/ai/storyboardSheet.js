@@ -1,7 +1,7 @@
 // 故事板图（面板链）· Skill sd-storyboard-engine/references/storyboard-sheet-template.md 的平台移植
 //
 // 与既有产物的分工（Skill §〇 明确划清，不要混）：
-//   · 场景九宫格（scenes.grid_image_url）= 纯场景 9 机位，画面禁人物，管「场景长相」
+//   · 场景母版（scenes.image_url）= 纯场景定场空镜，管「场景长相」
 //   · 场景四宫格（storyboard_scenes.grid_image_url）= 场次的 4 镜拼图
 //   · 本模块 = **一段**的 N 格面板链，有人物、有动作相位，管「这场戏怎么演」
 //

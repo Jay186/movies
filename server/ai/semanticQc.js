@@ -24,7 +24,8 @@ async function extractFrames(abs, shots, renderedCuts, tempFiles, cutAlignment =
   const duration = videoDurationFromLog(await runFfmpeg(['-hide_banner', '-i', abs]))
   // 优先用严格全配对时间轴（renderedCuts 非 null 时与 buildBestEffort 全配对一致）；
   // 严格切点未全中时回退到部分对齐时间轴（实测切点锚 + 未检出切点插值），按帧实际 PTS 归属到镜。
-  const timeline = buildRenderedTimeline(shots, renderedCuts, duration) || cutAlignment?.timeline || null
+  // renderedCuts === null 表示调用方显式提供 cutAlignment.timeline（如字卡段跳过画面切点检测、只用实拍区间），不再自行推断。
+  const timeline = (renderedCuts === null ? null : buildRenderedTimeline(shots, renderedCuts, duration)) || cutAlignment?.timeline || null
   const framesByTime = new Map()
   let missingFrames = 0
   fs.mkdirSync(TEMP_DIR, { recursive: true })
@@ -85,7 +86,7 @@ export async function qcSemanticAfterRender({ resultUrl, absPath, episodeId, sho
     const refs = videoRefs.filter((r) => r && (r.kind === 'character' || r.kind === 'scene' || r.kind === 'prop'))
     const characters = refs.filter((r) => r.kind === 'character').slice(0, 5)
     const props = refs.filter((r) => r.kind === 'prop').slice(0, 3)
-    const scene = refs.find((r) => r.kind === 'scene' && r.slotRole !== 'scene-grid') || refs.find((r) => r.kind === 'scene')
+    const scene = refs.find((r) => r.kind === 'scene')
     const selected = [...characters, ...props, ...(scene ? [scene] : [])]
     if (!selected.length) return { skipped: true, reason: '无角色/场景/道具参考图可比对' }
 
@@ -119,6 +120,7 @@ export async function qcSemanticAfterRender({ resultUrl, absPath, episodeId, sho
       '5. SEMANTIC_ACTION_NOT_PERFORMED: pixels clearly contradict the visible pose, contact, or outcome stated for a specific action or hold event. Cite its exact eventId; a still frame alone cannot prove that planned motion is missing.',
       '6. SEMANTIC_PROP_MISSING: a prop required by this labeled event is clearly absent in a visible area or in the wrong state. Cite its exact eventId.',
       '7. SEMANTIC_PRESENCE_MISMATCH: an identifiable character explicitly meant to be off screen in this shot is clearly visible. Cite the exact character name.',
+      '8. SEMANTIC_UNEXPECTED_TEXT: clearly visible burned-in subtitles, captions, watermarks, logos, or other overlaid text that is not explicitly required as surface text of a physical object for this shot (pure black title cards are rendered locally and must never come from the model). Cite the frame number and describe the exact visible text when readable.',
       'Return STRICT JSON only: {"ok":true|false,"issues":[{"code":"<one of the codes above>","frame":1,"eventId":"<exact event id or empty string>","character":"<exact name for presence issues or empty string>","evidence":"<short description of contradictory pixels>"}]}. Frame is a 1-based number. Return empty issues if evidence is inconclusive or consistent.',
     ].join(' ')
     const content = [{ type: 'text', text: `${labels.join('\n')}\n请逐项比对并只返回 JSON。` }]
@@ -149,13 +151,14 @@ export async function qcSemanticAfterRender({ resultUrl, absPath, episodeId, sho
       const findingShotNumber = frame.shot?.shot_number ?? frame.shot?.shotNumber
       recordAlert({
         episodeId, shotId, shotNumber, source: SEMANTIC_QC_SOURCE, level: 'warn',
-        message: `成片语义质检${findingShotNumber ? ` 镜 ${findingShotNumber}` : ''} ${issue.code || 'SEMANTIC_REVIEW'}：${evidence}（抽帧比对，只报不拦）`,
+        message: `成片语义质检${findingShotNumber ? ` 镜 ${findingShotNumber}` : ''} ${issue.code || 'SEMANTIC_REVIEW'}：${evidence}（抽帧比对，${issue.code === 'SEMANTIC_UNEXPECTED_TEXT' ? '命中即判成片失败' : '只报不拦'}）`,
         detail: JSON.stringify({ resultUrl, code: issue.code, evidence, t: frame.t, shotNumber: findingShotNumber, eventId: event?.id }).slice(0, 2000),
       })
     }
+    const unexpectedText = issues.some(({ issue }) => issue?.code === 'SEMANTIC_UNEXPECTED_TEXT')
     const skippedUnaligned = Math.max(0, (extracted.frames?.length || 0) - frames.length)
     const degradedReason = [skippedUnaligned > 0 ? `有 ${skippedUnaligned} 帧落在切点未确认区间未纳入语义判定（已审高置信帧 ${frames.length} 帧）` : (!aligned ? '实测帧与镜头未能全部可靠对齐' : ''), missingFrames > 0 ? `有 ${missingFrames} 个事件没有抽到对应帧` : '', (!verdict.ok && !issues.length) ? '视觉判定未通过但没有给出可定位的问题' : ''].filter(Boolean).join('；')
-    return { ok: true, alerts: issues.length, frames: frames.length, refs: refImages.length, degraded: Boolean(degradedReason), ...(degradedReason ? { reason: degradedReason } : {}) }
+    return { ok: true, alerts: issues.length, hardFail: unexpectedText, frames: frames.length, refs: refImages.length, degraded: Boolean(degradedReason), ...(degradedReason ? { reason: degradedReason } : {}) }
   } catch (e) {
     return { skipped: true, reason: String(e?.message || e), degraded: true }
   } finally {

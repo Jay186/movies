@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto'
 const seg = (v) => (v == null || v === '' ? '' : String(v))
 
 // 三种指纹形态：
-//   dk|  调用方显式声明的升级型对象键（dedupeKey，如 ninegrid:scene:12）——计数类告警的
+//   dk|  调用方显式声明的升级型对象键（dedupeKey，如 group-grid:scene:12）——计数类告警的
 //        message 每次必变，身份只能由对象键承担；
 //   ref| 有镜/场归属：同源同对象 = 同一议题（重复发生原地计次，文案刷新为最新）。
 //        同镜逐元素发射的来源（道具名/场景名/跨空间拦截等，一个镜可能同时命中多个元素）

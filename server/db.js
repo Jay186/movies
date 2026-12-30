@@ -83,8 +83,6 @@ export function initDB() {
     // 场景提取时产出的同空间关联（skill asset-rules【同空间关联】节）：JSON {group, role, landmarks, transition}
     // sceneAnchors 优先采用它做空间组归并，LLM 只做缺失兜底，避免二次推断的脏数据（场景元素混入道具清单的实证）
     ['scenes', 'spatial_context', "TEXT DEFAULT ''"],
-    // 场景九宫格图（Skill sd-asset-engine scene-grid-template：母版之外的第二张产物，1图=9视角=1个H3槽位）
-    ['scenes', 'grid_image_url', "TEXT DEFAULT ''"],
     // 空气介质层（Skill asset-spatial-ledger.md §四C：每场景显式声明介质状态，留空=模型自由发挥）
     // 默认「清洁空气，无介质」——简单场景用默认，复杂场景（雾/烟/尘/雨雪）按剧本写实
     ['scenes', 'air_medium', "TEXT DEFAULT ''"],
@@ -153,7 +151,7 @@ export function initDB() {
     ['scene_analysis', 'shared_env_json', "TEXT DEFAULT '[]'"],
     ['system_alerts', 'scene_id', 'INTEGER'],
     ['system_alerts', 'scene_number', "TEXT DEFAULT ''"],
-    // 升级型告警去重键（2026-10-31）：retry 计数类告警（sceneNinegridRetry / sceneGroupGridRetry）
+    // 升级型告警去重键（2026-10-31）：retry 计数类告警（sceneGroupGridRetry）
     // 按「来源+对象」记 dedupe_key，同对象未处置时原地更新计数，不再每次重试新增一行
     //（狮区一天刷 9 条独立告警实证）。由 alerts.js recordAlert 写入，仅该键命中的告警消费。
     ['system_alerts', 'dedupe_key', "TEXT DEFAULT ''"],
@@ -261,7 +259,7 @@ export function initDB() {
     // 地标清单只有名词没有物体间关系（断桥挂错侧实证），关系短句存本列，
     // 注入布局示意图与各场生图提示词；与 shared_env_json 同样按组冗余在每行。
     ['scene_analysis', 'relations_json', "TEXT DEFAULT '[]'"],
-    // camera_slot（2026-10-30）：九宫格标准机位名（sceneCameraMatrix.js 选型），
+    // camera_slot（2026-10-30）：标准机位名（sceneCameraMatrix.js 选型），
     // 组图同源出图逐格消费——给格子挂标准机位锚，治取景跨度漂移
     ['scene_analysis', 'camera_slot', "TEXT DEFAULT ''"],
     ['characters', 'appearance_version', 'INTEGER DEFAULT 1'],
@@ -332,6 +330,8 @@ export function initDB() {
     ['shots', 'shot_fact_bindings_json', "TEXT DEFAULT ''"],
     ['shots', 'shot_relations_json', "TEXT DEFAULT ''"],
     ['shots', 'character_presence_json', "TEXT DEFAULT ''"],
+    // 主体可见范围声明（方案 A 第二刀）：分镜生成期已硬门校验，这里只做持久化与扫描期可见。
+    ['shots', 'visible_scope', "TEXT DEFAULT ''"],
     // ── 表演性人声（2026-11-18 用户拍板启用）：台词之外的表演性人声（喘息/惊呼/低鸣/啜泣）。
     // 契约一直在教 LLM 产出（skillContract humanVoice）、归一白名单一直在透传（doubao），
     // 唯独没有库列——每镜产出后整段蒸发。落库后随声景英文链出片（h3PromptTranslator
@@ -342,6 +342,8 @@ export function initDB() {
     ['segments', 'video_review_json', "TEXT DEFAULT ''"],
     // 整本导入分集的集首衔接方式（scene/gap/continuous）；默认 scene 与存量行为一致。
     ['episodes', 'opening_mode', "TEXT NOT NULL DEFAULT 'scene'"],
+    // 分镜提取运行台账（2026-12-27 评测闭环）：ai_calls 按 run_id 归因；索引在 postMigrationIndexes 里建。
+    ['ai_calls', 'run_id', "TEXT DEFAULT ''"],
   ]
   // 项目级资产命名规则表：CREATE TABLE IF NOT EXISTS 已由 schema.sql 覆盖；老库走上方 db.exec(schema) 同样幂等创建。
   for (const [table, column, definition] of migrations) {
@@ -368,6 +370,30 @@ export function initDB() {
     }
   } catch (e) {
     console.warn('[DB] 迁移失败 反漂移/造型体系数据清空:', e.message)
+  }
+
+  // 【废弃参考图字段清理】scenes.grid_image_url 列与 gen_context.gm 键物理删除；旧告警源已摘除，遗留告警一并清扫。
+  try {
+    const sceneCols = db.prepare('PRAGMA table_info(scenes)').all()
+    if (sceneCols.some((c) => c.name === 'grid_image_url')) {
+      db.exec('ALTER TABLE scenes DROP COLUMN grid_image_url')
+      console.log('[DB] 迁移：已删除废弃列 scenes.grid_image_url')
+    }
+  } catch (e) {
+    console.warn('[DB] 迁移失败 删除 scenes.grid_image_url:', e.message)
+  }
+  try {
+    const gmRows = db.prepare(`UPDATE scenes SET gen_context = json_remove(gen_context, '$.gm')
+      WHERE json_valid(gen_context) AND json_extract(gen_context, '$.gm') IS NOT NULL`).run()
+    if (gmRows.changes) console.log(`[DB] 迁移：已清理 scenes.gen_context.gm（${gmRows.changes} 行）`)
+  } catch (e) {
+    console.warn('[DB] 迁移失败 清理 scenes.gen_context.gm:', e.message)
+  }
+  try {
+    const legacyAlerts = db.prepare("DELETE FROM system_alerts WHERE source IN ('sceneGridStale','sceneNinegridRetry','refSupplementaryTrim')").run()
+    if (legacyAlerts.changes) console.log(`[DB] 迁移：已清理已下线的废弃告警源（${legacyAlerts.changes} 行）`)
+  } catch (e) {
+    console.warn('[DB] 迁移失败 清理废弃告警:', e.message)
   }
 
   // 舞台说明标签种子：存量项目补默认标签（INSERT OR IGNORE 幂等）；用户后续可在剧本页增删。
@@ -458,6 +484,31 @@ export function initDB() {
     console.warn('[DB] 迁移失败 script_format 回填:', e.message)
   }
 
+  // 2026-12-29：存量 actionIntent 主体类型回填。只补 subject 已在 characters 中的已入画主体；
+  // 孤儿主体（群演/衣物/未入画人）保持缺失，由出片主体契约门要求重新规划，不猜类型。
+  try {
+    const intentRows = db.prepare("SELECT id, characters, action_intent_json FROM shots WHERE TRIM(COALESCE(action_intent_json,'')) <> ''").all()
+    const updateIntent = db.prepare('UPDATE shots SET action_intent_json = ? WHERE id = ?')
+    const castOf = (raw) => { try { const arr = JSON.parse(raw || '[]'); return Array.isArray(arr) ? arr.map((x) => String(x || '').trim().replace(/^@/, '')).filter(Boolean) : [] } catch { return [] } }
+    let backfilledSubjectKind = 0
+    const applySubjectKindBackfill = db.transaction(() => {
+      for (const row of intentRows) {
+        let intent = null
+        try { intent = JSON.parse(row.action_intent_json || 'null') } catch { continue }
+        if (!intent || typeof intent !== 'object' || Array.isArray(intent) || intent.subjectKind) continue
+        const subject = String(intent.subject || '').trim().replace(/^@/, '')
+        if (!subject || !castOf(row.characters).includes(subject)) continue
+        intent.subjectKind = 'character'
+        updateIntent.run(JSON.stringify(intent), row.id)
+        backfilledSubjectKind += 1
+      }
+    })
+    applySubjectKindBackfill()
+    if (backfilledSubjectKind) console.log(`[DB] 迁移：actionIntent.subjectKind 回填 ${backfilledSubjectKind} 镜（仅补已入画角色；孤儿主体留缺失待重新规划）`)
+  } catch (e) {
+    console.warn('[DB] 迁移失败 actionIntent.subjectKind 回填:', e.message)
+  }
+
   // 存量场景资产名规范化：剥离混入标题的内外景/时间元信息，并同步 shots.scene_assets 与
   // asset_states.asset_key。无法安全合并的同名冲突保持原名并告警，不猜测。
   try {
@@ -518,6 +569,16 @@ export function initDB() {
         )`)
   } catch (e) {
     console.warn('[DB] 迁移失败 分镜场剧本关联回填:', e.message)
+  }
+
+  // 孤儿拍点绑定清理（2026-12-30）：清空分镜检查点曾漏删 shot_script_beats（shot_id 无外键级联），
+  // 残留行不对应任何真实镜头，却会虚增剧本页拍点绑定数、让剧本合同机检误以为拍点仍被承接。
+  // 启动时幂等清扫一次；正常保存/生成路径的 syncShotBeatBindings 也会做同样清扫。
+  try {
+    const orphanBinds = db.prepare('DELETE FROM shot_script_beats WHERE shot_id NOT IN (SELECT id FROM shots)').run()
+    if (orphanBinds.changes) console.log(`[DB] 迁移：已清理 ${orphanBinds.changes} 条孤儿镜头拍点绑定`)
+  } catch (e) {
+    console.warn('[DB] 迁移失败 孤儿拍点绑定清理:', e.message)
   }
 
   // 2026-09-30：director_notes（用户规则·导演规格）全链路废弃——UI 无入口、仅孤儿 API 可写。
@@ -751,6 +812,8 @@ export function initDB() {
     `CREATE INDEX IF NOT EXISTS idx_shots_segment ON shots(segment_id)`,
     // 任务#4：video_jobs.segment_id 由迁移数组补列，索引须在补列之后（放这里不放 schema.sql）
     `CREATE INDEX IF NOT EXISTS idx_video_jobs_segment ON video_jobs(segment_id, status)`,
+    // ai_calls.run_id 由迁移数组补列，索引同样须在补列之后（2026-12-27 运行台账归因）。
+    `CREATE INDEX IF NOT EXISTS idx_ai_calls_run ON ai_calls(run_id)`,
     // 集号唯一（同项目内，2026-12-24）：此前无约束，并发新增或异常路径可产生重复集号。
     // 存量已核对无重复；若某库仍有重复，本条创建失败只告警（上方 try/catch），不影响启动。
     `CREATE UNIQUE INDEX IF NOT EXISTS idx_episodes_project_number ON episodes(project_id, episode_number)`,

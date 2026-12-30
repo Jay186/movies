@@ -4,7 +4,7 @@ import { query, queryOne, execute } from '../db.js'
 import { config } from '../config.js'
 import { insecureDownload, isPlausibleMp4, queryTaskOutput } from '../ai/runninghub.js'
 import { recordAlert } from '../ai/alerts.js'
-import { enqueueSalvage } from '../salvageWorker.js'
+import { enqueueSalvage, segmentHasTitleCardsById } from '../salvageWorker.js'
 import { shouldCarryContinuityToNextShot } from '../ai/postHooks.js'
 import { DEFAULT_VIDEO_ENGINE } from '../ai/videoEngines.js'
 import { classifyVideoFailure } from '../ai/videoFailure.js'
@@ -122,6 +122,10 @@ function jobParamsFingerprint(engine, params = {}) {
     megapixels: String(p.megapixels ?? ''),
     duration: String(p.duration ?? ''),
     seed: String(p.seed ?? ''),
+    // 任务级 A/B 参数（refImageSize / h3VideoContinuation）也会改出片输入（见 compileShot.js 参数覆盖）：
+    // 不进指纹时，不同 A/B 参数的同段/同镜重复提交会被误判 sameParams 返回旧任务，静默吃掉用户新参数。
+    refImageSize: String(p.refImageSize ?? ''),
+    h3VideoContinuation: p.h3VideoContinuation ?? null,
   })
 }
 
@@ -134,7 +138,15 @@ export function createVideoJob({ episodeId, shotId, segmentId = null, engine, pa
     const sameParams = jobParamsFingerprint(existing.engine, JSON.parse(existing.params_json || '{}'))
       === jobParamsFingerprint(useEngine, params)
     if (sameEngine && sameParams) return { job: existing, duplicated: true }
-    const unitLabel = segmentId ? `段 ${segmentId}` : `镜 ${shotId}`
+    const segRow = segmentId
+      ? queryOne(`SELECT g.segment_number, ss.scene_number,
+          (SELECT s.shot_number FROM shots s WHERE s.segment_id = g.id ORDER BY s.start_time, s.id LIMIT 1) AS first_shot_number
+          FROM segments g LEFT JOIN storyboard_scenes ss ON ss.id = g.storyboard_scene_id WHERE g.id = ?`, [segmentId])
+      : null
+    const shotRow = shotId ? queryOne('SELECT shot_number FROM shots WHERE id = ?', [shotId]) : null
+    const unitLabel = segRow
+      ? formatSegmentLabel(segRow.segment_number, segRow.scene_number, segRow.first_shot_number, shotId)
+      : `分镜 ${shotRow?.shot_number || `#${shotId}`}`
     const err = new Error(sameEngine
       ? `${unitLabel} 已有出片任务在跑（${existing.status === 'queued' ? '排队中' : '执行中'}），但这次提交的参数与在跑的任务不同（画幅/时长/seed 等）。请等当前任务完成后再提交，避免参数被静默忽略。`
       : `${unitLabel} 已有另一种出片任务在跑（引擎 ${existing.engine}），不能同时提交${useEngine}。请等当前任务完成后再提交。`)
@@ -167,10 +179,11 @@ export function createVideoJob({ episodeId, shotId, segmentId = null, engine, pa
 
 export function updateJobProgress(jobId, { phase, providerTaskId } = {}) {
   try {
+    // 只给仍在执行的任务写进度：已取消任务的 phase 不得被在途回调覆盖回「上传素材…」等文案。
     if (providerTaskId) {
-      execute('UPDATE video_jobs SET phase = COALESCE(?, phase), provider_task_id = ? WHERE id = ?', [phase || null, String(providerTaskId), jobId])
+      execute("UPDATE video_jobs SET phase = COALESCE(?, phase), provider_task_id = ? WHERE id = ? AND status = 'running'", [phase || null, String(providerTaskId), jobId])
     } else if (phase) {
-      execute('UPDATE video_jobs SET phase = ? WHERE id = ?', [String(phase), jobId])
+      execute("UPDATE video_jobs SET phase = ? WHERE id = ? AND status = 'running'", [String(phase), jobId])
     }
   } catch (e) {
     console.warn('[videoJobs] 进度更新失败（不影响任务）:', e.message)
@@ -194,28 +207,79 @@ export function cancelJobsForShots(shotIds) {
   const ids = (Array.isArray(shotIds) ? shotIds : []).map(Number).filter(Number.isFinite)
   if (!ids.length) return 0
   const marks = ids.map(() => '?').join(',')
+  // interrupted（重启后待云端找回的任务）也必须纳入：recoverByTaskId 仍在凭旧 taskId 异步下载回写，
+  // 不取消的话回写守卫只查 cancelled 会放行旧片，甚至按当前新内容补盖指纹。
   const r = execute(
     `UPDATE video_jobs SET status = 'cancelled', phase = '镜头已删除/内容已变更，任务取消', finished_at = CURRENT_TIMESTAMP
-     WHERE status IN ('queued','running') AND shot_id IN (${marks})`,
+     WHERE status IN ('queued','running','interrupted') AND shot_id IN (${marks})`,
     ids
   )
   // 段内切（2026-10-13，任务#4）：段任务的取消入口也是镜 id 列表——按「镜所属段」
   // 追打段任务，否则编辑段内一镜漏取消段任务，旧片会随 finalize 复活（L10 同类）。
   const segCancel = execute(
     `UPDATE video_jobs SET status = 'cancelled', phase = '段内镜头已删除/内容已变更，任务取消', finished_at = CURRENT_TIMESTAMP
-     WHERE status IN ('queued','running') AND segment_id IN (SELECT segment_id FROM shots WHERE id IN (${marks}) AND segment_id IS NOT NULL)`,
+     WHERE status IN ('queued','running','interrupted') AND segment_id IN (SELECT segment_id FROM shots WHERE id IN (${marks}) AND segment_id IS NOT NULL)`,
     ids
   )
   if (segCancel.changes) console.log(`[videoJobs] 镜头删除联动：已取消 ${segCancel.changes} 个段任务`)
   if (r.changes) console.log(`[videoJobs] 镜头删除联动：已取消 ${r.changes} 个未完成任务`)
   try {
+    // 段级打捞行的 shot_id 只记「段首镜 id」：只改段内非首镜时，按 shot_id IN 单键匹配会漏作废该段打捞。
+    // 同时按受影响段 id（shots 与 video_jobs 双源，兼容先删镜后调用的场景）联动作废整段待打捞记录。
+    const segIds = [...new Set([
+      ...query(`SELECT DISTINCT segment_id AS sid FROM shots WHERE id IN (${marks}) AND segment_id IS NOT NULL`, ids).map((r) => Number(r.sid)),
+      ...query(`SELECT DISTINCT segment_id AS sid FROM video_jobs WHERE shot_id IN (${marks}) AND segment_id IS NOT NULL`, ids).map((r) => Number(r.sid)),
+    ].filter((n) => Number.isInteger(n) && n > 0))]
+    const segMarks = segIds.length ? segIds.map(() => '?').join(',') : ''
+    const segScopeSql = segIds.length
+      ? ` OR segment_id IN (${segMarks}) OR shot_id IN (SELECT id FROM shots WHERE segment_id IN (${segMarks}))`
+      : ''
     const rs = execute(
-      `UPDATE salvage_queue SET status = 'dead', last_attempt_at = ?, last_error = '镜头已删除/内容已变更，打捞作废' WHERE shot_id IN (${marks}) AND status = 'pending'`,
-      [new Date().toISOString(), ...ids]
+      `UPDATE salvage_queue SET status = 'dead', last_attempt_at = ?, last_error = '镜头已删除/内容已变更，打捞作废' WHERE status = 'pending' AND (shot_id IN (${marks})${segScopeSql})`,
+      [new Date().toISOString(), ...ids, ...(segIds.length ? [...segIds, ...segIds] : [])]
     )
     if (rs.changes) console.log(`[videoJobs] 镜头删除联动：已作废 ${rs.changes} 条待打捞记录`)
   } catch { /* salvage_queue 不存在等场景不影响取消本身 */ }
   return r.changes
+}
+
+// ── 手动取消（2026-12-28）────────────────────────────────────
+// 用户主动取消与「镜头被删除/内容变更」的失效联动是两回事，不能借用 cancelJobsForShots：
+// 后者按 shot_id 连带取消同镜任务并把该镜待打捞记录置 dead（手动取消一个任务会误杀
+// 之前超时任务等待捞回的成片），phase 还会写成「镜头已删除/内容已变更」。
+// 这里只按任务 id / 集范围精确改状态，不碰 salvage_queue，也不连带 shots/segments。
+// 运行中任务的即时停止沿用既有链路：jobCancelToken 读 DB status → RunningHub 轮询
+// 调 cancelTask / 提交前检查点；finishJob 与 finalize 的 cancelled 守卫拦成片写回。
+export function cancelJobById(jobId) {
+  const id = String(jobId || '').trim()
+  if (!id) return 0
+  const r = execute(
+    `UPDATE video_jobs SET status = 'cancelled',
+       phase = CASE WHEN status = 'running' THEN '用户已取消（执行中）' ELSE '用户已取消（排队中）' END,
+       finished_at = CURRENT_TIMESTAMP
+     WHERE id = ? AND kind = 'video' AND status IN ('queued','running')`,
+    [id]
+  )
+  return r.changes
+}
+
+export function cancelVideoJobsBatch(episodeId, { includeRunning = false } = {}) {
+  const ep = Number(episodeId)
+  if (!Number.isFinite(ep) || ep <= 0) return { cancelled: 0, queued: 0, running: 0 }
+  const queued = execute(
+    `UPDATE video_jobs SET status = 'cancelled', phase = '用户已取消（排队中）', finished_at = CURRENT_TIMESTAMP
+     WHERE episode_id = ? AND kind = 'video' AND status = 'queued'`,
+    [ep]
+  ).changes
+  let running = 0
+  if (includeRunning) {
+    running = execute(
+      `UPDATE video_jobs SET status = 'cancelled', phase = '用户已取消（执行中）', finished_at = CURRENT_TIMESTAMP
+       WHERE episode_id = ? AND kind = 'video' AND status = 'running'`,
+      [ep]
+    ).changes
+  }
+  return { cancelled: queued + running, queued, running }
 }
 
 // 孤儿任务清理（2026-11-01，清空/重建分镜彻底化）：cancelJobsForShots 只把任务标
@@ -249,11 +313,12 @@ export function listJobsForEpisode(episodeId, { activeOnly = false } = {}) {
   // 内部 id，提示只能显示「镜 2317 出片失败」，用户对不上是哪一镜。镜头已删除时关联不到，回退内部 id。
   const from = `FROM video_jobs v
     LEFT JOIN shots s ON s.id = v.shot_id
-    LEFT JOIN segments g ON g.id = v.segment_id`
+    LEFT JOIN segments g ON g.id = v.segment_id
+    LEFT JOIN storyboard_scenes ss ON ss.id = COALESCE(g.storyboard_scene_id, s.storyboard_scene_id)`
   const sql = activeOnly
-    ? `SELECT v.*, s.shot_number AS shot_number, g.segment_number AS segment_number ${from}
+    ? `SELECT v.*, s.shot_number AS shot_number, g.segment_number AS segment_number, ss.scene_number AS scene_number ${from}
        WHERE v.episode_id = ? AND v.status IN ('queued','running') ORDER BY v.created_at`
-    : `SELECT v.*, s.shot_number AS shot_number, g.segment_number AS segment_number ${from}
+    : `SELECT v.*, s.shot_number AS shot_number, g.segment_number AS segment_number, ss.scene_number AS scene_number ${from}
        WHERE v.episode_id = ? ORDER BY v.created_at DESC LIMIT 100`
   // params 展开（设计定稿 v2 §5.4）：队列面板渲染「标准/增强」管线角标按 params.pipeline 读；
   // params_json 原样保留，解析失败置空对象不阻塞列表。
@@ -272,17 +337,27 @@ export function listJobsForEpisode(episodeId, { activeOnly = false } = {}) {
   })
 }
 
-// 任务的显示名称：段任务带段号与首镜号，镜任务只带镜头号。
+// 任务的显示名称与短片页卡片/队列面板一致：页面「分镜」即一个 segment（分镜 ${场号}-${段内序号}），
+// 括号里补首镜的镜头号（shot_number）供定位。不再对外写「段 2」这种缺场号的内部叫法。
+function formatSegmentLabel(segmentNumber, sceneNumber, firstShotNumber, fallbackShotId) {
+  const code = sceneNumber != null ? `${sceneNumber}-${segmentNumber}` : String(segmentNumber)
+  const first = firstShotNumber ? `（首镜 ${firstShotNumber}）` : (fallbackShotId ? `（首镜 #${fallbackShotId}）` : '')
+  return `分镜 ${code}${first}`
+}
+
 function jobTargetLabel(row) {
-  const shot = row.shot_number ? `镜 ${row.shot_number}` : `镜 #${row.shot_id}`
-  return row.segment_id != null && row.segment_number != null ? `段 ${row.segment_number}（首镜 ${shot}）` : shot
+  if (row.segment_id != null && row.segment_number != null) {
+    return formatSegmentLabel(row.segment_number, row.scene_number, row.shot_number, row.shot_id)
+  }
+  return row.shot_number ? `分镜 ${row.shot_number}` : `分镜 #${row.shot_id}`
 }
 
 export function kickQueue() {
   const free = concurrency() - runningCount
   if (free <= 0) return
   const next = query(
-    `SELECT * FROM video_jobs WHERE status = 'queued' AND kind = 'video' ORDER BY created_at LIMIT ?`,
+    // created_at 为秒级精度：批量入队的任务常落在同一秒，需用 rowid 兜底保持提交顺序。
+    `SELECT * FROM video_jobs WHERE status = 'queued' AND kind = 'video' ORDER BY created_at, rowid LIMIT ?`,
     [free]
   )
   for (const job of next) {
@@ -307,13 +382,15 @@ function alertQueuedContinuityAfterFailure(job) {
   let failedLabel = `镜 ${failedRow?.shot_number || job.shot_id}`
   if (job.segment_id) {
     const segRow = queryOne(
-      `SELECT g.segment_number, (SELECT MIN(s.start_time) FROM shots s WHERE s.segment_id = g.id) AS seg_start
-         FROM segments g WHERE g.id = ?`,
+      `SELECT g.segment_number, ss.scene_number,
+          (SELECT s.shot_number FROM shots s WHERE s.segment_id = g.id ORDER BY s.start_time, s.id LIMIT 1) AS first_shot_number,
+          (SELECT MIN(s.start_time) FROM shots s WHERE s.segment_id = g.id) AS seg_start
+         FROM segments g LEFT JOIN storyboard_scenes ss ON ss.id = g.storyboard_scene_id WHERE g.id = ?`,
       [job.segment_id]
     )
     if (!segRow) return
     failedStart = Number(segRow.seg_start)
-    failedLabel = `段 ${segRow.segment_number}（首镜 ${failedRow?.shot_number || job.shot_id}）`
+    failedLabel = formatSegmentLabel(segRow.segment_number, segRow.scene_number, segRow.first_shot_number, job.shot_id)
   }
   if (!Number.isFinite(failedStart)) return
   const rows = query(
@@ -330,15 +407,17 @@ function alertQueuedContinuityAfterFailure(job) {
       if (seenSeg.has(r.segment_id)) continue
       seenSeg.add(r.segment_id)
       const segFirst = queryOne(
-        `SELECT s.shot_number, s.transition_in FROM shots s
+        `SELECT s.shot_number, s.transition_in, g.segment_number, ss.scene_number
+          FROM shots s JOIN segments g ON g.id = s.segment_id
+          LEFT JOIN storyboard_scenes ss ON ss.id = g.storyboard_scene_id
           WHERE s.segment_id = ? ORDER BY s.start_time, s.id LIMIT 1`,
         [r.segment_id]
       )
       if (segFirst && shouldCarryContinuityToNextShot(segFirst)) {
-        affected.push(`段（首镜 ${segFirst.shot_number}）`)
+        affected.push(formatSegmentLabel(segFirst.segment_number, segFirst.scene_number, segFirst.shot_number))
       }
     } else if (shouldCarryContinuityToNextShot(r)) {
-      affected.push(`镜 ${r.shot_number || r.id}`)
+      affected.push(`分镜 ${r.shot_number || r.id}`)
     }
   }
   if (!affected.length) return
@@ -368,15 +447,22 @@ async function runJob(job) {
       // 凭 taskId 登记打捞（24h 窗口、每 5 分钟回查），捞回即自动下载落库回写。
       // 超时与连续查询失败都不能丢已提交任务：两者云端可能已成功或仍在跑。
       // cancelled 是用户显式取消，不能进打捞；普通 FAILED 表示云端确认失败，也不进打捞。
-      if ((result?.timeout || result?.queryFailure) && result.taskId) {
+      // 任务在跑期间可能已被内容变更/用户操作联动取消（status 已是 cancelled）：此时云端超时或查询失败
+      // 返回 timeout/queryFailure 也不能入打捞，否则 cancelJobsForShots 刚作废完打捞又新增一条 pending 旧片打捞。
+      const jobStillActive = queryOne('SELECT status FROM video_jobs WHERE id = ?', [job.id])?.status !== 'cancelled'
+      if ((result?.timeout || result?.queryFailure) && result.taskId && jobStillActive && !segmentHasTitleCardsById(job.segment_id)) {
         try {
           const shotRow = queryOne('SELECT shot_number FROM shots WHERE id = ?', [job.shot_id])
           const segLabel = job.segment_id
             ? (() => {
-                const g = queryOne('SELECT segment_number FROM segments WHERE id = ?', [job.segment_id])
-                return g ? `段 ${g.segment_number}（镜 ${shotRow?.shot_number || job.shot_id}）` : `镜 ${shotRow?.shot_number || job.shot_id}`
+                const g = queryOne(`SELECT g.segment_number, ss.scene_number,
+                    (SELECT s.shot_number FROM shots s WHERE s.segment_id = g.id ORDER BY s.start_time, s.id LIMIT 1) AS first_shot_number
+                    FROM segments g LEFT JOIN storyboard_scenes ss ON ss.id = g.storyboard_scene_id WHERE g.id = ?`, [job.segment_id])
+                return g
+                  ? formatSegmentLabel(g.segment_number, g.scene_number, g.first_shot_number, job.shot_id)
+                  : `分镜 ${shotRow?.shot_number || job.shot_id}`
               })()
-            : `镜 ${shotRow?.shot_number || job.shot_id}`
+            : `分镜 ${shotRow?.shot_number || job.shot_id}`
           // 段内切（任务#6）：段任务超时转打捞带 segmentId——打捞成功回写 segments
           //（salvageWorker 段级化），镜级 shotId 仍登记（去重键与告警定位用）。
           enqueueSalvage({
@@ -446,6 +532,12 @@ async function recoverByTaskId(job) {
       // 改为入打捞队列：salvageWorker 5 分钟轮询按 taskId 重查，找回成片即落盘。
       // （顶部已静态 import enqueueSalvage，无循环依赖。）
       try {
+        // 回查期间用户已删片/改内容把任务取消（interrupted → cancelled）：不再登记打捞复活旧片
+        if (queryOne('SELECT status FROM video_jobs WHERE id = ?', [job.id])?.status !== 'interrupted') return
+        if (segmentHasTitleCardsById(job.segment_id)) {
+          console.log(`[videoJobs] 重启自愈：job ${job.id.slice(0, 8)} 含本地字卡拆分段，跳过单任务打捞入队，保留 interrupted 待整段重出`)
+          return
+        }
         enqueueSalvage({
           shotId: job.shot_id,
           shotNumber: job.shot_number,
@@ -471,13 +563,18 @@ async function recoverByTaskId(job) {
       } catch {  }
     }
     if (!buf) return
+    // 下载成片期间任务可能已被内容变更联动取消（interrupted → cancelled）：落盘与 finalize 前复查状态
+    if (queryOne('SELECT status FROM video_jobs WHERE id = ?', [job.id])?.status !== 'interrupted') {
+      console.warn(`[videoJobs] 重启自愈回写前任务已被取消（job ${job.id.slice(0, 8)}），放弃写入旧片`)
+      return
+    }
     const filename = shotVideoRelName(job.shot_id, 'recovered')
     const absRecovered = path.join(uploadsDir, filename)
     fs.mkdirSync(path.dirname(absRecovered), { recursive: true })
     fs.writeFileSync(absRecovered, buf)
     const r = await finalize(job, { localUrl: `${uploadsUrl(filename)}`, cloudUrl: urls[0], buf })
     if (r?.success) {
-      execute(`UPDATE video_jobs SET status = 'succeeded', result_url = ?, phase = '重启自愈找回', error = '', finished_at = CURRENT_TIMESTAMP WHERE id = ?`, [`${uploadsUrl(filename)}`, job.id])
+      execute(`UPDATE video_jobs SET status = 'succeeded', result_url = ?, phase = '重启自愈找回', error = '', finished_at = CURRENT_TIMESTAMP WHERE id = ? AND status != 'cancelled'`, [`${uploadsUrl(filename)}`, job.id])
       console.log(`[videoJobs] ✓ 重启自愈找回成功：镜 ${job.shot_id} → /uploads/${filename}`)
     }
   } catch (e) {

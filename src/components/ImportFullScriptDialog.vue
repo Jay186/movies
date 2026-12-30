@@ -355,7 +355,13 @@ async function confirmImport() {
       ignoreLines: ignoreLinesPayload.value,
       skipOverMax: skipOverMax.value,
     })
-    toastSuccess(`已生成 ${r.episodes?.length || eps.length} 集剧集，剧本均已确认`)
+    const importedCount = Array.isArray(r?.episodes) ? r.episodes.length : 0
+    const skippedCount = Number(r?.skippedCount) || 0
+    if (importedCount === 0) {
+      errorMsg.value = '服务端未导入任何剧集（可能被超限规则全部跳过），请检查后重试'
+      return
+    }
+    toastSuccess(`已生成 ${importedCount} 集剧集，剧本均已确认${skippedCount ? `（另跳过 ${skippedCount} 集超限集）` : ''}`)
     emit('imported', r)
     emit('update:modelValue', false)
   } catch (e) {

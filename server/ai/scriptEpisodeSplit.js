@@ -7,6 +7,7 @@ import { parseScriptDocument, canonicalScriptText, isScriptMetaActionLine } from
 import { validateScriptDocument } from './scriptValidation.js'
 import { parseScriptDurationHint, matchSceneHeading } from './scriptBlocks.js'
 import { measureDialogueLine } from './dialogueTiming.js'
+import { buildIdempotentAliasMap } from './assetAliasRules.js'
 
 const CN_DIGITS = { 零: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 }
 function cnToInt(raw) {
@@ -373,18 +374,20 @@ function parseSceneBlockToModel(blockLines) {
 }
 
 export function buildAliasMapFromChoices(choices = [], fallbackMap = null) {
+  // 统一产出幂等终态映射：多组勾选重叠成链（乙→甲、甲→丙）时单跳消费也必须直达终点，
+  // 用户勾出环（甲↔乙）时收敛到同一点而不是把两个角色名互换。
+  const direct = {}
   if (Array.isArray(choices)) {
-    const map = {}
     for (const c of choices) {
       const selected = String(c?.selected || '').trim()
       const names = Array.isArray(c?.names) ? c.names.map((n) => String(n || '').trim()).filter(Boolean) : []
       if (!selected || !names.length) continue
       if (c.enabled === false) continue
-      for (const n of names) if (n !== selected) map[n] = selected
+      for (const n of names) if (n !== selected) direct[n] = selected
     }
-    return map
+    return buildIdempotentAliasMap(direct)
   }
-  return fallbackMap && typeof fallbackMap === 'object' ? { ...fallbackMap } : {}
+  return fallbackMap && typeof fallbackMap === 'object' ? buildIdempotentAliasMap(fallbackMap) : {}
 }
 
 function computeAliasSuggestions(scenesPreAlias, declaredSetPre) {

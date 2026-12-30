@@ -3,8 +3,9 @@ import { UPLOADS_URL_SLASH, UPLOADS_PREFIX_RE, uploadsUrl, serverDir, uploadsDir
 import fs from 'fs'
 import path from 'path'
 import { isDeepStrictEqual } from 'node:util'
+import { randomUUID } from 'node:crypto'
 
-import { removeLocalUploads as removeLocalUploadsShared, filterUnreferencedUploadUrls, computeSegmentContentFp, segmentContentFpById, CJK_DIRTY_RE, foldDuplicateEnNames, stripCjkParentheticals } from '../ai/shared.js'
+import { removeLocalUploads as removeLocalUploadsShared, filterUnreferencedUploadUrls, moveUploadsToTrash, computeSegmentContentFp, segmentContentFpById, CJK_DIRTY_RE, foldDuplicateEnNames, stripCjkParentheticals, uploadsUrlToAbs } from '../ai/shared.js'
 import { analyzeReferenceAudio, compareReferenceVoices, auditReferenceAudio, auditReferenceDistinctness, publicAudioMetrics } from '../ai/audioQuality.js'
 import { enforceEpisodeSegmentInvariants } from '../storyboard/segmentInvariant.js'
 import { checkSegmentAssembly, segmentAssemblyCandidates } from '../storyboard/segmentAssembly.js'
@@ -22,15 +23,18 @@ import { updateIpCharacter } from '../ipLibrary.js'
 import { backfillShotAssets, backfillSceneByTitle, backfillShotSpaceFromScene, normalizeBlockingPlanFrameSides } from '../ai/assetBackfill.js'
 import { classifyShotCombat } from '../ai/shotClassifier.js'
 import { buildShotVideoPromptV4, compileShotCard, createRefCollector, loadStyleAndAssetRows } from '../ai/compileShot.js'
-import { compileSegmentCard, loadSegment } from '../ai/compileSegment.js'
+import { compileSegmentCard, loadSegment, collectSegmentReferences, buildSegmentAudioRefs, segmentRepairFeedbackOf } from '../ai/compileSegment.js'
+import { buildIrBrief } from '../ai/ctxirBrief.js'
 import { getStoryboardProvider } from '../storyboard/providers/index.js'
 import { currentBaselineUrlForGroup, loadSceneSpatialGroups } from '../ai/sceneAnchors.js'
 import { parseDialogue, parseDialogueDetailed, serializeDialogue } from '../ai/dialogue.js'
 import { scheduleDialogue, dialogueTimingIssues } from '../ai/dialogueTiming.js'
 import { applyShotTimingPlan, shotTimingEvaluation, shotTimingView, timingPlanValue } from '../ai/shotTimingPlan.js'
+import { bindDirectorTiming } from '../ai/storyboardDirectorPlan.js'
 import { timingPlanContent } from '../../shared/storyboardTiming.js'
 import { resolveAlertsByShot, recordAlert, clearAlertsByRef, clearStoryboardVersionAlerts, withReadOnlyCompile } from '../ai/alerts.js'
-import { resolveShotAssetIds, resolveShotPropStates, propagateAssetRename, propagatePropDelete } from '../ai/assetIds.js'
+import { createStoryboardRun, runInStoryboardContext, failureSummary } from '../ai/storyboardRuns.js'
+import { resolveShotAssetIds, resolveRestoreShotAssets, resolveShotPropStates, propagateAssetRename, propagatePropRenameMap, propagatePropDelete } from '../ai/assetIds.js'
 import {
   guardAssetBatch,
   resolveClearedAssetDescAlerts,
@@ -69,7 +73,7 @@ import {
   syncScriptDraft,
 } from '../ai/scriptOutlineService.js'
 import { config } from '../config.js'
-import { ASSET_META, uploadRefEpisodeSql, normalizeSceneAssetName, sceneContextAfterMasterReplacement } from '../ai/assetTypes.js'
+import { ASSET_META, uploadRefEpisodeSql, normalizeSceneAssetName } from '../ai/assetTypes.js'
 import { fingerprintOf, analysisFingerprint, normalizeSceneGrouping, distributeGroupRelations } from '../ai/sceneAnchors.js'
 import {
   withShotVersionSnapshot,
@@ -156,6 +160,110 @@ router.get('/:id/storyboard-video-jobs', (req, res) => {
   }
 })
 
+// 2c) 单次出片任务的当次提示词归档（纯 DB 读 result_json，零 LLM、不写库）：
+// 归档由 generate-video.js 在编译成功后写入；历史旧任务无归档时如实返回 found:false。
+router.get('/:id/video-jobs/:jobId/prompt', (req, res) => {
+  try {
+    const row = queryOne('SELECT id, episode_id, result_json FROM video_jobs WHERE id = ?', [String(req.params.jobId)])
+    if (!row || Number(row.episode_id) !== Number(req.params.id)) {
+      return res.status(404).json({ error: '出片任务不存在或不属于该集' })
+    }
+    let parsed = {}
+    try { parsed = JSON.parse(row.result_json || '{}') || {} } catch { parsed = {} }
+    const prompt = String(parsed.prompt || '')
+    return res.json({
+      found: !!prompt,
+      prompt,
+      promptZh: String(parsed.briefZh || ''),
+      pipeline: String(parsed.pipeline || ''),
+      message: prompt ? '' : '该任务没有本地英文提交归档。',
+    })
+  } catch (e) {
+    return res.status(500).json({ error: e.message || '提示词归档读取失败' })
+  }
+})
+
+// 2c-2) 删除一条出片历史版本（2026-12-29）：只删这一版的任务行，它的成片文件移入回收站。
+// 当前采用版（segments/shots.video_url 仍指向的那一版）不可删——删历史版本不能把页面上的视频清掉；
+// 要清空某个分镜的成片仍走「删除视频」。在途任务先取消再删。
+router.delete('/:id/video-jobs/:jobId', (req, res) => {
+  const episode = queryOne('SELECT id FROM episodes WHERE id = ?', [req.params.id])
+  if (!episode) return res.status(404).json({ error: '集不存在' })
+  try {
+    const job = queryOne(
+      'SELECT id, status, result_url FROM video_jobs WHERE id = ? AND episode_id = ?',
+      [String(req.params.jobId), episode.id],
+    )
+    if (!job) return res.status(404).json({ error: '出片任务不存在或不属于该集' })
+    if (job.status === 'queued' || job.status === 'running') {
+      return res.status(409).json({ error: '任务还在进行，请先取消再删除' })
+    }
+    const url = String(job.result_url || '').trim()
+    if (url) {
+      const adopted = queryOne("SELECT 1 AS hit FROM segments WHERE TRIM(COALESCE(video_url, '')) = ?", [url])
+        || queryOne("SELECT 1 AS hit FROM shots WHERE TRIM(COALESCE(video_url, '')) = ?", [url])
+      if (adopted) {
+        return res.status(409).json({ error: '这是当前采用版，不能删除；要清空成片请用「删除视频」' })
+      }
+    }
+    execute('DELETE FROM video_jobs WHERE id = ?', [job.id])
+    // 同一文件被别的任务行引用（打捞/重出复用同一 URL）时不回收，避免别的版本变成「已清理」。
+    const otherJob = url
+      ? queryOne("SELECT 1 AS hit FROM video_jobs WHERE TRIM(COALESCE(result_url, '')) = ?", [url])
+      : null
+    const movedFiles = otherJob
+      ? 0
+      : moveUploadsToTrash(
+        filterUnreferencedUploadUrls([url]),
+        path.join(serverDir, '..', '_video_trash', `job_${Date.now()}`),
+      )
+    res.json({ success: true, jobId: job.id, movedFiles })
+  } catch (e) {
+    console.error('[删除出片历史版本失败]', e)
+    res.status(500).json({ error: e.message || '删除出片历史版本失败' })
+  }
+})
+
+// 2d) 指定分镜（段）当前库内稿子的中文简报（纯 CPU buildIrBrief，零 LLM、不写告警不写库）：
+// 供短片页看片弹窗「中文对照」在无归档 promptZh 时读取当前对照稿。
+router.get('/:id/segments/:segmentId/prompt-brief', async (req, res) => {
+  try {
+    const segmentId = Number(req.params.segmentId)
+    if (!Number.isInteger(segmentId) || segmentId <= 0) return res.status(400).json({ error: 'segmentId 不合法' })
+    const segmentData = loadSegment(segmentId)
+    if (!segmentData || Number(segmentData.segment?.episode_id) !== Number(req.params.id)) {
+      return res.status(404).json({ error: '分镜不存在或不属于该集' })
+    }
+    const { segment, shots } = segmentData
+    if (!shots?.length) return res.status(422).json({ error: '分镜内没有镜头' })
+    const engine = String(req.query.engine || '')
+    const ratio = queryOne('SELECT p.aspect_ratio FROM episodes e JOIN projects p ON p.id = e.project_id WHERE e.id = ?', [segment.episode_id])?.aspect_ratio || ''
+    const sumDuration = shots.reduce((n, s) => n + (Number(s.duration) || 0), 0)
+    const segDuration = Math.min(
+      Number(config.video?.shotDurationMax) || 15,
+      Math.max(Number(config.video?.shotDurationMin) || 4, Math.ceil(Number(segment.duration) || sumDuration || 5)),
+    )
+    const brief = await withReadOnlyCompile(() => {
+      const prep = collectSegmentReferences({ segment, shots, engine })
+      const { audioRefs } = buildSegmentAudioRefs(shots, prep.collector, prep.audioSlotCount)
+      return buildIrBrief({
+        segment,
+        shot: shots[0],
+        shots,
+        refs: prep.collector.refs || [],
+        audioRefs,
+        ctx: prep.ctx,
+        duration: segDuration,
+        ratio,
+        repairFeedback: segmentRepairFeedbackOf(segment),
+      }).brief || ''
+    })
+    return res.json({ promptZh: brief })
+  } catch (e) {
+    return res.status(e.status || 422).json({ error: e.message || '中文简报生成失败' })
+  }
+})
+
 function applyShotMetadataUpdate(shotId, input = {}) {
   const values = { ...buildStructuralFieldsForInput(input), ...buildPromptProvenanceForInput(input) }
   const entries = Object.entries(values).filter(([, value]) => value !== undefined)
@@ -193,6 +301,12 @@ function shiftDialogueTimes(dialogue, delta) {
   }))
 }
 
+// 时间统一按毫秒（3 位小数）落库，避免 22.320999999999998 这类浮点尾差落库后触发误报。
+function roundMs3(v) {
+  if (v === undefined || v === null || v === '' || !Number.isFinite(Number(v))) return v
+  return Math.round(Number(v) * 1000) / 1000
+}
+
 // 时轴顺延（#4 编辑侧联动）：本镜 duration/start_time 变化后，
 // 强制 end_time = start_time + duration，并把同集时间序后续镜整体平移 delta（对白绝对秒同步平移）
 function shiftFollowingShots(episodeId, shotId, oldEndTime) {
@@ -215,7 +329,7 @@ function shiftFollowingShots(episodeId, shotId, oldEndTime) {
   for (const f of followers) {
     const shiftedDlg = shiftDialogueTimes(f.dialogue, delta)
     execute(
-      'UPDATE shots SET start_time = start_time + ?, end_time = end_time + ?, dialogue = COALESCE(?, dialogue) WHERE id = ?',
+      'UPDATE shots SET start_time = ROUND(start_time + ?, 3), end_time = ROUND(end_time + ?, 3), dialogue = COALESCE(?, dialogue) WHERE id = ?',
       [delta, delta, shiftedDlg ? serializeDialogue(shiftedDlg) : null, f.id]
     )
   }
@@ -327,11 +441,15 @@ router.delete('/:id', (req, res) => {
   // W2 补漏：画风锚图（episodes.style_anchor_url）不在 uploadRefEpisodeSql 收集范围
   // （episodes 表无 episode_id 列），删集时显式纳入文件清理候选。
   if (episode.style_anchor_url) rows.push({ u: episode.style_anchor_url })
-  // 先取出本集名下各类型资产的 id（删集后再查可能已被其他清理逻辑影响）
-  const ownedAssetIds = Object.entries(ASSET_META).map(([assetType, meta]) => [
-    assetType,
-    query(`SELECT ${meta.idField} FROM ${meta.table} WHERE episode_id = ?`, [episode.id]).map((r) => r[meta.idField]),
-  ])
+  // 先取出本集名下「行级历史」资产类型的 id（删集后再查可能已被其他清理逻辑影响）。
+  // 角色图片历史 asset_id 是项目主档 id（project_characters.id）、跨集共享（historyScope='project'），
+  // 删单集不得连带清，更不能拿集级 characters 行 id 去撞号删别的主档版本带。
+  const ownedAssetIds = Object.entries(ASSET_META)
+    .filter(([, meta]) => meta.historyScope === 'episode')
+    .map(([assetType, meta]) => [
+      assetType,
+      query(`SELECT ${meta.idField} FROM ${meta.table} WHERE episode_id = ?`, [episode.id]).map((r) => r[meta.idField]),
+    ])
   // F6（2026-10-18）：删集必须级联清本集告警。此前不清理——ep29 删掉后仍留 2 条未处置
   // 告警挂在告警中心（孤儿告警无从定位，也无法通过重新生成消解）。
   const clearedAlerts = execute('DELETE FROM system_alerts WHERE episode_id = ?', [episode.id])
@@ -347,11 +465,18 @@ router.delete('/:id', (req, res) => {
   execute('DELETE FROM episodes WHERE id = ?', [episode.id])
 
   try {
-    // 资产历史按类型清理：类型清单来自 ASSET_META，新增资产类型不用改这里
+    // 资产历史按类型清理：类型清单来自 ASSET_META 的 historyScope 标记，新增资产类型不用改这里。
+    // 删除前把历史图片 URL 并入文件回收候选，否则删掉历史行后这些图片没人认领、泄漏在 uploads。
     for (const [assetType, ids] of ownedAssetIds) {
       if (!ids.length) continue
+      const ph = ids.map(() => '?').join(',')
+      const histRows = query(
+        `SELECT image_url AS u FROM asset_image_history WHERE asset_type = ? AND asset_id IN (${ph})`,
+        [assetType, ...ids]
+      )
+      for (const h of histRows) if (h.u) rows.push({ u: h.u })
       execute(
-        `DELETE FROM asset_image_history WHERE asset_type = ? AND asset_id IN (${ids.map(() => '?').join(',')})`,
+        `DELETE FROM asset_image_history WHERE asset_type = ? AND asset_id IN (${ph})`,
         [assetType, ...ids]
       )
     }
@@ -363,6 +488,7 @@ router.delete('/:id', (req, res) => {
     execute('DELETE FROM scene_views WHERE episode_id = ?', [episode.id])
     execute('DELETE FROM progress_snapshots WHERE episode_id = ?', [episode.id])
     execute('DELETE FROM storyboard_scene_checkpoints WHERE episode_id = ?', [episode.id])
+    execute('DELETE FROM storyboard_runs WHERE episode_id = ?', [episode.id])
     execute('DELETE FROM salvage_queue WHERE episode_id = ?', [episode.id])
     clearAlertsByRef('episode', [episode.id])
   } catch (e) {
@@ -502,6 +628,7 @@ router.get('/:id', (req, res) => {
       ...shot,
       characters: JSON.parse(shot.characters || '[]'),
       characterPresence: semanticResponseValue(shot.character_presence_json),
+      visibleScope: shot.visible_scope || '',
       initialStateJson: shot.initial_state_json || '',
       finalStateJson: shot.final_state_json || '',
       stateIssues: shotStateIssues(shot, s.locationRefs || [], { characters, props }),
@@ -658,6 +785,10 @@ router.get('/:id', (req, res) => {
         segmentNumber: g.segment_number,
         duration: g.duration,
         videoUrl: g.video_url || '',
+        // 本地成片文件是否仍在：/uploads/ 下查磁盘，非本机路径的非空地址（远程 URL）视为可用。
+        videoFileExists: !String(g.video_url || '').trim()
+          ? false
+          : (String(g.video_url).startsWith(UPLOADS_URL_SLASH) ? !!uploadsUrlToAbs(g.video_url, uploadsDir) : true),
         videoGenerated: !!g.video_generated,
         continuityUrl: g.continuity_url || '',
         locked: !!g.locked,
@@ -788,7 +919,7 @@ router.get('/:id/asset-ledger', (req, res) => {
   const episodeId = Number(req.params.id)
   const episode = queryOne('SELECT id, title FROM episodes WHERE id = ?', [episodeId])
   if (!episode) return res.status(404).json({ error: '集不存在' })
-  const sceneRows = query('SELECT id, scene_number, title, summary, image_url, grid_image_url, gen_context, space_type FROM scenes WHERE episode_id = ? ORDER BY scene_number, id', [episodeId])
+  const sceneRows = query('SELECT id, scene_number, title, summary, image_url, space_type FROM scenes WHERE episode_id = ? ORDER BY scene_number, id', [episodeId])
   const charRows = query('SELECT id, name, description, image_url, project_character_id, audio_url FROM characters WHERE episode_id = ? ORDER BY id', [episodeId])
   const propRows = query('SELECT id, name, description, image_url, owner FROM props WHERE episode_id = ? ORDER BY id', [episodeId])
 
@@ -814,15 +945,6 @@ router.get('/:id/asset-ledger', (req, res) => {
   }
   for (const s of sceneRows) {
     const noteParts = []
-    // 九宫格四态（九宫格治理刀②）：⏳未生成 / ✅新鲜 / ⚠️过时（gen_context.gm 记的是
-    // 九宫格派生时的母版指纹，母版重出后 gm ≠ 当前母版 = 空间结构还是旧母版的，该重出；
-    // gm 为空=无母版时生成或指纹未登记，豁免判定按 ✅）
-    const gridMasterFp = (() => { try { return String(JSON.parse(s.gen_context || '{}').gm || '') } catch { return '' } })()
-    const masterBare = stripQ(s.image_url)
-    noteParts.push(
-      !stripQ(s.grid_image_url) ? '九宫格⏳'
-      : (gridMasterFp && masterBare && gridMasterFp !== masterBare ? '九宫格⚠️过时(母版已更新)' : '九宫格✅')
-    )
     if (s.space_type) noteParts.push(`空间${s.space_type}`)
     pushRow('场景图', 'scene', s.id, s.title, s.summary, s.image_url, false, noteParts.join('；'))
   }
@@ -839,7 +961,7 @@ router.get('/:id/asset-ledger', (req, res) => {
   // 接线单：每张图喂给出片时「只控制什么 / 不控制什么」（与 compileShot pushRef 分工注记同口径）
   const WIRING = {
     character: { controls: '角色形象：五官、体型比例、发型、服装与配色', notControls: '姿态、表情、动作、构图、光线、场景' },
-    scene: { controls: '空间结构、固定陈设、门窗位置、光源方向、透视与环境氛围（九宫格另锁 9 个机位视角）', notControls: '人物、剧情动作、可移动道具（道具由其独立设定图锁定）' },
+    scene: { controls: '空间结构、固定陈设、门窗位置、光源方向、透视与环境氛围', notControls: '人物、剧情动作、可移动道具（道具由其独立设定图锁定）' },
     prop: { controls: '道具外观、材质、颜色、结构细节与尺寸比例', notControls: '手持方式、摆放角度、光效、所在场景' },
   }
   const wiring = rows.map((r) => ({
@@ -854,9 +976,9 @@ router.get('/:id/asset-ledger', (req, res) => {
     pending: rows.filter((r) => r.status === '⏳待生成').length,
     unconfirmed: rows.filter((r) => r.status === '❌待确认').length,
   }
-  // 最近 H3 出片的参考图槽位清单（九宫格治理刀③）：v4Video 提交前把 9 图槽 + 音色槽的
+  // 最近 H3 出片的参考图槽位清单：v4Video 提交前把 9 图槽 + 音色槽的
   // 最终形态落 ai_calls（kind='audit'/task='slot-audit'），此处取本集最近 3 次回显——
-  // 「九宫格/母版到底喂没喂进 H3」在台账一眼可见，不再需要查库或看服务端日志。
+  // 各资产参考到底喂没喂进 H3 在台账一眼可见，不再需要查库或看服务端日志。
   const h3Feeds = query(
     "SELECT id, created_at, payload FROM ai_calls WHERE kind = 'audit' AND task = 'slot-audit' AND episode_id = ? ORDER BY id DESC LIMIT 3",
     [episodeId]
@@ -1286,6 +1408,8 @@ ${track === 'redfruit'
 })
 
 router.post('/:id/characters', async (req, res) => {
+  // 外层兜底 try/catch：Express 4 不接 async rejected promise，DB/约束异常必须转 JSON 防请求挂起
+  try {
   const { characters = [], source = 'edit', mergeStrategy = 'preserve', allowEmpty = false } = req.body
   // allowEmpty 仅信任人工编辑入口（前端资产页删光最后一个角色是合法状态），
   // 口径同 scenes(:738)：抽取等自动化来源仍拒绝空列表，防误清空。
@@ -1311,7 +1435,9 @@ router.post('/:id/characters', async (req, res) => {
     name: c?.name || '',
     fields: [
       { label: 'description', value: c?.description || '', lang: 'zh' },
-      { label: 'description_en', value: c?.descriptionEn ?? c?.description_en ?? '', lang: 'en' },
+      // 编辑保存只维护中文（路由随后忽略/清空回传英文并按新中文重译），不再拿前端回传的旧英文
+      // 去触发闸门（否则旧英文含否定词会把正常中文保存误拦/重复记告警）；extract 来源才校验载荷英文。
+      ...(source === 'extract' ? [{ label: 'description_en', value: c?.descriptionEn ?? c?.description_en ?? '', lang: 'en' }] : []),
       { label: 'appearance', value: c?.appearance || '', lang: 'zh' },
     ],
   }))
@@ -1325,36 +1451,99 @@ router.post('/:id/characters', async (req, res) => {
 
   // 提取路径的角色风险预检在 assetPipeline.persistAssets（/generate/assets）统一做；
   // 本路由的 source 只用于空列表策略与英文补齐分支，不再携带 guard/decision。
-  const writeResult = replaceEpisodeCharacters(
-    req.params.id,
-    episode?.project_id || null,
-    characters,
-    { source, mergeStrategy }
-  )
-  // 抽取保存且闸门纠正了 IP 角色外观：事务外按正确中文补齐英文外观（出片消费英文）
-  if (episode?.project_id && source === 'extract') {
-    await ensureCharactersEnglish(episode.project_id, writeResult?.pendingEnglish || [])
+  const epNumForCharRename = Number(req.params.id)
+  const prevMasterName = new Map(query('SELECT project_character_id, name FROM characters WHERE episode_id = ? AND project_character_id IS NOT NULL', [epNumForCharRename])
+    .map((r) => [Number(r.project_character_id), String(r.name)]))
+  // 主档改名跨集同步：replaceEpisodeCharacters 内部 syncProjectCharacterToEpisodes 会把所有绑定集级行名改掉，
+  // 分镜 shots 也必须按稳定主档 id 同步全部受影响集，否则出现「其它集角色行已是新名、分镜引用仍旧名」断链。
+  const projectIdForRename = episode?.project_id || null
+  const prevProjectMasterNames = projectIdForRename
+    ? new Map(query('SELECT id, name FROM project_characters WHERE project_id = ?', [projectIdForRename]).map((r) => [Number(r.id), String(r.name)]))
+    : new Map()
+  const prevBoundEpByMaster = new Map()
+  if (projectIdForRename) {
+    for (const r of query(
+      `SELECT c.project_character_id AS mid, c.episode_id AS eid FROM characters c
+        JOIN episodes e ON e.id = c.episode_id
+       WHERE e.project_id = ? AND c.project_character_id IS NOT NULL`,
+      [projectIdForRename]
+    )) {
+      const mid = Number(r.mid)
+      if (!prevBoundEpByMaster.has(mid)) prevBoundEpByMaster.set(mid, new Set())
+      prevBoundEpByMaster.get(mid).add(Number(r.eid))
+    }
   }
-  // 编辑保存：中文是唯一事实源，英文一律按当前中文重建（同中文命中翻译缓存，零重复扣费）
-  if (episode?.project_id && masterDescBefore) {
-    const changedIds = query(
-      'SELECT id, description, name_en, description_en FROM project_characters WHERE project_id = ?',
-      [episode.project_id]
+  // 角色表写入 + 分镜改名传播放同一事务：传播中途异常整体回滚，不留「角色已改名、分镜引用只改一半」
+  const writeResult = transaction(() => {
+    const wr = replaceEpisodeCharacters(
+      req.params.id,
+      episode?.project_id || null,
+      characters,
+      { source, mergeStrategy }
     )
-      .filter((m) => (masterDescBefore.get(m.id) ?? null) !== (m.description || '')
-        || !String(m.name_en || '').trim() || !String(m.description_en || '').trim())
-      .map((m) => m.id)
-    if (changedIds.length) await ensureCharactersEnglish(episode.project_id, changedIds)
-  }
+    // 资产页改角色名（source='edit'）与主档改名的下游一致：按稳定 project_character_id 配对前后名字同步分镜引用。
+    if (prevMasterName.size) {
+      for (const row of query('SELECT project_character_id, name FROM characters WHERE episode_id = ? AND project_character_id IS NOT NULL', [epNumForCharRename])) {
+        const oldName = prevMasterName.get(Number(row.project_character_id))
+        if (oldName && row.name && row.name !== oldName) {
+          propagateAssetRename(epNumForCharRename, { kind: 'character', assetId: Number(row.project_character_id), oldName, newName: row.name })
+        }
+      }
+    }
+    // 主档名变化跨集补齐：对保存前后绑定过该主档的所有集按主档 ID 传播分镜引用（同主档 PUT 口径，幂等）。
+    if (projectIdForRename && prevProjectMasterNames.size) {
+      for (const row of query('SELECT id, name FROM project_characters WHERE project_id = ?', [projectIdForRename])) {
+        const mid = Number(row.id)
+        const oldName = prevProjectMasterNames.get(mid)
+        if (!oldName || !row.name || row.name === oldName) continue
+        const epIds = new Set(prevBoundEpByMaster.get(mid) || [])
+        for (const r of query('SELECT DISTINCT episode_id FROM characters WHERE project_character_id = ?', [mid])) epIds.add(Number(r.episode_id))
+        for (const eid of epIds) {
+          propagateAssetRename(eid, { kind: 'character', assetId: mid, oldName, newName: row.name })
+        }
+      }
+    }
+    return wr
+  })
+  // 提交后英文补译/告警/旧文件收尾为非致命项：补译内部 LLM 失败已自消化，此处再兜 DB 写异常（只记 warn 仍返回已提交结果）
+  try {
+    // 批量保存显式改写/清空角色形象与音色时，被替换且无其它引用的旧文件在事务外回收（旧图已入版本带者受引用保护保留）
+    if (writeResult?.staleFiles?.length) {
+      removeLocalUploads(filterUnreferencedUploadUrls(writeResult.staleFiles))
+    }
+    // 抽取保存且闸门纠正了 IP 角色外观：事务外按正确中文补齐英文外观（出片消费英文）
+    if (episode?.project_id && source === 'extract') {
+      await ensureCharactersEnglish(episode.project_id, writeResult?.pendingEnglish || [])
+    }
+    // 编辑保存：中文是唯一事实源，英文一律按当前中文重建（同中文命中翻译缓存，零重复扣费）
+    if (episode?.project_id && masterDescBefore) {
+      const changedIds = query(
+        'SELECT id, description, name_en, description_en FROM project_characters WHERE project_id = ?',
+        [episode.project_id]
+      )
+        .filter((m) => (masterDescBefore.get(m.id) ?? null) !== (m.description || '')
+          || !String(m.name_en || '').trim() || !String(m.description_en || '').trim())
+        .map((m) => m.id)
+      if (changedIds.length) await ensureCharactersEnglish(episode.project_id, changedIds)
+    }
 
-  resolveClearedAssetDescAlerts({ items: guardItems, issues: descGuardIssues, episodeId: Number(req.params.id) })
+    resolveClearedAssetDescAlerts({ items: guardItems, issues: descGuardIssues, episodeId: Number(req.params.id) })
+  } catch (postErr) {
+    console.warn('[/characters] 保存后英文补译/告警收尾失败（角色已提交落库，仍正常返回）:', postErr.message)
+  }
   const result = mergeMasterIntoEpisodeCharacters(
     query('SELECT * FROM characters WHERE episode_id = ? ORDER BY id', [req.params.id])
   )
-  res.json(result)
+  return res.json(result)
+  } catch (e) {
+    console.error('[/characters] 保存失败:', e)
+    return res.status(e.status || 500).json({ error: e.message || '保存角色失败' })
+  }
 })
 
 router.post('/:id/props', async (req, res) => {
+  // 外层兜底 try/catch：Express 4 不接 async rejected promise，核心写库异常必须转 JSON 响应
+  try {
   const { props = [], source = 'edit', allowEmpty = false, removedNames = [] } = req.body
   // allowEmpty 仅信任人工编辑入口（前端资产页删光最后一个道具是合法状态），
   // 口径同 scenes(:738)：抽取等自动化来源仍拒绝空列表，防误清空。
@@ -1369,7 +1558,8 @@ router.post('/:id/props', async (req, res) => {
     name: p?.name || '',
     fields: [
       { label: 'description', value: p?.description || '', lang: 'zh' },
-      { label: 'description_en', value: p?.descriptionEn ?? p?.description_en ?? '', lang: 'en' },
+      // 与保存语义同口：编辑保存忽略载荷英文并按旧英文/新中文重译，只对 extract 载荷校验英文。
+      ...(source === 'extract' ? [{ label: 'description_en', value: p?.descriptionEn ?? p?.description_en ?? '', lang: 'en' }] : []),
       ...collectPropStateFields(p?.name),
     ],
   }))
@@ -1384,21 +1574,81 @@ router.post('/:id/props', async (req, res) => {
   // 提取路径的风险预检/快照在 assetPipeline.persistAssets（/generate/assets）统一做；
   // 本路由只服务资产页手工保存（source='extract' 的历史 guard 入口已删，2026-10-25）。
   // 重建走与提取共用的唯一实现（isExtract 分支承载两侧各自既有的字段语义）。
-  rebuildEpisodeProps(episodeId, props, { isExtract: source === 'extract' })
+  // 道具整表重建后 id 全变，不能用新 id 反推旧引用。前端详情保存是原地改 target.name、保留旧 p.id 提交，
+  // 新建项用 makeLocalId()（Date.now()*1000 量级）不会撞上库内自增旧 id——按提交里的旧 p.id 精确配对改名。
+  const prevPropRows = query('SELECT id, name, image_url FROM props WHERE episode_id = ?', [episodeId])
+  const prevPropNameById = new Map(prevPropRows.map((r) => [Number(r.id), String(r.name)]))
+  const propRenames = []
+  const seenRenameOld = new Set()
+  for (const p of Array.isArray(props) ? props : []) {
+    if (!p || typeof p !== 'object') continue
+    const prevName = prevPropNameById.get(Number(p.id))
+    const nextName = String(p.name || '').trim()
+    if (prevName && nextName && prevName !== nextName && !seenRenameOld.has(prevName)) {
+      seenRenameOld.add(prevName)
+      propRenames.push({ oldName: prevName, newName: nextName })
+    }
+  }
+  // 人工编辑保存同批道具名唯一预检：撞名改名会让两个不同道具同名，传播时名字引用合并丢失。
+  if (source !== 'extract') {
+    const seenPropNames = new Set()
+    for (const p of Array.isArray(props) ? props : []) {
+      const nm = String(typeof p === 'string' ? p : (p?.name || '')).trim()
+      if (!nm) continue
+      if (seenPropNames.has(nm)) {
+        return res.status(409).json({ code: 'DUPLICATE_PROP_NAME', error: `本集道具名称重复：「${nm}」。同一集内道具名称需唯一，请先改名或合并后再保存` })
+      }
+      seenPropNames.add(nm)
+    }
+  }
 
-  // 删除联动（2026-10-29）：前端删道具时显式带上被删名字，同步清掉分镜里的引用，
-  // 否则残留引用会让出片在校验阶段 422（「引用的资产不存在」）。改名不走这里
-  // （改名仍由 propagateAssetRename 按 ID 联动）——差集推断会把改名误判成删除。
-  if (Array.isArray(removedNames) && removedNames.length) propagatePropDelete(episodeId, removedNames)
+  // 先重建道具表，再「单遍同时」传播改名（A→B、B→C 或互换改名不能顺序单改两次，否则会二次串名），
+  // 最后处理显式删除（只信 removedNames）；三者包在同一事务，中途异常整体回滚不留半改名状态。
+  transaction(() => {
+    rebuildEpisodeProps(episodeId, props, { isExtract: source === 'extract' })
+    if (propRenames.length) propagatePropRenameMap(episodeId, propRenames)
+    if (Array.isArray(removedNames) && removedNames.length) propagatePropDelete(episodeId, removedNames)
+  })
 
-  // 英文名/英文描述为空且中文非空的道具，按中文补译（同中文命中缓存，不重复扣费）
-  await ensurePropsEnglish(episodeId)
-  resolveClearedAssetDescAlerts({ items: guardItems, issues: descGuardIssues, episodeId })
+  // 提交后收尾（英文补译/告警/历史与文件清理）为非致命项：任何异常只记 warn，仍返回已提交结果
+  try {
+    // 英文名/英文描述为空且中文非空的道具，按中文补译（同中文命中缓存，不重复扣费）
+    await ensurePropsEnglish(episodeId)
+    resolveClearedAssetDescAlerts({ items: guardItems, issues: descGuardIssues, episodeId })
+    // 删道具后的版本带与文件闭环：存活/改名道具的历史已在 rebuildEpisodeProps 内重挂到新 id，
+    // 仍挂在旧道具 id 下的历史行只属于已删除道具（此前删道具后历史行永久孤儿、图不回收）。
+    // 文件清理统一走引用过滤：仍被新道具行或其它记录引用的共享文件不会被删。
+    const prevPropIds = prevPropRows.map((r) => Number(r.id))
+    const removedFileCandidates = prevPropRows.map((r) => r.image_url).filter(Boolean)
+    if (prevPropIds.length) {
+      const ph = prevPropIds.map(() => '?').join(',')
+      for (const h of query(
+        `SELECT image_url AS u FROM asset_image_history WHERE asset_type = 'prop' AND asset_id IN (${ph})`,
+        prevPropIds
+      )) {
+        if (h.u) removedFileCandidates.push(h.u)
+      }
+      execute(`DELETE FROM asset_image_history WHERE asset_type = 'prop' AND asset_id IN (${ph})`, prevPropIds)
+    }
+    try {
+      if (removedFileCandidates.length) removeLocalUploads(filterUnreferencedUploadUrls(removedFileCandidates))
+    } catch (e) {
+      console.warn('[props] 删除道具文件回收失败（不回滚已保存数据）:', e.message)
+    }
+  } catch (postErr) {
+    console.warn('[/props] 保存后补译/收尾清理失败（道具已提交落库，仍正常返回）:', postErr.message)
+  }
   const result = query('SELECT * FROM props WHERE episode_id = ? ORDER BY id', [episodeId])
-  res.json(result)
+  return res.json(result)
+  } catch (e) {
+    console.error('[/props] 保存失败:', e)
+    return res.status(e.status || 500).json({ error: e.message || '保存道具失败' })
+  }
 })
 
 router.post('/:id/scenes', async (req, res) => {
+  // 外层兜底 try/catch：Express 4 不接 async rejected promise，核心写库异常必须转 JSON 响应
+  try {
   const { scenes = [], source = 'edit', allowEmpty = false } = req.body
   if (!Array.isArray(scenes) || (scenes.length === 0 && !(source === 'edit' && allowEmpty === true))) {
     return res.status(400).json({ error: '场景列表不能为空，已拒绝保存以保护现有数据' })
@@ -1411,7 +1661,8 @@ router.post('/:id/scenes', async (req, res) => {
     name: s?.name || s?.title || '',
     fields: [
       { label: 'summary', value: s?.description ?? s?.summary ?? '', lang: 'zh' },
-      { label: 'summary_en', value: s?.summaryEn ?? s?.summary_en ?? '', lang: 'en' },
+      // 编辑保存忽略载荷英文并按旧英文/新中文重译，只对 extract 载荷校验英文（同角色/道具口径）。
+      ...(source === 'extract' ? [{ label: 'summary_en', value: s?.summaryEn ?? s?.summary_en ?? '', lang: 'en' }] : []),
     ],
   }))
   const descGuardIssues = guardAssetBatch({
@@ -1432,11 +1683,25 @@ router.post('/:id/scenes', async (req, res) => {
     if (scene.title !== undefined) scene.title = normalizedName
   }
 
+  // 同集场景标题必须唯一：scenes 无 (episode_id,title) 唯一约束兜底，改名撞名或同批提交两个同名场景
+  // 会落出两条同名场景资产，令 shots.scene_assets 与提示词主体指代歧义。事务前整批预检，重名 409 零写库。
+  const seenSceneTitles = new Set()
+  for (let i = 0; i < scenes.length; i++) {
+    const title = String(scenes[i]?.name || scenes[i]?.title || `场景${i + 1}`).trim()
+    if (!title) continue
+    if (seenSceneTitles.has(title)) {
+      return res.status(409).json({ code: 'DUPLICATE_SCENE_NAME', error: `本集场景名称重复：「${title}」。同一集内场景名称需唯一，请先改名或合并后再保存` })
+    }
+    seenSceneTitles.add(title)
+  }
+
   // 提取路径的风险预检/快照在 assetPipeline.persistAssets（/generate/assets）统一做；
   // 本路由只服务资产页手工保存（source='extract' 的历史 guard 入口已删，2026-10-25）。
   // 场景重建与提取侧刻意不同：编辑按 id 就地更新（保住场景行 id、改名联动分镜名字数组），
   // 提取整表重删重插 + 引用重挂（LLM 输出无 id）——两套策略各有其因，不合并。
 
+  // 删场景/锚点后的文件回收候选（事务提交后统一做引用过滤删除，失败不回滚数据）
+  const removedFileCandidates = []
   transaction(() => {
     // 旧值兜底源必须取全要兜底的列（2026-10-24）：此前漏 air_medium/time_of_day，
     // 下方 `old?.air_medium` 恒 undefined，重提取时介质/时段旧值会被静默清空。
@@ -1528,12 +1793,34 @@ router.post('/:id/scenes', async (req, res) => {
       if (target) {
         seenOldIds.add(target.id)
         if (target.scene_number !== i + 1 || target.title !== name || (target.summary || '') !== finalSummary) contentChanged++
-        // 图片换了才清母版 b/l/d，仍保留九宫格 gm；只改描述保留快照以判定图过时。
-        const imgChanged = String(imgUrl || '').split('?')[0] !== String(target.image_url || '').split('?')[0]
-        const genContext = imgChanged ? sceneContextAfterMasterReplacement(target.gen_context) : (target.gen_context || '')
+        // 键未提交 ≠ 清空：部分载荷只传 id/name/description 时不把未带的 summary 与参考图抹成空串；
+        // 显式提交 '' 仍按清空处理（原有表单语义不变）。imgChanged/gen_context 以最终图地址计算。
+        const finalSummaryVal = (s.description !== undefined || s.summary !== undefined) ? finalSummary : String(target.summary || '')
+        const finalImgUrl = (s.image_url !== undefined || s.imageUrl !== undefined) ? imgUrl : String(target.image_url || '')
+        const imgChanged = String(finalImgUrl || '').split('?')[0] !== String(target.image_url || '').split('?')[0]
+        const genContext = imgChanged ? '' : (target.gen_context || '')
+        // 手工换图（素材库换封面等）同步进版本带：旧图未入过历史先补 initial、新图补一行，
+        // 否则换图后旧图不可回退、新图也不在当前版本带里（is_current 无对应行）。
+        if (imgChanged) {
+          const normHistUrl = (u) => String(u || '').split('?')[0]
+          const prevImgBare = normHistUrl(target.image_url)
+          const nextImgBare = normHistUrl(imgUrl)
+          const histRows = query("SELECT image_url FROM asset_image_history WHERE asset_type = 'scene' AND asset_id = ?", [target.id])
+          if (prevImgBare && !histRows.some((h) => normHistUrl(h.image_url) === prevImgBare)) {
+            execute("INSERT INTO asset_image_history (asset_type, asset_id, image_url, description, source, instruction) VALUES ('scene', ?, ?, ?, 'initial', '历史版本')",
+              [target.id, prevImgBare, target.summary || ''])
+          }
+          if (nextImgBare && !histRows.some((h) => normHistUrl(h.image_url) === nextImgBare)) {
+            execute("INSERT INTO asset_image_history (asset_type, asset_id, image_url, description, source, instruction) VALUES ('scene', ?, ?, ?, 'upload', '替换封面')",
+              [target.id, nextImgBare, finalSummaryVal || ''])
+          }
+        }
         execute(
           'UPDATE scenes SET scene_number = ?, title = ?, summary = ?, image_url = ?, prop_names = ?, title_en = ?, summary_en = ?, lighting_en = ?, location = ?, space_type = ?, space_evidence = ?, air_medium = ?, time_of_day = ?, air_medium_en = ?, time_of_day_en = ?, gen_context = ? WHERE id = ?',
-          [i + 1, name, finalSummary, imgUrl, JSON.stringify(propNames), finalTitleEn, finalSummaryEn, finalLightingEn, finalLocation, finalSpaceType, finalSpaceEvidence, finalAirMedium, finalTimeOfDay, finalAirMediumEn, finalTimeOfDayEn, genContext, target.id]
+          [i + 1, name, finalSummaryVal, finalImgUrl, JSON.stringify(propNames),
+            (s.description === undefined && s.summary === undefined && target.title === name) ? String(target.title_en || '') : finalTitleEn,
+            (s.description === undefined && s.summary === undefined) ? String(target.summary_en || '') : finalSummaryEn,
+            finalLightingEn, finalLocation, finalSpaceType, finalSpaceEvidence, finalAirMedium, finalTimeOfDay, finalAirMediumEn, finalTimeOfDayEn, genContext, target.id]
         )
         // L3③-c 场景改名传播：title 变化时按场景行 id 同步 shots 名字数组
         if (String(target.title || '') !== String(name || '')) {
@@ -1551,17 +1838,39 @@ router.post('/:id/scenes', async (req, res) => {
     }
 
     const deletedRows = oldRowsTx.filter((r) => !seenOldIds.has(r.id))
-    for (const r of deletedRows) execute('DELETE FROM scenes WHERE id = ?', [r.id])
+    for (const r of deletedRows) {
+      execute('DELETE FROM scenes WHERE id = ?', [r.id])
+      if (r.image_url) removedFileCandidates.push(r.image_url)
+    }
+    // 被删场景的图片历史行与旧图一并清理（存活场景 id 保持不变、历史不受影响）；
+    // 此前删场景后历史行永久孤儿、文件无人回收（与删道具/删集同口径）。
+    if (deletedRows.length) {
+      const delIds = deletedRows.map((r) => Number(r.id))
+      const ph = delIds.map(() => '?').join(',')
+      for (const h of query(
+        `SELECT image_url AS u FROM asset_image_history WHERE asset_type = 'scene' AND asset_id IN (${ph})`,
+        delIds
+      )) {
+        if (h.u) removedFileCandidates.push(h.u)
+      }
+      execute(`DELETE FROM asset_image_history WHERE asset_type = 'scene' AND asset_id IN (${ph})`, delIds)
+    }
 
     execute('DELETE FROM scene_analysis WHERE episode_id = ? AND scene_id NOT IN (SELECT id FROM scenes WHERE episode_id = ?)', [episodeId, episodeId])
     const deadSpatial = query(
-      `SELECT anchor_key FROM scene_anchors WHERE episode_id = ? AND anchor_type = 'spatial' AND scene_id NOT IN (SELECT id FROM scenes WHERE episode_id = ?)`,
+      `SELECT anchor_key, image_url FROM scene_anchors WHERE episode_id = ? AND anchor_type = 'spatial' AND scene_id NOT IN (SELECT id FROM scenes WHERE episode_id = ?)`,
       [episodeId, episodeId]
     )
     for (const row of deadSpatial) {
+      if (row.image_url) removedFileCandidates.push(row.image_url)
       execute(`UPDATE spatial_group_review SET status = 'pending', baseline_image_url = '', updated_at = CURRENT_TIMESTAMP WHERE episode_id = ? AND spatial_group = ?`, [episodeId, row.anchor_key])
       execute(`DELETE FROM scene_anchors WHERE episode_id = ? AND anchor_type = 'spatial' AND anchor_key = ?`, [episodeId, row.anchor_key])
     }
+    const deadSceneAnchors = query(
+      `SELECT image_url FROM scene_anchors WHERE episode_id = ? AND anchor_type = 'scene' AND scene_id NOT IN (SELECT id FROM scenes WHERE episode_id = ?)`,
+      [episodeId, episodeId]
+    )
+    for (const row of deadSceneAnchors) if (row.image_url) removedFileCandidates.push(row.image_url)
     execute(`DELETE FROM scene_anchors WHERE episode_id = ? AND anchor_type = 'scene' AND scene_id NOT IN (SELECT id FROM scenes WHERE episode_id = ?)`, [episodeId, episodeId])
 
     restoreAssetStates(stateSnapshot)
@@ -1576,13 +1885,28 @@ router.post('/:id/scenes', async (req, res) => {
     }
   })
 
-  // 英文名/英文摘要为空且中文摘要非空的场景，按中文补译（同中文命中缓存，不重复扣费）
-  await ensureScenesEnglish(episodeId)
-  resolveClearedAssetDescAlerts({ items: guardItems, issues: descGuardIssues, episodeId })
+  // 提交后收尾（英文补译/告警/文件回收）为非致命项：任何异常只记 warn，仍返回已提交结果
+  try {
+    // 英文名/英文摘要为空且中文摘要非空的场景，按中文补译（同中文命中缓存，不重复扣费）
+    await ensureScenesEnglish(episodeId)
+    resolveClearedAssetDescAlerts({ items: guardItems, issues: descGuardIssues, episodeId })
+    // 删场景/失效锚点后的文件回收（引用过滤保护仍被其它记录引用的共享文件）
+    try {
+      if (removedFileCandidates.length) removeLocalUploads(filterUnreferencedUploadUrls(removedFileCandidates))
+    } catch (e) {
+      console.warn('[scenes] 删除场景文件回收失败（不回滚已保存数据）:', e.message)
+    }
+  } catch (postErr) {
+    console.warn('[/scenes] 保存后补译/收尾清理失败（场景已提交落库，仍正常返回）:', postErr.message)
+  }
 
   const result = query('SELECT * FROM scenes WHERE episode_id = ? ORDER BY scene_number', [episodeId])
 
-  res.json(result)
+  return res.json(result)
+  } catch (e) {
+    console.error('[/scenes] 保存失败:', e)
+    return res.status(e.status || 500).json({ error: e.message || '保存场景失败' })
+  }
 })
 
 router.post('/:id/extract-info', (req, res) => {
@@ -1648,6 +1972,10 @@ export function saveStoryboardDocument(episodeId, { storyboardScenes: incomingSt
   if (!Array.isArray(storyboardScenes) || storyboardScenes.length === 0) {
     return { error: true, status: 400, body: { error: 'storyboardScenes 不能为空' } }
   }
+  // 草稿与确认分流：只有未确认草稿走前置校验兜底（保证 JSON 列合法、时长为正数、草稿能落库可编辑）；
+  // wantsConfirmed 路径的所有硬校验与 422 行为一字不动。
+  const wantsConfirmed = storyboard_confirmed === true || storyboard_confirmed === 1 || storyboard_confirmed === '1' || storyboard_confirmed === 'true'
+  const draftWarnings = []
 
   const episode = queryOne('SELECT id, script_content FROM episodes WHERE id = ?', [episodeId])
   if (!episode) return { error: true, status: 404, body: { error: '集不存在' } }
@@ -1666,7 +1994,27 @@ export function saveStoryboardDocument(episodeId, { storyboardScenes: incomingSt
   for (const [sceneIndex, scene] of storyboardScenes.entries()) {
     const previousScene = previousStateScenes.find((row) => row.id === scene.id) || previousStateScenes.find((row) => row.scene_number === sceneIndex + 1)
     try {
-      const bound = prepareLocationRefs(scene.locationRefs ?? scene.location_refs_json, previousScene?.location_refs_json, stateAssets)
+      let bound
+      try {
+        bound = prepareLocationRefs(scene.locationRefs ?? scene.location_refs_json, previousScene?.location_refs_json, stateAssets)
+      } catch (e) {
+        // 草稿一定能落库：位置引用校验失败（中文标签过期/结构非法）时不阻断草稿保存，
+        // 保留原有场级位置引用并写草稿告警；确认态与已锁定镜冲突（409）仍走原硬门。
+        if (wantsConfirmed || e.status === 409) throw e
+        let fallbackBound = { refs: [], json: '', warnings: [] }
+        if (previousScene?.location_refs_json) {
+          try {
+            const prevBound = prepareLocationRefs(previousScene.location_refs_json, previousScene.location_refs_json, stateAssets)
+            fallbackBound = { refs: prevBound.refs, json: prevBound.json, warnings: [] }
+          } catch { /* 旧引用也不合法时退回空目录 */ }
+        }
+        bound = fallbackBound
+        draftWarnings.push({
+          code: e.code || 'STORYBOARD_LOCATION_REFS_INVALID',
+          sceneNumber: sceneIndex + 1,
+          message: `场 ${sceneIndex + 1} 位置引用未通过校验（草稿已保留原有位置引用，确认分镜前请核对）：${e.message}`,
+        })
+      }
       for (const lockedShot of previousShots.filter((row) => row.storyboard_scene_id === previousScene?.id && row.locked)) {
         if (JSON.stringify(locationRefsForShot(lockedShot, previousScene.location_refs_json)) !== JSON.stringify(locationRefsForShot(lockedShot, bound.refs))) {
           throw Object.assign(new Error(`位置引用变更会影响已锁定的镜 ${lockedShot.shot_number}，请先解锁后修改`), { status: 409 })
@@ -1687,13 +2035,22 @@ export function saveStoryboardDocument(episodeId, { storyboardScenes: incomingSt
       previous ||= (desc && pool().find((row) => String(row.description || '').trim() === desc)) || pool()[0]
       if (previous) { previousByInput.set(shot, previous); claimed.add(previous.id) }
       try { Object.assign(shot, prepareShotStateInput(shot, previous || {}, { assets: stateAssets, locationRefs: scene.locationRefs })) }
-      catch (e) { return { error: true, status: e.status || 422, body: { error: `镜 ${shot.shotNumber}：${e.message}`, code: e.code, issues: e.issues } } }
+      catch (e) {
+        if (wantsConfirmed) return { error: true, status: e.status || 422, body: { error: `镜 ${shot.shotNumber}：${e.message}`, code: e.code, issues: e.issues } }
+        // 草稿状态结构准备失败：不写半截坏结构，三组别名全置 ''（persistShotStateFields 写空列、保留文本列），确认前再修。
+        for (const key of ['initialState', 'initialStateJson', 'initial_state_json']) shot[key] = ''
+        for (const key of ['finalState', 'finalStateJson', 'final_state_json']) shot[key] = ''
+        draftWarnings.push({ code: e.code || 'SHOT_STATE_INVALID', shotNumber: shot.shotNumber,
+          message: `镜 ${shot.shotNumber} 状态结构未通过准备校验（草稿已保留文本并暂存空状态列，确认分镜前请核对）：${e.message}` })
+      }
       for (const [camel, column] of semanticFields) {
         const raw = shot[camel] !== undefined ? shot[camel] : shot[column]
         if (raw === undefined && previous) shot[camel] = semanticResponseValue(previous[column])
         else if (raw !== undefined) shot[camel] = raw
         if (parseSemanticArray(shot[camel]).status === 'invalid') {
-          return { error: true, status: 422, body: { error: `镜 ${shot.shotNumber} 的 ${camel} 必须是数组或有效的 JSON 数组`, code: 'SCRIPT_SEMANTICS_JSON_INVALID' } }
+          if (wantsConfirmed) return { error: true, status: 422, body: { error: `镜 ${shot.shotNumber} 的 ${camel} 必须是数组或有效的 JSON 数组`, code: 'SCRIPT_SEMANTICS_JSON_INVALID' } }
+          shot[camel] = []
+          draftWarnings.push({ code: 'SCRIPT_SEMANTICS_JSON_INVALID', shotNumber: shot.shotNumber, message: `镜 ${shot.shotNumber} 的 ${camel} 不是有效数组，草稿已暂置为空数组，请核对后确认` })
         }
       }
       if (shot.scriptBeatIds === undefined && previous) {
@@ -1704,12 +2061,51 @@ export function saveStoryboardDocument(episodeId, { storyboardScenes: incomingSt
         }
       }
       if (shot.scriptBeatIds !== undefined && parseSemanticArray(shot.scriptBeatIds).status !== 'valid') {
-        return { error: true, status: 422, body: { error: `镜 ${shot.shotNumber} 的 scriptBeatIds 必须是数组`, code: 'SCRIPT_SEMANTICS_JSON_INVALID' } }
+        if (wantsConfirmed) return { error: true, status: 422, body: { error: `镜 ${shot.shotNumber} 的 scriptBeatIds 必须是数组`, code: 'SCRIPT_SEMANTICS_JSON_INVALID' } }
+        shot.scriptBeatIds = []
+        draftWarnings.push({ code: 'SCRIPT_SEMANTICS_JSON_INVALID', shotNumber: shot.shotNumber, message: `镜 ${shot.shotNumber} 的 scriptBeatIds 不是有效数组，草稿已暂置为空数组，请核对后确认` })
       }
       if (shot.scriptBeatIds !== undefined) shot.scriptBeatIds = parseSemanticArray(shot.scriptBeatIds).entries
       if (shot.timingPlan === undefined && shot.timing_plan_json === undefined && previous) shot.timingPlan = timingPlanValue(previous.timing_plan_json)
+      // 草稿 dialogue 预清洗：坏 JSON 绝不写库（GET/编译会 JSON.parse 崩），回退旧合法台词或 '[]'，保证 legacy scheduleDialogue 可执行。
+      if (!wantsConfirmed && shot.dialogue !== undefined && parseDialogueDetailed(shot.dialogue).error) {
+        const previousUsable = previous?.dialogue !== undefined && !parseDialogueDetailed(previous.dialogue).error
+        shot.dialogue = previousUsable ? previous.dialogue : '[]'
+        draftWarnings.push({ code: 'DIALOGUE_JSON_INVALID', shotNumber: shot.shotNumber, message: `镜 ${shot.shotNumber} 台词 JSON 无法解析，草稿已暂用${previousUsable ? '原有台词' : '空台词数组'}，请核对后确认` })
+      }
       try { Object.assign(shot, applyShotTimingPlan(shot)) } catch (e) {
-        return { error: true, status: 422, body: { error: e.message, code: e.code } }
+        if (wantsConfirmed) return { error: true, status: 422, body: { error: e.message, code: e.code } }
+        if (e?.code === 'TIMING_PLAN_INVALID') {
+          // 先尝试重绑 source 快照（改了 actionNote/dialogue 但未重绑时最常见）；仍非法则清空坏时间计划回 legacy 模式。
+          let recovered = false
+          try {
+            const basePlan = timingPlanValue(shot.timingPlan ?? shot.timing_plan_json)
+            if (basePlan) {
+              const rebound = bindDirectorTiming(shot, basePlan)
+              Object.assign(shot, applyShotTimingPlan({ ...shot, timingPlan: rebound }))
+              recovered = true
+            }
+          } catch { recovered = false }
+          if (!recovered) {
+            shot.timingPlan = null
+            shot.timing_plan_json = ''
+          }
+          draftWarnings.push({ code: 'TIMING_PLAN_INVALID', shotNumber: shot.shotNumber,
+            message: `镜 ${shot.shotNumber} 时间计划未通过校验（${recovered ? '已重绑当前内容快照' : '草稿已暂退回无时间计划模式'}），确认分镜前请核对` })
+        } else if (e?.code === 'TIMING_PLAN_CONFLICT') {
+          try { Object.assign(shot, applyShotTimingPlan(shot, { checkDerived: false })) } catch { /* 下方面时长底线兜底 */ }
+          draftWarnings.push({ code: 'TIMING_PLAN_CONFLICT', shotNumber: shot.shotNumber, message: `镜 ${shot.shotNumber} 提交时长/台词时间与时间计划不一致，草稿已按时间计划对齐，确认分镜前请核对` })
+        } else {
+          if (!wantsConfirmed) {
+            shot.timingPlan = null
+            shot.timing_plan_json = ''
+            draftWarnings.push({ code: e?.code || 'TIMING_PLAN_INVALID', shotNumber: shot.shotNumber, message: `镜 ${shot.shotNumber} 时间计划校验异常，草稿已暂退回无时间计划模式` })
+          }
+        }
+      }
+      if (!wantsConfirmed && (!Number.isFinite(Number(shot.duration)) || Number(shot.duration) <= 0)) {
+        shot.duration = Number(previous?.duration) || Number(config.storyboard?.cutDurationMin) || 4
+        draftWarnings.push({ code: 'DURATION_INVALID', shotNumber: shot.shotNumber, message: `镜 ${shot.shotNumber} 时长非正数，草稿已暂用有效默认时长，请核对后确认` })
       }
       if (shot.dialogue !== undefined && !previous?.locked && !timingPlanValue(shot.timingPlan ?? shot.timing_plan_json)) {
         const parsed = parseDialogueDetailed(shot.dialogue)
@@ -1837,14 +2233,15 @@ export function saveStoryboardDocument(episodeId, { storyboardScenes: incomingSt
     }
   } catch (e) {
     console.warn('[storyboard-save] 剧本合同门检失败:', e.message)
-    return { error: true, status: 422, body: { error: `分镜语义校验失败：${e.message}`, code: 'STORYBOARD_CONTRACT_INVALID' } }
+    if (wantsConfirmed) return { error: true, status: 422, body: { error: `分镜语义校验失败：${e.message}`, code: 'STORYBOARD_CONTRACT_INVALID' } }
+    beatGateResult = { errors: [], warnings: [] }
+    draftWarnings.push({ code: 'STORYBOARD_CONTRACT_CHECK_FAILED', message: `草稿保存时剧本合同预检异常（未阻断草稿落库），确认分镜前请核对：${e.message}` })
   }
   const validation = {
     ok: effectiveImportResult.ok && coverageResult.errors.length === 0 && beatGateResult.errors.length === 0,
     errors: [...effectiveImportResult.errors, ...coverageResult.errors, ...beatGateResult.errors],
-    warnings: [...effectiveImportResult.warnings, ...coverageResult.warnings, ...beatGateResult.warnings],
+    warnings: [...effectiveImportResult.warnings, ...coverageResult.warnings, ...beatGateResult.warnings, ...draftWarnings],
   }
-  const wantsConfirmed = storyboard_confirmed === true || storyboard_confirmed === 1 || storyboard_confirmed === '1' || storyboard_confirmed === 'true'
   // 「红条只卡那一镜」（2026-11-23）：此前只要有任一镜 clear-conflict 就整集 422 拒绝确认，
   // 一条语义意见能卡死整本分镜。改为确认照常通过、只出提示：该镜的人工签字会在
   // persistStoryboardReviewProofs 里被拒（证明保持 clear-conflict），出片闸再单独拦它，
@@ -2064,8 +2461,8 @@ export function saveStoryboardDocument(episodeId, { storyboardScenes: incomingSt
           '',
           0,
           shot.shotType || shot.shot_type || '',
-          shot.startTime || shot.start_time || 0,
-          shot.endTime || shot.end_time || 0,
+          Math.round(Number(shot.startTime || shot.start_time || 0) * 1000) / 1000,
+          Math.round(Number(shot.endTime || shot.end_time || 0) * 1000) / 1000,
           shot.actionNote || shot.action_note || '',
           shot.soundEffects || shot.sound_effects || '',
           savedDialogue,
@@ -2165,12 +2562,26 @@ export function saveStoryboardDocument(episodeId, { storyboardScenes: incomingSt
         const transitionInValue = shot.transitionIn !== undefined || shot.transition_in !== undefined
           ? normalizeTransitionValue(shot.transitionIn ?? shot.transition_in) : ''
         const transitionOutValue = String(shot.transitionOut ?? shot.transition_out ?? '').trim()
+        // 主体可见范围声明（方案 A 第二刀）：未传（undefined）→ null，UPDATE 走 COALESCE 保库内旧值，
+        // 避免前端整本保存时把生成期落库的声明抹空；INSERT 新镜直接落值。
+        const visibleScopeValue = shot.visibleScope !== undefined || shot.visible_scope !== undefined
+          ? String(shot.visibleScope ?? shot.visible_scope ?? '').trim() : null
+        // 整本保存同口径：景别或画面文字被改写后，原样回传/未传的旧 visibleScope 声明已过期 → 清空。
+        const incomingShotType = String(shot.shotType || shot.shot_type || '')
+        const contentOrSizeEdited = shotId != null && priorShot && (
+          String(priorShot.shot_type || '') !== incomingShotType
+          || String(priorShot.description || '') !== String(shot.description || '')
+          || String(priorShot.action_note || '') !== String(shot.actionNote || shot.action_note || '')
+          || String(priorShot.final_frame || '') !== stripCjkParentheticals(String(shot.finalFrame || shot.final_frame || ''))
+        )
+        const scopeEchoedOrAbsent = visibleScopeValue == null || visibleScopeValue === String(priorShot?.visible_scope || '')
+        const visibleScopeUpdateValue = contentOrSizeEdited && scopeEchoedOrAbsent ? '' : visibleScopeValue
         if (shotId == null) {
           const r = execute(
-            `INSERT INTO shots (storyboard_scene_id, segment_id, shot_number, duration, description, characters, scene_assets, prop_assets, frame_url, video_url, video_generated, shot_type, start_time, end_time, action_note, sound_effects, dialogue, camera_movement, overall_soundscape, non_diegetic_music, final_frame, is_combat, camera_angle, purpose, goal, emotion_tone, emotion_anchor, shot_role, info_points, world_state_in, world_state_out, field_sources_json, character_ids_json, scene_ids_json, prop_ids_json, asset_states_json, script_span, final_state_json, action_intent_json, shot_fact_bindings_json, shot_relations_json, character_presence_json, human_voice, transition_in, transition_out)
+            `INSERT INTO shots (storyboard_scene_id, segment_id, shot_number, duration, description, characters, scene_assets, prop_assets, frame_url, video_url, video_generated, shot_type, start_time, end_time, action_note, sound_effects, dialogue, camera_movement, overall_soundscape, non_diegetic_music, final_frame, is_combat, camera_angle, purpose, goal, emotion_tone, emotion_anchor, shot_role, info_points, world_state_in, world_state_out, field_sources_json, character_ids_json, scene_ids_json, prop_ids_json, asset_states_json, script_span, final_state_json, action_intent_json, shot_fact_bindings_json, shot_relations_json, character_presence_json, visible_scope, human_voice, transition_in, transition_out)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             [sceneId, segIdForFlatShot[shi] ?? null, shotNumber, ...fields, camAngle || '', ...narrativeFields, fieldSourcesValue, ...assetIdsJson, propStatesResolved.json || '', scriptSpanValue, String(shot.finalStateJson ?? shot.final_state_json ?? ''), actionIntentValue,
-              semanticJson(shot.factBindings), semanticJson(shot.relations), semanticJson(shot.characterPresence), String(shot.humanVoice || shot.human_voice || ''), transitionInValue, transitionOutValue]
+              semanticJson(shot.factBindings), semanticJson(shot.relations), semanticJson(shot.characterPresence), visibleScopeValue || '', String(shot.humanVoice || shot.human_voice || ''), transitionInValue, transitionOutValue]
           )
           const newShotId = r.lastInsertRowid
           execute('UPDATE shots SET shot_uid = ? WHERE id = ?', [ensureShotUid(incomingShotUid), newShotId])
@@ -2202,9 +2613,9 @@ export function saveStoryboardDocument(episodeId, { storyboardScenes: incomingSt
           }
             withShotVersionSnapshot(shotId, episodeId, 'save_overwrite', 'save', () => {
               execute(
-                `UPDATE shots SET segment_id=?, duration=?, description=?, characters=?, scene_assets=?, prop_assets=?, frame_url=?, video_url=?, video_generated=?, shot_type=?, start_time=?, end_time=?, action_note=?, sound_effects=?, dialogue=?, camera_movement=?, overall_soundscape=COALESCE(NULLIF(?, ''), overall_soundscape), non_diegetic_music=COALESCE(?, non_diegetic_music), final_frame=?, is_combat=COALESCE(?, is_combat), camera_angle=COALESCE(?, camera_angle), purpose=COALESCE(?, purpose), goal=COALESCE(?, goal), emotion_tone=COALESCE(?, emotion_tone), emotion_anchor=COALESCE(?, emotion_anchor), shot_role=COALESCE(?, shot_role), info_points=COALESCE(?, info_points), world_state_in=COALESCE(?, world_state_in), world_state_out=COALESCE(?, world_state_out), blocking_plan=?, frame_url2=?, continuity_url=?, keyframe_url=COALESCE(NULLIF(?, ''), keyframe_url), field_sources_json=?, character_ids_json=?, scene_ids_json=?, prop_ids_json=?, asset_states_json=COALESCE(?, asset_states_json), script_span=COALESCE(NULLIF(?, ''), script_span), final_state_json=COALESCE(?, final_state_json), action_intent_json=COALESCE(NULLIF(?, ''), action_intent_json), shot_fact_bindings_json=COALESCE(?, shot_fact_bindings_json), shot_relations_json=COALESCE(?, shot_relations_json), character_presence_json=COALESCE(?, character_presence_json), human_voice=COALESCE(?, human_voice), transition_in=?, transition_out=? WHERE id=?`,
+                `UPDATE shots SET segment_id=?, duration=?, description=?, characters=?, scene_assets=?, prop_assets=?, frame_url=?, video_url=?, video_generated=?, shot_type=?, start_time=?, end_time=?, action_note=?, sound_effects=?, dialogue=?, camera_movement=?, overall_soundscape=COALESCE(NULLIF(?, ''), overall_soundscape), non_diegetic_music=COALESCE(?, non_diegetic_music), final_frame=?, is_combat=COALESCE(?, is_combat), camera_angle=COALESCE(?, camera_angle), purpose=COALESCE(?, purpose), goal=COALESCE(?, goal), emotion_tone=COALESCE(?, emotion_tone), emotion_anchor=COALESCE(?, emotion_anchor), shot_role=COALESCE(?, shot_role), info_points=COALESCE(?, info_points), world_state_in=COALESCE(?, world_state_in), world_state_out=COALESCE(?, world_state_out), blocking_plan=?, frame_url2=?, continuity_url=?, keyframe_url=COALESCE(NULLIF(?, ''), keyframe_url), field_sources_json=?, character_ids_json=?, scene_ids_json=?, prop_ids_json=?, asset_states_json=COALESCE(?, asset_states_json), script_span=COALESCE(NULLIF(?, ''), script_span), final_state_json=COALESCE(?, final_state_json), action_intent_json=COALESCE(NULLIF(?, ''), action_intent_json), shot_fact_bindings_json=COALESCE(?, shot_fact_bindings_json), shot_relations_json=COALESCE(?, shot_relations_json), character_presence_json=COALESCE(?, character_presence_json), visible_scope=COALESCE(?, visible_scope), human_voice=COALESCE(?, human_voice), transition_in=?, transition_out=? WHERE id=?`,
                 [segIdForFlatShot[shi] ?? null, ...fields, camAngle, ...narrativeFields, planValue, frameUrl2Value, continuityUrlValue, keyframeUrlValue, fieldSourcesValue, ...assetIdsJson, propStatesResolved.json, scriptSpanValue, shot.finalStateJson ?? shot.final_state_json ?? null, actionIntentValue,
-                  semanticJson(shot.factBindings), semanticJson(shot.relations), semanticJson(shot.characterPresence), shot.humanVoice || shot.human_voice || null, transitionInValue, transitionOutValue, shotId]
+                  semanticJson(shot.factBindings), semanticJson(shot.relations), semanticJson(shot.characterPresence), visibleScopeUpdateValue, shot.humanVoice || shot.human_voice || null, transitionInValue, transitionOutValue, shotId]
               )
               applyShotMetadataUpdate(shotId, shot)
               persistShotStateFields(shotId, shot, prevRow)
@@ -2233,6 +2644,10 @@ export function saveStoryboardDocument(episodeId, { storyboardScenes: incomingSt
       // W2 删除审计：剪枝镜的产出文件（分镜帧/成片/尾帧）随镜一并回收，不再孤儿化
       const prunedRow = queryOne('SELECT frame_url, frame_url2, video_url, continuity_url, keyframe_url FROM shots WHERE id = ?', [s.id])
       for (const u of Object.values(prunedRow || {})) if (u) trashCandidates.push(u)
+      // SHOT_TEXT 卡随 shot_id 外键级联删除，图片 URL 同样先入回收清单
+      for (const row of query('SELECT topview_url, shotcard_url FROM shot_text_cards WHERE shot_id = ?', [s.id])) {
+        for (const u of Object.values(row)) if (u) trashCandidates.push(u)
+      }
       execute('DELETE FROM shots WHERE id = ?', [s.id])
       prunedShotIds.push(s.id)
     }
@@ -2245,6 +2660,12 @@ export function saveStoryboardDocument(episodeId, { storyboardScenes: incomingSt
       if (keepSegmentIds.has(seg.id)) continue
       const hasKeptShot = queryOne('SELECT id FROM shots WHERE segment_id = ? LIMIT 1', [seg.id])
       if (hasKeptShot) continue
+      // 段级产出（成片/尾帧接力/故事板）与段内 SHOT_TEXT 卡随段删除，URL 先入回收清单
+      const segRow = queryOne('SELECT video_url, continuity_url, storyboard_sheet_url FROM segments WHERE id = ?', [seg.id])
+      for (const u of Object.values(segRow || {})) if (u) trashCandidates.push(u)
+      for (const row of query('SELECT topview_url, shotcard_url FROM shot_text_cards WHERE segment_id = ?', [seg.id])) {
+        for (const u of Object.values(row)) if (u) trashCandidates.push(u)
+      }
       execute('DELETE FROM segments WHERE id = ?', [seg.id])
       prunedSegmentIds.push(seg.id)
     }
@@ -2263,6 +2684,19 @@ export function saveStoryboardDocument(episodeId, { storyboardScenes: incomingSt
       const sceneRow = queryOne('SELECT grid_image_url FROM storyboard_scenes WHERE id = ?', [s])
       if (sceneRow?.grid_image_url) trashCandidates.push(sceneRow.grid_image_url)
       for (const row of query('SELECT frame_url, frame_url2, video_url, continuity_url, keyframe_url FROM shots WHERE storyboard_scene_id = ?', [s])) {
+        for (const u of Object.values(row)) if (u) trashCandidates.push(u)
+      }
+      // 场次级联删除的剧情分镜格 / 段产出 / 段内 SHOT_TEXT 卡文件同样入回收清单
+      for (const row of query('SELECT image_url FROM plot_deduction_grids WHERE storyboard_scene_id = ?', [s])) {
+        if (row.image_url) trashCandidates.push(row.image_url)
+      }
+      for (const row of query('SELECT video_url, continuity_url, storyboard_sheet_url FROM segments WHERE storyboard_scene_id = ?', [s])) {
+        for (const u of Object.values(row)) if (u) trashCandidates.push(u)
+      }
+      for (const row of query(
+        `SELECT t.topview_url, t.shotcard_url FROM shot_text_cards t JOIN shots sh ON sh.id = t.shot_id WHERE sh.storyboard_scene_id = ?`,
+        [s]
+      )) {
         for (const u of Object.values(row)) if (u) trashCandidates.push(u)
       }
       execute('DELETE FROM storyboard_scenes WHERE id = ?', [s])
@@ -2854,86 +3288,24 @@ router.post('/:id/storyboard/auto-fix', (req, res) => {
     console.warn('[auto-fix] 告警对账失败（不影响修复结果）:', e.message)
   }
 
-  // 3) 修复后全套重扫（performance + document，document 资产上下文与单镜编辑端点同口径）
-  //    重查所有行——拿到重排/回填/钳制后的最新值
-  const after = query(
-    `SELECT s.* FROM shots s JOIN storyboard_scenes ss ON ss.id = s.storyboard_scene_id
-      WHERE ss.episode_id = ? ORDER BY ss.scene_number, s.start_time, s.id`,
-    [episodeId]
-  )
-  const sceneMeta = new Map(scenes.map((s) => [s.id, s]))
-  const doc = { scenes: [] }
-  const byScene = new Map()
-  for (const s of after) {
-    const key = s.storyboard_scene_id
-    if (!byScene.has(key)) {
-      byScene.set(key, { sceneNumber: sceneMeta.get(key)?.scene_number, title: sceneMeta.get(key)?.title, shots: [] })
-      doc.scenes.push(byScene.get(key))
-    }
-    byScene.get(key).shots.push(s)
-  }
-  // R5 中英方位镜像需要 name↔name_en 映射（final_frame 角色名中英混用）；
-  // R8 资产↔画面对应需要完整资产清单（角色+场景+道具）与 ID→名字映射。
-  const perfContext = loadPerfContext(episodeId, {
-    // 护栏扫描异常留痕要落到本集告警（validator 内 recordAlert），故带上 episodeId。
-    episodeId,
-    scenes: query('SELECT title, image_url FROM scenes WHERE episode_id = ?', [episodeId]),
-    props: query('SELECT name, image_url FROM props WHERE episode_id = ?', [episodeId]),
-    // 段级校验（P2 段末定格 / P3 段级站位）：segment_id → blocking_plan
-    segmentBlocking: Object.fromEntries(
-      query('SELECT s.id, s.blocking_plan FROM segments s JOIN storyboard_scenes ss ON ss.id = s.storyboard_scene_id WHERE ss.episode_id = ?', [episodeId])
-        .map((r) => [String(r.id), r.blocking_plan || ''])
-    ),
-    assetNamesById: {
-      // character_ids_json 存的是 project_characters.id（项目级），不是 characters.id
-      // （集级副本）——与 compileShot.collectShot 的匹配字段保持一致，查错表会全量误报。
-      character: Object.fromEntries(query('SELECT id, name FROM project_characters').map((r) => [String(r.id), r.name])),
-      scene: Object.fromEntries(query('SELECT id, title AS name FROM scenes WHERE episode_id = ?', [episodeId]).map((r) => [String(r.id), r.name])),
-      prop: Object.fromEntries(query('SELECT id, name FROM props WHERE episode_id = ?', [episodeId]).map((r) => [String(r.id), r.name])),
-    },
-  })
-  const perfResult = validateStoryboardPerformance(doc, perfContext)
-  const docResult = validateStoryboardDocument(doc, {
-    characters: query('SELECT name, image_url FROM characters WHERE episode_id = ?', [episodeId]),
-    scenes: query('SELECT title, image_url FROM scenes WHERE episode_id = ?', [episodeId]),
-    props: query('SELECT name, image_url FROM props WHERE episode_id = ?', [episodeId]),
-    // 场景空间分组（场景名 → scene_analysis.spatial_group）：跨空间挂载判据的事实源，
-    // 必须与出片侧同源（generate-image.js → resolveSceneSpatialGroup 读本表本列）。
-    // 纯 SELECT：不调 ensureSceneAnalysis（async + 可能触发 LLM + 写库）。
-    // 不传时校验器跳过该检查并报 SCENE_GROUP_CONTEXT_MISSING（不静默）。
-    sceneGroups: loadSceneSpatialGroups(episodeId),
-    requireReferenceImages: true,
-  })
-
-  // 4) 按镜归组 + 回写 contract_issues_json（与 scan-contract 同口径）
-  const issueMap = new Map()
-  const absorb = (list, key) => {
-    for (const it of list) {
-      const num = String(it.shotNumber || '')
-      if (!issueMap.has(num)) issueMap.set(num, { errors: [], warnings: [] })
-      issueMap.get(num)[key].push({
-        code: it.code,
-        message: it.message,
-        ...(it.expected !== undefined ? { expected: it.expected } : {}),
-        ...(it.actual !== undefined ? { actual: it.actual } : {}),
-        ...(it.evidence ? { evidence: it.evidence } : {}),
-      })
-    }
-  }
-  // 锁定冻结自动改写，质量问题仍需可见。
-  absorb([...docResult.errors, ...perfResult.errors], 'errors')
-  absorb([...docResult.warnings, ...perfResult.warnings], 'warnings')
-  const scannedAt = new Date().toISOString()
+  // 3) 修复后重扫统一走唯一事实源 applyContractScan（与 scan-contract 完全同口径）：
+  //    旧实现另跑 doc+perf 双校验并直接覆盖 contract_issues_json 的 errors/warnings——漏掉
+  //    validateScriptBeatContract 的 confirmed 拍点违约硬错误（出片闸会读 contract_issues_json 硬拦）、
+  //    漏传 script 导致 SCRIPT_SPAN_NOT_IN_SCRIPT 不判、且丢语义复核黄条；跑完一键修复会把这些
+  //    未修好的硬错误从库里抹掉，直到下次手动扫描前出片闸读不到它们。单一入口消除分叉。
+  const scan = applyContractScan(episodeId)
+  const scannedAt = scan.scannedAt
   const afterInMissing = new Set()
-  for (const s of after) {
-    const num = String(s.shot_number)
-    const hit = issueMap.get(num) || { errors: [], warnings: [] }
-    execute('UPDATE shots SET contract_issues_json = ? WHERE id = ?', [
-      JSON.stringify({ ...(() => { try { return JSON.parse(s.contract_issues_json || '{}') } catch { return {} } })(), scannedAt, errors: hit.errors, warnings: hit.warnings }),
-      s.id,
-    ])
-    if (beforeInMissing.has(String(s.shot_number)) && hit.errors.some((e) => e.code === 'WORLD_STATE_IN_MISSING')) {
-      afterInMissing.add(String(s.shot_number))
+  for (const row of query(
+    `SELECT s.shot_number, s.contract_issues_json FROM shots s
+       JOIN storyboard_scenes ss ON ss.id = s.storyboard_scene_id WHERE ss.episode_id = ?`,
+    [episodeId]
+  )) {
+    if (!beforeInMissing.has(String(row.shot_number))) continue
+    let errs = []
+    try { errs = JSON.parse(row.contract_issues_json || '{}')?.errors || [] } catch { }
+    if (Array.isArray(errs) && errs.some((e) => e.code === 'WORLD_STATE_IN_MISSING')) {
+      afterInMissing.add(String(row.shot_number))
     }
   }
   // 接力补齐成功 = 修复前缺失、修复后不再报
@@ -2946,14 +3318,12 @@ router.post('/:id/storyboard/auto-fix', (req, res) => {
   // 5) remaining：全套错误中过滤（a）R 系启发式（b）预警（c）C 端不可自助的内部规则——
   //    只留用户真能自己处理的必修项，附人话提示（带具体资产名/字段名）。
   //    分类单一事实源 ai/contractUserView.js：此处 remaining 与扫描端点 userIssueCount 同口径。
-  //    可一键补救的类型附加 action 标记（数据驱动，前端按 action 渲染动作按钮）。
-  //   （2026-11-22 中英双轨退役：原 FIX_ACTIONS.resync-english-all 随英文重翻端点一并删除；
-  //     FINAL_FRAME_NOT_ENGLISH 的出片兜底 = 编译期现场翻译，不再需要批量重翻入口。）
+  const scanShotNumById = new Map((scan.shots || []).map((s) => [Number(s.id), String(s.shot_number || '')]))
   const remaining = []
   const seen = new Set()
-  for (const e of [...docResult.errors, ...perfResult.errors]) {
+  for (const e of (scan.result?.errors || [])) {
     if (!isUserActionable(e)) continue
-    const num = String(e.shotNumber || '')
+    const num = String(e.shotNumber || (e.shotId != null ? scanShotNumById.get(Number(e.shotId)) || '' : ''))
     const key = `${num}:${e.code}`
     if (seen.has(key)) continue
     seen.add(key)
@@ -2974,9 +3344,9 @@ router.post('/:id/storyboard/auto-fix', (req, res) => {
       episodeId,
       stage: 'storyboard',
       triggerType: 'auto-fix',
-      status: remaining.length ? 'issues' : 'pass',
-      errors: [...docResult.errors, ...perfResult.errors],
-      warnings: [...docResult.warnings, ...perfResult.warnings],
+      status: (scan.result?.errors?.length || 0) ? 'issues' : 'pass',
+      errors: scan.result?.errors || [],
+      warnings: scan.result?.warnings || [],
       outlineVersion: episodeMeta?.outline_version || 0,
       storyboardSource: episodeMeta?.storyboard_source || '',
     })
@@ -2985,6 +3355,150 @@ router.post('/:id/storyboard/auto-fix', (req, res) => {
   }
 
   res.json({ ok: true, fixed, remaining, timelineSkipped, scannedAt, quality: getQualitySummary(episodeId) })
+})
+
+// ── 开拍前小助手：批次快照 + 白名单自动修 + 一键精确撤回（2026-12-28）──────────────
+// 为什么不用单镜版本恢复接口：改时长/repack 会连带顺延后续多镜，只 restore 当前镜会把时轴
+// 再次弄乱。这里按「本次调整前」把全集合本集 shots 业务行与 segments.duration 存内存快照，
+// 撤回时按行精确还原并重算复检；同时撤回前再给每镜 forceSnapshotShot 进 shot_versions 表，
+// 即使服务重启内存快照失效，用户仍可在「历史版本」里找回任意一版（双保险）。
+const ASSIST_SNAPSHOT_TTL_MS = 30 * 60 * 1000
+const ASSIST_SNAPSHOT_MAX = 60
+const assistSnapshots = new Map()
+const ASSIST_UNDO_SKIP_COLS = new Set([
+  'id', 'version', 'edited_by', 'field_sources_json', 'created_at', 'updated_at',
+  'storyboard_scene_id', 'segment_id', 'shot_number', 'contract_issues_json',
+  'english_source_fp', 'goal_en_source_fp', 'blocking_en_source_fp', 'sound_en_source_fp',
+])
+
+function episodeShotsForAssist(episodeId) {
+  return query(
+    `SELECT s.* FROM shots s JOIN storyboard_scenes ss ON ss.id = s.storyboard_scene_id
+      WHERE ss.episode_id = ? ORDER BY ss.scene_number, s.start_time, s.id`,
+    [episodeId]
+  )
+}
+
+function saveAssistSnapshot(episodeId) {
+  const now = Date.now()
+  for (const [k, v] of assistSnapshots) {
+    if (now - v.createdAt > ASSIST_SNAPSHOT_TTL_MS) assistSnapshots.delete(k)
+  }
+  while (assistSnapshots.size >= ASSIST_SNAPSHOT_MAX) {
+    assistSnapshots.delete(assistSnapshots.keys().next().value)
+  }
+  const token = randomUUID()
+  const segs = query(
+    'SELECT id, duration FROM segments WHERE storyboard_scene_id IN (SELECT id FROM storyboard_scenes WHERE episode_id = ?)',
+    [episodeId]
+  ).map((r) => ({ id: r.id, duration: r.duration }))
+  assistSnapshots.set(token, { episodeId: Number(episodeId), shots: episodeShotsForAssist(episodeId), segments: segs, createdAt: now })
+  return token
+}
+
+router.post('/:id/storyboard/assist-snapshot', (req, res) => {
+  const episodeId = Number(req.params.id)
+  if (!episodeId || !queryOne('SELECT id FROM episodes WHERE id = ?', [episodeId])) return res.status(404).json({ error: '剧集不存在' })
+  const token = saveAssistSnapshot(episodeId)
+  res.json({ ok: true, token })
+})
+
+const ASSIST_AUTO_KEYS = new Set(['timeline', 'carry', 'dialogueTimes', 'dialogueOverlap', 'beatTimes', 'space', 'anchors'])
+
+router.post('/:id/storyboard/assist-auto-fix', (req, res) => {
+  const episodeId = Number(req.params.id)
+  const autoKey = String(req.body?.autoKey || '')
+  if (!episodeId || !queryOne('SELECT id FROM episodes WHERE id = ?', [episodeId])) return res.status(404).json({ error: '剧集不存在' })
+  if (!ASSIST_AUTO_KEYS.has(autoKey)) return res.status(400).json({ error: '不支持的自动修复类型' })
+
+  if (autoKey === 'timeline') {
+    const lockedCount = queryOne(
+      `SELECT COUNT(*) AS n FROM shots s JOIN storyboard_scenes ss ON ss.id = s.storyboard_scene_id WHERE ss.episode_id = ? AND s.locked = 1`,
+      [episodeId]
+    )?.n || 0
+    if (lockedCount > 0) {
+      applyContractScan(episodeId)
+      return res.json({ ok: false, skipped: true, changed: false, token: null, fixedCount: 0,
+        error: `当前有 ${lockedCount} 个镜头已锁定，自动排时间不会生效。请先解锁，或手动调整这一镜的时长。` })
+    }
+  }
+
+  const token = saveAssistSnapshot(episodeId)
+  let result = []
+  if (autoKey === 'timeline') result = repackTimeline(episodeId)
+  else if (autoKey === 'carry') result = refreshWorldStateIn(episodeId)
+  else if (autoKey === 'dialogueTimes') result = autoFixDialogueTimes(episodeId)
+  else if (autoKey === 'dialogueOverlap') result = autoFixDialogueOverlap(episodeId)
+  else if (autoKey === 'beatTimes') result = autoFixActionBeatTimes(episodeId)
+  else if (autoKey === 'space') {
+    const scenes = query('SELECT id, scene_number, title FROM storyboard_scenes WHERE episode_id = ? ORDER BY scene_number', [episodeId])
+    result = autoFixSpaceFields(episodeId, scenes)
+  } else if (autoKey === 'anchors') result = healFinalFrameAnchors(episodeId)
+
+  const fixedCount = typeof result === 'number' ? result : (Array.isArray(result) ? result.length : 0)
+  // refreshWorldStateIn 内部直写 UPDATE 不自带快照，给实际发生变更的镜补写 shot_versions，
+  // 保证重启后内存快照失效时仍能在「历史版本」找回旧稿。
+  if (autoKey === 'carry' && fixedCount > 0 && assistSnapshots.has(token)) {
+    const beforeMap = new Map(assistSnapshots.get(token).shots.map((r) => [r.id, r]))
+    const withNum = hasShotVersionNumberCol()
+    transaction(() => {
+      for (const cur of episodeShotsForAssist(episodeId)) {
+        const b = beforeMap.get(cur.id)
+        if (!b || String(b.world_state_in || '') === String(cur.world_state_in || '')) continue
+        const sql = `INSERT INTO shot_versions (shot_id, episode_id, storyboard_scene_id, version, edited_by, reason, snapshot${withNum ? ', shot_number' : ''})
+                     VALUES (?, ?, ?, ?, ?, ?, ?${withNum ? ', ?' : ''})`
+        const params = [cur.id, episodeId, b.storyboard_scene_id, b.version || 1, 'auto_fix', 'auto_fix', JSON.stringify(b)]
+        if (withNum) params.push(b.shot_number || '')
+        execute(sql, params)
+        execute('UPDATE shots SET version = COALESCE(version, 1) + 1, edited_by = ? WHERE id = ?', ['auto_fix', cur.id])
+      }
+    })
+  }
+
+  try { applyContractScan(episodeId) } catch (e) { console.warn('[assist-auto-fix] 复检失败:', e.message) }
+  if (fixedCount > 0) reconcileStaleAlertsSafe()
+  else assistSnapshots.delete(token)
+  res.json({ ok: true, changed: fixedCount > 0, token: fixedCount > 0 ? token : null, fixedCount })
+})
+
+function reconcileStaleAlertsSafe() {
+  try { reconcileStaleAlerts() } catch { /* 告警对账失败不影响主流程 */ }
+}
+
+router.post('/:id/storyboard/assist-undo', (req, res) => {
+  const episodeId = Number(req.params.id)
+  const token = String(req.body?.token || '')
+  const snap = token ? assistSnapshots.get(token) : null
+  if (!snap || snap.episodeId !== episodeId) {
+    return res.status(404).json({ error: '这次调整的快捷撤销已失效（可能已重启服务）。可点镜头「更多 → 历史版本」恢复改前稿。' })
+  }
+  let restoredCount = 0
+  let skippedLockedCount = 0
+  const restoredIds = []
+  transaction(() => {
+    for (const beforeRow of snap.shots) {
+      const cur = queryOne('SELECT * FROM shots WHERE id = ?', [beforeRow.id])
+      if (!cur) continue
+      if (Number(cur.locked) === 1) { skippedLockedCount += 1; continue }
+      // 撤回前把当前状态也存一份到历史版本，撤销本身也能反悔
+      forceSnapshotShot(beforeRow.id, episodeId, 'assist_undo_before', 'manual')
+      const cols = Object.keys(beforeRow).filter((c) => !ASSIST_UNDO_SKIP_COLS.has(c))
+      const setSql = cols.map((c) => `${c} = ?`).join(', ')
+      execute(`UPDATE shots SET ${setSql}, version = COALESCE(version, 1) + 1 WHERE id = ?`, [...cols.map((c) => beforeRow[c]), beforeRow.id])
+      restoredCount += 1
+      restoredIds.push(Number(beforeRow.id))
+    }
+    for (const seg of snap.segments) {
+      execute('UPDATE segments SET duration = ? WHERE id = ?', [seg.duration, seg.id])
+    }
+  })
+  assistSnapshots.delete(token)
+  for (const id of restoredIds) {
+    cancelJobsForShots([id])
+    invalidateSegmentVideoForShot(episodeId, id, 'assist_undo')
+  }
+  try { applyContractScan(episodeId) } catch (e) { console.warn('[assist-undo] 复检失败:', e.message) }
+  res.json({ ok: true, restoredCount, skippedLockedCount })
 })
 
 router.delete('/:id/storyboard', (req, res) => {
@@ -3006,6 +3520,11 @@ router.delete('/:id/storyboard', (req, res) => {
       for (const id of droppedShotIds) forceSnapshotShot(id, episodeId, 'storyboard_reset', 'save')
       if (droppedShotIds.length) console.log(`[storyboard-reset] 删除前已快照 ${droppedShotIds.length} 个镜头进 shot_versions`)
       for (const id of droppedShotIds) execute('DELETE FROM shots WHERE id = ?', [id])
+      // shot_script_beats 只对 beat_id 有外键级联、shot_id 无级联：不显式清理会残留孤儿绑定，
+      // 拍点面板仍显示已绑定、validateScriptBeatContract 误以为仍有镜头承接，直到下次保存才清扫。
+      if (droppedShotIds.length) {
+        execute(`DELETE FROM shot_script_beats WHERE shot_id IN (${droppedShotIds.map(() => '?').join(',')})`, droppedShotIds)
+      }
       cancelJobsForShots(droppedShotIds)
       // 清空彻底化（2026-11-01）：打捞队列与进度快照同属本集分镜的衍生物，分镜没了
       // 就一并清——打捞行此前只标 dead（ep41 实证遗留 1 条死行），进度快照留着过期
@@ -3013,6 +3532,9 @@ router.delete('/:id/storyboard', (req, res) => {
       // result_url 并入回收清单再删行，见下方回收块）。
       execute('DELETE FROM salvage_queue WHERE episode_id = ?', [episodeId])
       execute('DELETE FROM progress_snapshots WHERE episode_id = ?', [episodeId])
+      // 场级续传检查点同属分镜衍生物：用户主动清空分镜=要从头生成，
+      // 不能因上次运行（如落库兜底/中途失败）残留的检查点在同指纹下复读旧分镜。
+      execute('DELETE FROM storyboard_scene_checkpoints WHERE episode_id = ?', [episodeId])
       clearAlertsByRef('shot', droppedShotIds)
       const droppedSceneIds = query('SELECT id FROM storyboard_scenes WHERE episode_id = ?', [episodeId]).map((r) => r.id)
       execute('DELETE FROM storyboard_scenes WHERE episode_id = ?', [episodeId])
@@ -3194,6 +3716,17 @@ router.put('/:id/shots/:shotId', (req, res) => {
   const actionNoteValue = action_note !== undefined ? action_note : actionNote
   const worldStateInValue = world_state_in !== undefined ? world_state_in : worldStateIn
   const worldStateOutValue = world_state_out !== undefined ? world_state_out : worldStateOut
+  // 主体可见范围声明（visibleScope）是生成期对「当时那段画面/景别」的声明：
+  // 手工改了景别或画面文字后旧声明不再可信（特写写全貌会变成永久假告警、写局部又会把出片稿锁窄），
+  // 未显式提交新声明时清空它，回落到景别上限/存量词表兜底；显式提交才写新值。
+  const visibleScopeProvided = req.body.visibleScope !== undefined || req.body.visible_scope !== undefined
+  const visibleScopeValue = visibleScopeProvided ? String(req.body.visibleScope ?? req.body.visible_scope ?? '').trim() : null
+  const visibleScopeStale = !visibleScopeProvided && (
+    String(existingShot.shot_type || '') !== (shot_type !== undefined ? String(shot_type || '') : String(existingShot.shot_type || ''))
+    || String(existingShot.description || '') !== (description !== undefined ? String(description ?? '') : String(existingShot.description || ''))
+    || String(existingShot.action_note || '') !== (actionNoteValue !== undefined ? String(actionNoteValue ?? '') : String(existingShot.action_note || ''))
+    || String(existingShot.final_frame || '') !== (finalFrameValue !== null && finalFrameValue !== undefined ? String(finalFrameValue ?? '') : String(existingShot.final_frame || ''))
+  )
   let dialogueValue = null
   if (derivedTiming) {
     dialogueValue = serializeDialogue(derivedTiming.dialogue)
@@ -3288,13 +3821,14 @@ router.put('/:id/shots/:shotId', (req, res) => {
         shot_fact_bindings_json = COALESCE(?, shot_fact_bindings_json),
         shot_relations_json = COALESCE(?, shot_relations_json),
         character_presence_json = COALESCE(?, character_presence_json),
+        visible_scope = CASE WHEN ? IS NOT NULL THEN ? WHEN ? = 1 THEN '' ELSE visible_scope END,
         transition_in = COALESCE(?, transition_in),
         transition_out = COALESCE(?, transition_out),
         asset_states_json = COALESCE(?, asset_states_json),
         field_sources_json = ?
       WHERE id = ?`,
       [frame_url, frame_url2, video_url, video_generated, description, derivedTiming?.duration ?? duration,
-        shot_type, start_time, derivedTiming?.endTime ?? end_time, actionNoteValue, sound_effects, dialogueValue,
+        shot_type, roundMs3(start_time), roundMs3(derivedTiming?.endTime ?? end_time), actionNoteValue, sound_effects, dialogueValue,
         camera_movement, overall_soundscape, non_diegetic_music,
         worldStateInValue, blockingPlanValue, finalFrameValue,
         is_combat !== undefined ? (is_combat ? 1 : 0) : null,
@@ -3307,6 +3841,7 @@ router.put('/:id/shots/:shotId', (req, res) => {
         semanticValues.factBindings,
         semanticValues.relations,
         semanticValues.characterPresence,
+        visibleScopeValue, visibleScopeValue, visibleScopeStale ? 1 : 0,
         (req.body.transitionIn ?? req.body.transition_in) !== undefined ? normalizeTransitionValue(req.body.transitionIn ?? req.body.transition_in) : null,
         (req.body.transitionOut ?? req.body.transition_out) !== undefined ? String(req.body.transitionOut ?? req.body.transition_out).trim() : null,
         (() => {
@@ -3325,12 +3860,18 @@ router.put('/:id/shots/:shotId', (req, res) => {
     if (characters !== undefined) {
       // characters 变更后同步重算 ID 绑定副本（与整本保存同 resolveShotAssetIds 口径），
       // 否则旧 ID 残留：声明数与绑定数错位（R8_ASSET_ID_UNBOUND），出片退回名字匹配。
-      const shotNow = queryOne('SELECT characters, scene_assets, prop_assets FROM shots WHERE id = ?', [req.params.shotId])
+      // 场次号必须随行传入：同集同名场景（不同场次各一行）要靠本镜所属场次选行，
+      // 缺它 resolveShotAssetIds 会固定取第一条同名场景，把本镜绑到别的场次行。
+      const shotNow = queryOne(
+        `SELECT s.characters, s.scene_assets, s.prop_assets, ss.scene_number
+           FROM shots s JOIN storyboard_scenes ss ON ss.id = s.storyboard_scene_id WHERE s.id = ?`,
+        [req.params.shotId]
+      )
       const assetIds = resolveShotAssetIds(req.params.id, {
         characters: JSON.parse(shotNow?.characters || '[]'),
         sceneAssets: JSON.parse(shotNow?.scene_assets || '[]'),
         propAssets: JSON.parse(shotNow?.prop_assets || '[]'),
-      })
+      }, shotNow?.scene_number ?? null)
       execute('UPDATE shots SET character_ids_json = ?, scene_ids_json = ?, prop_ids_json = ? WHERE id = ?',
         [JSON.stringify(assetIds.charIds), JSON.stringify(assetIds.sceneIds), JSON.stringify(assetIds.propIds), req.params.shotId])
     }
@@ -3526,6 +4067,9 @@ function deriveScriptSpan(scriptContent, sceneNumber) {
 
 // 单镜重生成：锁定镜拒绝；重写内容字段 + 清空衍生产出物（旧图/旧视频与新内容不符，回退版本可找回）
 router.post('/:id/shots/:shotId/regenerate', async (req, res) => {
+  // 外层兜底：覆盖 LLM try 之外的准备段与落库段，任何异常返回 JSON 并把未完结 regenRun 标失败，防挂起/假 running
+  let runFailSafe = null
+  try {
   const { instruction = '' } = req.body || {}
   const ownedShot = queryOne(
     `SELECT s.id FROM shots s
@@ -3602,6 +4146,7 @@ router.post('/:id/shots/:shotId/regenerate', async (req, res) => {
       initialStateJson: row.initial_state_json || '',
       finalStateJson: row.final_state_json || '',
       characterPresence: semanticResponseValue(row.character_presence_json),
+      visibleScope: row.visible_scope || '',
       worldStateIn: row.world_state_in,
       transitionIn: row.transition_in,
       transitionOut: row.transition_out,
@@ -3641,15 +4186,31 @@ router.post('/:id/shots/:shotId/regenerate', async (req, res) => {
   }
 
   let regen
+  const regenRun = createStoryboardRun({ episodeId: Number(req.params.id), trigger: 'regenerate' })
+  let runClosed = false
+  const failRegenRun = (message) => {
+    if (runClosed) return
+    runClosed = true
+    regenRun.finish({
+      status: 'failed', saved: false, errorMessage: String(message || '').slice(0, 500),
+      sceneCount: 1, shotCount: 1, failure: failureSummary({ error: message || '' }),
+    })
+  }
+  runFailSafe = failRegenRun
   try {
-    regen = await regenerateShot(ctx, assets, project?.art_style || config.defaultArtStyle, {
+    regen = await runInStoryboardContext(regenRun, () => regenerateShot(ctx, assets, project?.art_style || config.defaultArtStyle, {
       styleCategory: project?.style_category || '',
       // 单镜重生成的校验上下文（画幅/剧本/角色描述）——缺它 F4/C1/C5 在该路径静默跳过。
       episodeId: Number(req.params.id),
-    })
+    }))
   } catch (e) {
     console.error('[单镜重生成] 失败', e)
-    return res.status(502).json({ error: e.message || '单镜重生成失败' })
+    failRegenRun(e?.message || e)
+    const status = e?.code === 'STORYBOARD_SOURCE_UNPREPARED' ? 422 : 502
+    return res.status(status).json({
+      error: e.message || '单镜重生成失败',
+      ...(e?.code ? { code: e.code } : {}),
+    })
   }
 
   const shot = regen.shot
@@ -3715,9 +4276,11 @@ router.post('/:id/shots/:shotId/regenerate', async (req, res) => {
   {
     const freshRow = queryOne('SELECT id, description, action_note, final_frame, dialogue, locked FROM shots WHERE id = ?', [req.params.shotId])
     if (!freshRow) {
+      failRegenRun('该镜头已被删除，AI 重生成结果未写入')
       return res.status(410).json({ error: '该镜头已被删除，AI 重生成结果未写入' })
     }
     if (freshRow.locked) {
+      failRegenRun('重生成等待期间该镜被锁定，AI 结果未写入')
       return res.status(409).json({ error: '重生成等待期间该镜被锁定，AI 结果未写入；请解锁后重新生成' })
     }
     const baselineChanged = [
@@ -3727,6 +4290,7 @@ router.post('/:id/shots/:shotId/regenerate', async (req, res) => {
       ['dialogue', row.dialogue],
     ].some(([col, base]) => String(freshRow[col] ?? '') !== String(base ?? ''))
     if (baselineChanged) {
+      failRegenRun('重生成等待期间该镜内容已被手工编辑，AI 结果未写入')
       return res.status(409).json({
         error: '重生成等待期间该镜内容已被手工编辑：为不覆盖你的修改，本次 AI 结果未写入。请确认保留手工版本后重新点「重新生成」',
       })
@@ -3735,6 +4299,10 @@ router.post('/:id/shots/:shotId/regenerate', async (req, res) => {
   // 单镜重生成落库（2026-12-24 复核更正）：旧注释「从未成功」已不成立——2026-11-09 修掉
   // 参数与占位符不匹配后落库正常（库副本实测 200 + reason='regenerate' 快照）。生产库看不到
   // 快照，是因为 11-12 那批重生成全在已删除的集上，shot_versions 随集级联删除。
+  // 本次重写清空的旧媒体列（UPDATE 里置 ''）：按事务前最新行取 URL，落库事务成功后按全局引用过滤回收
+  const preClearMediaRow = queryOne('SELECT frame_url, frame_url2, keyframe_url, continuity_url FROM shots WHERE id = ?', [req.params.shotId]) || {}
+  const replacedMediaUrls = [preClearMediaRow.frame_url, preClearMediaRow.frame_url2, preClearMediaRow.keyframe_url, preClearMediaRow.continuity_url].filter(Boolean)
+  transaction(() => {
   withShotVersionSnapshot(req.params.shotId, req.params.id, 'regenerate', 'ai', () => {
     execute(
       `UPDATE shots SET
@@ -3761,6 +4329,7 @@ router.post('/:id/shots/:shotId/regenerate', async (req, res) => {
          shot_fact_bindings_json = COALESCE(?, shot_fact_bindings_json),
          shot_relations_json = COALESCE(?, shot_relations_json),
          character_presence_json = COALESCE(?, character_presence_json),
+         visible_scope = ?,
          human_voice = ?,
          non_diegetic_music = COALESCE(?, non_diegetic_music),
          timing_plan_json = COALESCE(?, timing_plan_json),
@@ -3795,6 +4364,9 @@ router.post('/:id/shots/:shotId/regenerate', async (req, res) => {
         shot.factBindings !== undefined ? JSON.stringify(shot.factBindings || []) : null,
         shot.relations !== undefined ? JSON.stringify(shot.relations || []) : null,
         shot.characterPresence !== undefined ? JSON.stringify(shot.characterPresence || []) : null,
+        // 主体可见范围声明：重生成会改写画面/动作/末帧文本，未产出新声明时旧声明已过期，必须清空回落兜底
+        //（与单镜 PUT / 整本保存同口径），不能保留重写前的旧声明去锁窄新画面；产出合法新值才写新值。
+        String(shot.visibleScope ?? shot.visible_scope ?? '').trim(),
         // 表演性人声（2026-11-18 启用）：重生成是内容权威，未产出（契约已教，模型漏了）写 '' 清空。
         String(shot.humanVoice || shot.human_voice || ''),
         // 非剧情配乐允许显式清空（契约要求恒空；与整本保存同口径，undefined→null 保旧）。
@@ -3828,6 +4400,11 @@ router.post('/:id/shots/:shotId/regenerate', async (req, res) => {
       message: `镜 ${row.shot_number || req.params.shotId} 台词时长根治：重生成时长 ${rowDuration}s → ${regenDuration}s${shiftedByDuration ? `，后续 ${shiftedByDuration} 镜时间轴已平移` : ''}。段时长账已重算，超 15s 的段请复核拆分`,
     })
   }
+  })
+  // 镜头内容/快照/时长/后续镜平移/段不变量已同事务提交；被清空且无其它引用的旧帧文件在此回收
+  try {
+    if (replacedMediaUrls.length) removeLocalUploads(filterUnreferencedUploadUrls(replacedMediaUrls))
+  } catch { }
   // G1（2026-10-10 专家团核查）：AI 重写属内容变更——与整本保存/PUT 编辑/enrich/删成片同口径：
   // 取消在途出片任务（finalize 回写守卫只认 cancelled 态，不取消会把旧内容成片回写到新分镜=旧片复活），
   // 旧成片文件移回收站（上方 UPDATE 已置空 video_url/video_generated/video_refs_json）。
@@ -3842,6 +4419,16 @@ router.post('/:id/shots/:shotId/regenerate', async (req, res) => {
   // AI 重写后自动复检：内容整体换血，旧 contract_issues_json 全部作废（同 PUT 编辑口径）
   try { applyContractScan(Number(req.params.id)) } catch (e) { console.warn('[contract-rescan] 重生成后复检失败（重写已生效）:', e.message) }
   const updated = queryOne('SELECT * FROM shots WHERE id = ?', [req.params.shotId])
+  if (regen.planFallback) {
+    try {
+      recordAlert({
+        level: 'warn', source: 'storyboardSemanticReview',
+        episodeId: Number(req.params.id), shotId: Number(req.params.shotId), shotNumber: updated?.shot_number,
+        message: '单镜重抽旧拍摄计划未通过核对，已按降级方案继续重写画面并保存草稿（出片前仍需通过门禁）',
+        detail: JSON.stringify(regen.planFallback).slice(0, 1000),
+      })
+    } catch { /* 告警失败不影响已落库成果 */ }
+  }
   const regenMeta = queryOne('SELECT outline_version, storyboard_source FROM episodes WHERE id = ?', [req.params.id])
   const regenSemanticErrors = Array.isArray(regen.semanticErrors) ? regen.semanticErrors : []
   const regenWarnings = regenClamps.map((clamp) => ({
@@ -3862,7 +4449,22 @@ router.post('/:id/shots/:shotId/regenerate', async (req, res) => {
   } catch (e) {
     console.warn('[quality-snapshot] regenerate shot 记录失败:', e.message)
   }
-  res.json({ success: true, shot: updated, quality: getQualitySummary(Number(req.params.id)) })
+  runClosed = true
+  regenRun.finish({
+    status: 'success',
+    saved: true,
+    validationErrorCount: regenSemanticErrors.length,
+    semanticPending: regenSemanticErrors.length ? 1 : 0,
+    sceneCount: 1,
+    shotCount: 1,
+    failure: regenSemanticErrors.length ? failureSummary({ validationErrors: regenSemanticErrors }) : {},
+  })
+  return res.json({ success: true, shot: updated, quality: getQualitySummary(Number(req.params.id)) })
+  } catch (err) {
+    try { runFailSafe?.(err?.message || err) } catch { }
+    console.error('[/regenerate] 失败:', err)
+    if (!res.headersSent) return res.status(err?.status || 500).json({ error: err?.message || '单镜重生成失败' })
+  }
 })
 
 // 版本列表：当前版（shots 行）+ 历史快照（shot_versions 倒序）
@@ -4048,6 +4650,73 @@ router.post('/:id/shots/:shotId/versions/:versionId/restore', (req, res) => {
   }
   // 恢复本镜引用时只补回缺失项；不能回滚整个场级目录而抹掉邻镜的新位置。
   const currentLocationJson = queryOne('SELECT location_refs_json FROM storyboard_scenes WHERE id = ?', [current.storyboard_scene_id])?.location_refs_json || ''
+  // 资产整表重建/改名后历史快照里的旧资产 id 与旧 locationRefs 会悬空：恢复前按当前本集资产对齐。
+  // 场景位置引用按 localKey 对齐当前场目录（场景 id 已重挂、内容变化时指纹仍保留当前核对口径），
+  // 首末态里 supportRef/occludedBy 的 sourceSceneId 同步改写；资产 ID 副本按当前资产重算。
+  {
+    const currentRefEntries = parseSemanticArray(currentLocationJson).entries
+    const currentRefByKey = new Map(currentRefEntries.map((ref) => [locationRefKey(ref), ref]))
+    const currentRefByLocal = new Map()
+    for (const ref of currentRefEntries) {
+      const lk = String(ref?.localKey || '').trim()
+      if (!lk) continue
+      if (!currentRefByLocal.has(lk)) currentRefByLocal.set(lk, [])
+      currentRefByLocal.get(lk).push(ref)
+    }
+    const refOldToNewScene = new Map()
+    const normalizedSnapshotRefs = parseSemanticArray(snapshot.location_refs_json).entries.map((ref) => {
+      if (!ref || typeof ref !== 'object' || Array.isArray(ref)) return ref
+      if (currentRefByKey.has(locationRefKey(ref))) return ref
+      const lk = String(ref?.localKey || '').trim()
+      const hits = lk ? (currentRefByLocal.get(lk) || []) : []
+      if (hits.length !== 1) return ref
+      const mapped = {
+        ...ref,
+        sourceSceneId: hits[0].sourceSceneId,
+        sourceFingerprint: hits[0].sourceFingerprint || ref.sourceFingerprint || '',
+      }
+      if (Number(mapped.sourceSceneId) !== Number(ref.sourceSceneId) && lk) {
+        refOldToNewScene.set(`${Number(ref.sourceSceneId)}:${lk}`, Number(mapped.sourceSceneId))
+      }
+      return mapped
+    })
+    if (normalizedSnapshotRefs.length) snapshot.location_refs_json = JSON.stringify(normalizedSnapshotRefs)
+    if (refOldToNewScene.size) {
+      const remapStateObj = (value) => {
+        if (Array.isArray(value)) return value.map(remapStateObj)
+        if (!value || typeof value !== 'object') return value
+        const out = {}
+        for (const [k, v] of Object.entries(value)) out[k] = remapStateObj(v)
+        if (out.sourceSceneId != null && out.localKey != null) {
+          const mapped = refOldToNewScene.get(`${Number(out.sourceSceneId)}:${String(out.localKey).trim()}`)
+          if (mapped != null) out.sourceSceneId = mapped
+        }
+        return out
+      }
+      for (const col of ['initial_state_json', 'final_state_json']) {
+        const raw = String(snapshot[col] || '').trim()
+        if (!raw) continue
+        let parsed
+        try { parsed = JSON.parse(raw) } catch { continue }
+        const next = remapStateObj(parsed)
+        if (JSON.stringify(next) !== JSON.stringify(parsed)) snapshot[col] = JSON.stringify(next)
+      }
+    }
+    const parseArrCol = (raw) => {
+      if (Array.isArray(raw)) return raw.map(String)
+      try { const v = JSON.parse(String(raw || '[]')); return Array.isArray(v) ? v.map(String) : [] } catch { return [] }
+    }
+    const restoreSceneNumber = queryOne('SELECT scene_number FROM storyboard_scenes WHERE id = ?', [current.storyboard_scene_id])?.scene_number ?? null
+    // 名字优先、快照绑定 ID 回退：改名后旧名已不在资产表时，按快照保存的稳定 ID 对齐到当前资产
+    // 并同步新名，同时恢复名字数组与 ID 数组（保持成对一致），不制造「旧名 + null id」悬空引用。
+    const restoredAssets = resolveRestoreShotAssets(req.params.id, snapshot, restoreSceneNumber)
+    snapshot.characters = JSON.stringify(restoredAssets.characters)
+    snapshot.scene_assets = JSON.stringify(restoredAssets.sceneAssets)
+    snapshot.prop_assets = JSON.stringify(restoredAssets.propAssets)
+    snapshot.character_ids_json = JSON.stringify(restoredAssets.charIds)
+    snapshot.scene_ids_json = JSON.stringify(restoredAssets.sceneIds)
+    snapshot.prop_ids_json = JSON.stringify(restoredAssets.propIds)
+  }
   const restoredLocations = [...parseSemanticArray(currentLocationJson).entries]
   const neededLocations = new Set(stateLocationRefs(snapshot).map(locationRefKey))
   for (const ref of parseSemanticArray(snapshot.location_refs_json).entries) {
@@ -4078,7 +4747,20 @@ router.post('/:id/shots/:shotId/versions/:versionId/restore', (req, res) => {
   withShotVersionSnapshot(req.params.shotId, req.params.id, 'version_restore', 'manual', () => {
     if (restoredLocations.length || currentLocationJson) execute('UPDATE storyboard_scenes SET location_refs_json = ? WHERE id = ?', [JSON.stringify(restoredLocations), current.storyboard_scene_id])
     const sets = SHOT_RESTORE_CONTENT_COLS.map((c) => `${c} = ?`).join(', ')
-    const values = SHOT_RESTORE_CONTENT_COLS.map((c) => snapshot[c] ?? null)
+    // 快照里的旧媒体文件若已不在本地盘（典型：旧成片已被移入 _video_trash），不要恢复成指向
+    // 不存在文件的悬空 URL（video_url / video_generated 成对保留当前值；帧字段同理保留当前值）。
+    const localFileExists = (u) => {
+      const s = String(u || '').trim()
+      if (!s.startsWith(UPLOADS_URL_SLASH)) return true
+      return fs.existsSync(path.join(uploadsDir, s.replace(UPLOADS_PREFIX_RE, '')))
+    }
+    const snapshotVideoMissing = !localFileExists(snapshot.video_url)
+    const values = SHOT_RESTORE_CONTENT_COLS.map((c) => {
+      if (c === 'video_url' && snapshotVideoMissing) return current.video_url ?? null
+      if (c === 'video_generated' && snapshotVideoMissing) return current.video_generated ?? 0
+      if (['frame_url', 'frame_url2', 'continuity_url', 'keyframe_url'].includes(c) && !localFileExists(snapshot[c])) return current[c] ?? null
+      return snapshot[c] ?? null
+    })
     const restoredFieldSources = JSON.stringify(mergeFieldSources(
       current.field_sources_json,
       buildFieldSourcesForInput(snapshot, FIELD_SOURCE.VERSION_RESTORE),
@@ -4148,30 +4830,6 @@ function invalidateSegmentVideoForShot(episodeId, shotId, reason) {
   return { segmentId: Number(row.segment_id), movedFiles: 0 }
 }
 
-function moveUploadsToTrash(urls, trashDir) {
-  const root = path.resolve(uploadsDir)
-  let moved = 0
-  for (const u of urls || []) {
-    if (!u || !String(u).startsWith(UPLOADS_URL_SLASH)) continue
-    try {
-      const rel = decodeURIComponent(String(u).split(/[?#]/)[0]).replace(UPLOADS_PREFIX_RE, '')
-      const abs = path.resolve(root, rel)
-      if (abs === root || !abs.startsWith(root + path.sep)) continue
-      if (!fs.existsSync(abs)) continue
-      const dest = path.join(trashDir, rel)
-      fs.mkdirSync(path.dirname(dest), { recursive: true })
-      try {
-        fs.renameSync(abs, dest)
-      } catch {
-        fs.copyFileSync(abs, dest)
-        fs.unlinkSync(abs)
-      }
-      moved++
-    } catch {  }
-  }
-  return moved
-}
-
 function deleteShotVideos(episodeId, rawShotIds) {
   const skipped = []
   const requested = [...new Set(
@@ -4219,6 +4877,9 @@ function deleteShotVideos(episodeId, rawShotIds) {
         [sid]
       )
     }
+    for (const [segId] of segToClear) {
+      try { execute('DELETE FROM salvage_queue WHERE segment_id = ?', [segId]) } catch {  }
+    }
     for (const sid of shotIdsToClear) {
       try { execute('DELETE FROM salvage_queue WHERE shot_id = ?', [sid]) } catch {  }
     }
@@ -4263,13 +4924,26 @@ router.post('/:episodeId/shots/video-delete', (req, res) => {
   }
 })
 
+// 角色参考音色上传/删除的旧文件回收候选：仅本地上传 URL、剥 ?t= 归一，排除与新值同物理文件
+const normRefAudioUrl = (u) => String(u || '').split(/[?#]/)[0]
+const staleAudioUrls = (prevUrls, nextUrl = '') => {
+  const keep = new Set([normRefAudioUrl(nextUrl)].filter(Boolean))
+  return [...new Set((prevUrls || []).map(normRefAudioUrl).filter((u) => u.startsWith(UPLOADS_URL_SLASH) && !keep.has(u)))]
+}
+
 // 注意：本路由是 async —— 上传后会跑参考音体检（ffmpeg 解码 + 分析），
 // 必须等它完成才能把结论随响应回给前端。
 router.post('/:id/characters/:characterId/audio', async (req, res) => {
+  let writtenAudioUrl = ''
   try {
     const { audioBase64 } = req.body
     if (!audioBase64) {
       return res.status(400).json({ error: '缺少音频数据' })
+    }
+
+    const target = queryOne('SELECT * FROM characters WHERE id = ?', [req.params.characterId])
+    if (!target) {
+      return res.status(404).json({ error: '角色不存在' })
     }
 
     const base64Data = audioBase64.replace(/^data:audio\/\w+;base64,/, '')
@@ -4285,13 +4959,28 @@ router.post('/:id/characters/:characterId/audio', async (req, res) => {
     fs.writeFileSync(filepath, Buffer.from(base64Data, 'base64'))
 
     const audioUrl = `${uploadsUrl(filename)}`
+    writtenAudioUrl = audioUrl
 
-    const target = queryOne('SELECT * FROM characters WHERE id = ?', [req.params.characterId])
-    if (target?.project_character_id) {
-      updateProjectCharacter(target.project_character_id, { audio_url: audioUrl })
-      syncProjectCharacterToEpisodes(target.project_character_id)
+    // 绑定主档存在时：主档 + 全部绑定集级行一起写（事务原子）；主档缺失（悬空绑定）按集级行直写兜底。
+    const master = target.project_character_id
+      ? queryOne('SELECT * FROM project_characters WHERE id = ?', [target.project_character_id])
+      : null
+    const prevAudioUrls = []
+    if (master) {
+      prevAudioUrls.push(master.audio_url)
+      for (const row of query('SELECT audio_url FROM characters WHERE project_character_id = ?', [master.id])) prevAudioUrls.push(row.audio_url)
+      transaction(() => {
+        updateProjectCharacter(master.id, { audio_url: audioUrl })
+        syncProjectCharacterToEpisodes(master.id)
+      })
     } else {
-      execute('UPDATE characters SET audio_url = ? WHERE id = ?', [audioUrl, req.params.characterId])
+      prevAudioUrls.push(target.audio_url)
+      execute('UPDATE characters SET audio_url = ? WHERE id = ?', [audioUrl, target.id])
+    }
+    // 写库提交后再回收被覆盖且已无其它引用的旧音色文件（版本带/其它角色行/主档仍引用则保留）
+    const staleAudio = staleAudioUrls(prevAudioUrls, audioUrl)
+    if (staleAudio.length) {
+      try { removeLocalUploads(filterUnreferencedUploadUrls(staleAudio)) } catch (e) { console.warn('[参考音上传] 旧音色文件回收失败:', e.message) }
     }
 
     const character = queryOne('SELECT * FROM characters WHERE id = ?', [req.params.characterId])
@@ -4353,6 +5042,10 @@ router.post('/:id/characters/:characterId/audio', async (req, res) => {
 
     res.json({ ...character, audioQuality })
   } catch (e) {
+    // 写盘后落库失败等异常：本次新写音色文件若无引用则回收
+    if (writtenAudioUrl) {
+      try { removeLocalUploads(filterUnreferencedUploadUrls([writtenAudioUrl])) } catch { /* 清理失败不掩盖原始错误 */ }
+    }
     console.error('[AUDIO UPLOAD ERROR]', e)
     res.status(500).json({ error: '上传失败: ' + e.message })
   }
@@ -4365,15 +5058,27 @@ router.delete('/:id/characters/:characterId/audio', (req, res) => {
       return res.status(404).json({ error: '角色不存在' })
     }
 
-    if (character.project_character_id) {
-      updateProjectCharacter(character.project_character_id, { audio_url: '' }, { allowClear: true })
-      syncProjectCharacterToEpisodes(character.project_character_id)
+    // 绑定主档存在时：主档 + 全部绑定集级行一起清空（事务原子）；主档缺失（悬空绑定）按集级行直写兜底。
+    const master = character.project_character_id
+      ? queryOne('SELECT * FROM project_characters WHERE id = ?', [character.project_character_id])
+      : null
+    const prevAudioUrls = []
+    if (master) {
+      prevAudioUrls.push(master.audio_url)
+      for (const row of query('SELECT audio_url FROM characters WHERE project_character_id = ?', [master.id])) prevAudioUrls.push(row.audio_url)
+      transaction(() => {
+        updateProjectCharacter(master.id, { audio_url: '' }, { allowClear: true })
+        syncProjectCharacterToEpisodes(master.id)
+      })
     } else {
-      execute('UPDATE characters SET audio_url = ? WHERE id = ?', ['', req.params.characterId])
+      prevAudioUrls.push(character.audio_url)
+      execute('UPDATE characters SET audio_url = ? WHERE id = ?', ['', character.id])
     }
 
-    if (character.audio_url) {
-      removeLocalUploads(filterUnreferencedUploadUrls([character.audio_url]))
+    // 写库提交后回收主档与各绑定集级行被清空且已无其它引用的旧音色文件
+    const staleAudio = staleAudioUrls(prevAudioUrls)
+    if (staleAudio.length) {
+      try { removeLocalUploads(filterUnreferencedUploadUrls(staleAudio)) } catch (e) { console.warn('[参考音删除] 旧音色文件回收失败:', e.message) }
     }
 
     const updated = queryOne('SELECT * FROM characters WHERE id = ?', [req.params.characterId])
@@ -4401,35 +5106,52 @@ async function applyCharacterImage(character, imageUrl) {
     episodeId: character.episode_id,
   })
   const nextDescription = vision.changed ? vision.description : (source.description || '')
-  if (master) {
-    oldUrls.push(master.image_url)
-    updateProjectCharacter(master.id, {
-      image_url: imageUrl,
-      ...(vision.changed ? { description: nextDescription } : {}),
-    })
-    syncProjectCharacterToEpisodes(master.id)
-  } else if (vision.changed) {
-    // 中文描述被图像校正改写 → 英文副本与指纹同清（2026-11-18 补齐，与 generate-image.js 同纪律）：
-    // 只清 en 不清 fp 会立刻判 stale 重翻一次（白花一轮 LLM）——fp 清了才是一致状态。
-    execute('UPDATE characters SET image_url = ?, description = ?, description_en = \'\', description_en_source_fp = \'\' WHERE id = ?', [imageUrl, nextDescription, character.id])
-  } else {
-    execute('UPDATE characters SET image_url = ? WHERE id = ?', [imageUrl, character.id])
-  }
   let ipUpdated = false
-  if (master?.ip_character_id) {
-    const ip = queryOne('SELECT image_url FROM ip_characters WHERE id = ?', [master.ip_character_id])
-    if (ip) {
-      oldUrls.push(ip.image_url)
-      updateIpCharacter(master.ip_character_id, {
+  // 三层换图（集级行/主档/IP 库）+ 版本带保存在同一事务：任一步写库失败整体回滚，
+  // 避免出现「集级行已换新图、主档或 IP 仍是旧图 / 版本带缺行」的半改状态。
+  transaction(() => {
+    if (master) {
+      oldUrls.push(master.image_url)
+      updateProjectCharacter(master.id, {
         image_url: imageUrl,
         ...(vision.changed ? { description: nextDescription } : {}),
       })
-      ipUpdated = true
+      syncProjectCharacterToEpisodes(master.id)
+    } else if (vision.changed) {
+      // 中文描述被图像校正改写 → 英文副本与指纹同清（2026-11-18 补齐，与 generate-image.js 同纪律）：
+      // 只清 en 不清 fp 会立刻判 stale 重翻一次（白花一轮 LLM）——fp 清了才是一致状态。
+      execute('UPDATE characters SET image_url = ?, description = ?, description_en = \'\', description_en_source_fp = \'\' WHERE id = ?', [imageUrl, nextDescription, character.id])
+    } else {
+      execute('UPDATE characters SET image_url = ? WHERE id = ?', [imageUrl, character.id])
     }
-  }
-  // 进版本带（与 AI 出图同一历史口径）：图与校正后的描述必须同版，回滚才不会重新错配。
-  execute('INSERT INTO asset_image_history (asset_type, asset_id, image_url, description, source, instruction) VALUES (?, ?, ?, ?, ?, ?)',
-    ['character', master?.id || character.id, imageUrl, nextDescription, 'generate', '手动上传参考图'])
+    if (master?.ip_character_id) {
+      const ip = queryOne('SELECT image_url FROM ip_characters WHERE id = ?', [master.ip_character_id])
+      if (ip) {
+        oldUrls.push(ip.image_url)
+        updateIpCharacter(master.ip_character_id, {
+          image_url: imageUrl,
+          ...(vision.changed ? { description: nextDescription } : {}),
+        })
+        ipUpdated = true
+      }
+    }
+    // 进版本带（与 AI 出图同一历史口径）：图与校正后的描述必须同版，回滚才不会重新错配。
+    // 换图前旧图若从未入过历史（导入/存量图），先补一条 initial（与 /asset-image/upload 同口径）——
+    // 否则旧图既不在版本带，换图后的引用清理还会把它当无引用文件删掉，换图前形象永久丢失。
+    const histAssetId = master?.id || character.id
+    const normHistUrl = (u) => String(u || '').split('?')[0]
+    const prevImgBare = normHistUrl(master?.image_url ?? character.image_url)
+    const nextImgBare = normHistUrl(imageUrl)
+    const histRows = query('SELECT image_url FROM asset_image_history WHERE asset_type = ? AND asset_id = ?', ['character', histAssetId])
+    if (prevImgBare && prevImgBare !== nextImgBare && !histRows.some((h) => normHistUrl(h.image_url) === prevImgBare)) {
+      execute('INSERT INTO asset_image_history (asset_type, asset_id, image_url, description, source, instruction) VALUES (?, ?, ?, ?, ?, ?)',
+        ['character', histAssetId, prevImgBare, String((master?.description ?? character.description) || ''), 'initial', '历史版本'])
+    }
+    if (nextImgBare && !histRows.some((h) => normHistUrl(h.image_url) === nextImgBare)) {
+      execute('INSERT INTO asset_image_history (asset_type, asset_id, image_url, description, source, instruction) VALUES (?, ?, ?, ?, ?, ?)',
+        ['character', histAssetId, nextImgBare, nextDescription, 'generate', '手动上传参考图'])
+    }
+  })
   if (vision.changed && master) {
     const episode = queryOne('SELECT project_id FROM episodes WHERE id = ?', [character.episode_id])
     if (episode?.project_id) await ensureCharactersEnglish(episode.project_id, [master.id])
@@ -4449,6 +5171,7 @@ async function applyCharacterImage(character, imageUrl) {
 // 手动重传本地图片（imageBase64）：素材文件丢失（磁盘事故/误删）或手里有现成图时，
 // 在角色卡上原位重传，级联三层。
 router.post('/:id/characters/:characterId/image', async (req, res) => {
+  let writtenImageUrl = ''
   try {
     const { imageBase64 } = req.body || {}
     const match = String(imageBase64 || '').match(/^data:image\/(\w+);base64,/)
@@ -4466,6 +5189,7 @@ router.post('/:id/characters/:characterId/image', async (req, res) => {
     const filename = `char_image_${timestamp}_${random}.${ext}`
     fs.writeFileSync(path.join(uploadsDir, filename), Buffer.from(String(imageBase64).replace(/^data:image\/\w+;base64,/, ''), 'base64'))
     const imageUrl = uploadsUrl(filename)
+    writtenImageUrl = imageUrl
 
     const { oldUrls, ipUpdated, descriptionCorrected } = await applyCharacterImage(character, imageUrl)
     removeLocalUploadsShared(filterUnreferencedUploadUrls(oldUrls.filter(Boolean)), uploadsDir)
@@ -4478,6 +5202,10 @@ router.post('/:id/characters/:characterId/image', async (req, res) => {
       character: queryOne('SELECT * FROM characters WHERE id = ?', [character.id]),
     })
   } catch (e) {
+    // 写盘后写库/后续步骤失败：新图若未被任何库行引用则回收（已提交引用的新图受引用过滤保护不会被删）
+    if (writtenImageUrl) {
+      try { removeLocalUploadsShared(filterUnreferencedUploadUrls([writtenImageUrl]), uploadsDir) } catch { /* 清理失败不掩盖原始错误 */ }
+    }
     console.error('[CHAR IMAGE UPLOAD ERROR]', e)
     res.status(500).json({ error: '上传失败: ' + e.message })
   }

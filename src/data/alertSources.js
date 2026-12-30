@@ -33,8 +33,6 @@ export const ALERT_SOURCE_LABELS = {
   // 生成 / 出片编译期的数据缺口与降级（ai/compileShot.js · compileSegment.js · routes/styles.js）
   anchorRefNoImage: '锚点参考图缺失',
   refDedupeDrop: '参考图重复被去重',
-  refSupplementaryTrim: '图槽不足省略机位图',
-  sceneGridStale: '九宫格过时',
   sceneSpatialAnalysisMissing: '场景空间分析缺失',
   noVoiceReference: '角色缺参考音',
   audioOverLimitDropped: '音色超限丢弃',
@@ -68,7 +66,6 @@ export const ALERT_SOURCE_LABELS = {
   // —— 出图（generate-image.js）——
   'shot-completeness': '分镜要素缺失',
   'geometry-qc': '构图质检未过',
-  sceneNinegridRetry: '九宫格重复出图',
   sceneGroupGridRetry: '空间组重复出图',
   propImage: '道具缺参考图',
   imagePartial: '出图部分失败',

@@ -1,5 +1,5 @@
 import { Router } from 'express'
-import { UPLOADS_URL_SLASH, uploadsUrl, uploadsDir, assetImageRelName, sceneNinegridRelName, isLiveRefUrl } from '../paths.js'
+import { UPLOADS_URL_SLASH, uploadsUrl, uploadsDir, assetImageRelName, isLiveRefUrl } from '../paths.js'
 import path from 'node:path'
 import fs from 'node:fs'
 import { createHash } from 'node:crypto'
@@ -10,7 +10,7 @@ import { insecureDownload } from '../ai/runninghub.js'
 import { assertScriptConfirmed, assertNotStale } from '../ai/guards.js'
 import { recordAlert } from '../ai/alerts.js'
 import { buildAnchorRefsForScene, buildShotAnchorInjection, resolveSceneSpatialGroup, listSceneSpatialGroups, collectGroupLayoutMaterials, layoutMaterialsFingerprint, registerLayoutAnchor, getLayoutAnchor, getLayoutAnchorHistory, restoreLayoutAnchor, ensureSceneAnalysis, lockCurrentGrouping, unlockGrouping, describeGroupLocks, getLayoutRoute, setLayoutRoute, normalizeSceneGrouping } from '../ai/sceneAnchors.js'
-import { bareUrl } from '../ai/shared.js'
+import { bareUrl, filterUnreferencedUploadUrls, removeLocalUploads } from '../ai/shared.js'
 import { swapSceneLightingNote, ANCHOR_PRIORITY_NOTE, buildLayoutImagePrompt, buildGroupGridPrompt, groupGridLayout } from '../ai/sceneAnchorPrompt.js'
 import { isSpatialSeriesAnchor, LAYOUT_ANCHOR_TYPE, SPATIAL_ANCHOR_TYPE } from '../ai/anchorTypes.js'
 import { buildElementNote, buildSharedEnvNote, ELEMENT_NOTE_TAG, SHARED_ENV_NOTE_TAG, parseElementList } from '../ai/anchorTypes.js'
@@ -22,9 +22,10 @@ import { acquireSpatialGroupLock, releaseSpatialGroupLock } from '../ai/spatialG
 import { generateImage, generateStoryboardImage } from '../ai/image.js'
 import { planStoryboardSheet, buildStoryboardSheetPrompt, describePlan, storyboardSheetFp } from '../ai/storyboardSheet.js'
 import { config } from '../config.js'
-import { ASSET_TYPES, ASSET_META, assetLabel, assetTable, assetDescField, sceneContextAfterMasterReplacement } from '../ai/assetTypes.js'
+import { ASSET_TYPES, ASSET_META, assetLabel, assetTable, assetDescField } from '../ai/assetTypes.js'
 import { mergeMasterIntoEpisodeCharacters, syncProjectCharacterToEpisodes } from '../characterLibrary.js'
 import { ensureCharactersEnglish } from '../ai/characterEnglish.js'
+import { ensurePropsEnglish, ensureScenesEnglish } from '../ai/assetEnglish.js'
 import { correctCharacterDescriptionFromImage } from '../ai/characterVision.js'
 import { guardAssetBatch, shouldBlockAssetDesc, descGuardRejection } from '../ai/assetDescGuard.js'
 
@@ -66,7 +67,7 @@ function assetDescHash(text) {
 //               不豁免会把所有已确认组的代表全判过时，点一次智能补出 = 全集重出
 //   layout   —— 布局「无→有」升级或换版 → 过时；「有→无」降级（停用/全关）→ 豁免
 //   desc     —— 场景描述 hash 变了（只改描述不清快照，靠 hash 比对兜住）
-//   无 b/l/d 母版快照（上传 / 换历史版本 / 存量图，仅有 gm 也属于此类）＝ 用户拍板，一律不过时
+//   无 b/l/d 母版快照（上传 / 换历史版本 / 存量图）＝ 用户拍板，一律不过时
 function judgeSceneOutdated(row, { curBaselineFp = '', baselineSourceSceneId = 0, curLayoutFp = '' } = {}) {
   const hasImage = String(row.image_url || '').trim() !== ''
   const staleReasons = []
@@ -187,7 +188,7 @@ async function persistRemoteAsset(url, filename) {
   if (!url || url.startsWith(UPLOADS_URL_SLASH)) return url
   try {
     const buf = await insecureDownload(url)
-    // filename 可含子目录（资产图/九宫格分目录落盘），写前建父目录
+    // filename 可含子目录（资产图分目录落盘），写前建父目录
     const abs = path.join(uploadsDir, filename)
     fs.mkdirSync(path.dirname(abs), { recursive: true })
     fs.writeFileSync(abs, buf)
@@ -310,7 +311,7 @@ router.get('/image/inflight', (req, res) => {
   res.json({ jobs, assets })
 })
 
-const IMAGE_TYPES = ['frame', 'blocking', 'keyframe']
+const IMAGE_TYPES = ['frame', 'keyframe']
 
 // 单镜头空间锚注入预算（基准图 + 布局图张数上限）：env 可配；超限时布局图让位、基准图必保
 const MAX_SHOT_ANCHOR_REFS = Math.max(1, Number(process.env.MAX_SHOT_ANCHOR_REFS) || 4)
@@ -353,6 +354,12 @@ router.post('/image', async (req, res) => {
   }
 
   const jobKey = `${imageType}:${shotId}`
+  // 服务端防重：单镜首尾帧/尾帧出图也是分钟级长任务，此前直接覆盖写 inflight Map，
+  // 双击/并发会双扣费、互相覆盖首帧并让对方先完成时误删 inflight 状态（与资产图 /asset-image 同口径 409）。
+  const existingShotJob = imageJobsInflight.get(jobKey)
+  if (existingShotJob && Date.now() - (Number(existingShotJob.startedAt) || 0) <= IMAGE_JOB_STALE_MS) {
+    return res.status(409).json({ error: '该镜头的该帧正在生成中（进行中），请等待完成后再试' })
+  }
   imageJobsInflight.set(jobKey, { shotId, imageType, startedAt: Date.now() })
 
   try {
@@ -481,23 +488,45 @@ router.post('/image', async (req, res) => {
       }
 
       const settled = await Promise.allSettled(promptPerKey.map((p, idx) => generateOne(p, idx)))
+      // 分钟级生图期间镜头可能被删：不得把帧写向已删镜头（UPDATE 0 行 + 付费帧文件孤儿），
+      // 明确失败并清理本次已落盘的帧文件。
+      if (!queryOne('SELECT id FROM shots WHERE id = ?', [shotId])) {
+        const orphanUrls = []
+        for (const s of settled) {
+          const u = s.status === 'fulfilled' ? s.value?.url : ''
+          if (u) orphanUrls.push(u)
+        }
+        try { removeLocalUploads(orphanUrls, uploadsDir) } catch { }
+        return res.json({ success: false, error: '该镜头在生成期间已被删除，已生成帧文件已清理、未落库' })
+      }
       const urls = []
       let lastError = ''
+      const prevFrameRow = queryOne('SELECT frame_url, frame_url2, keyframe_url FROM shots WHERE id = ?', [shotId]) || {}
+      const replacedFrameUrls = []
       for (let i = 0; i < settled.length; i++) {
         const s = settled[i]
         const val = s.status === 'fulfilled' ? s.value : { error: s.reason?.message || String(s.reason) }
+        const col = columnForIndex(i)
+        const prevColUrl = prevFrameRow[col] || ''
         if (val?.url) {
-          execute(`UPDATE shots SET ${columnForIndex(i)} = ? WHERE id = ?`, [val.url, shotId])
+          execute(`UPDATE shots SET ${col} = ? WHERE id = ?`, [val.url, shotId])
+          if (prevColUrl && bareUrl(prevColUrl) !== bareUrl(val.url)) replacedFrameUrls.push(prevColUrl)
           urls.push(val.url)
         } else {
           lastError = val?.error || '生成失败'
           // 失败帧清掉旧图：首尾帧是成对消费的，留旧值会出现「新首帧 + 旧尾帧」跨代混搭，
           // 下游无从得知两帧出自不同版生成（2026-10-25：部分失败可见化一并收口）。
-          execute(`UPDATE shots SET ${columnForIndex(i)} = '' WHERE id = ?`, [shotId])
+          execute(`UPDATE shots SET ${col} = '' WHERE id = ?`, [shotId])
+          if (prevColUrl) replacedFrameUrls.push(prevColUrl)
         }
       }
       if (!dualKeyframe && !isKeyframe) {
+        if (prevFrameRow.frame_url2) replacedFrameUrls.push(prevFrameRow.frame_url2)
         execute("UPDATE shots SET frame_url2 = '' WHERE id = ?", [shotId])
+      }
+      // 被覆盖/被清掉的旧帧若已无任何活引用则回收文件（shot_versions 快照媒体按既定口径允许回收）
+      if (replacedFrameUrls.length) {
+        try { removeLocalUploads(filterUnreferencedUploadUrls(replacedFrameUrls), uploadsDir) } catch { }
       }
       console.log('[/generate/image] frame batch done', { shotId, imageType, okCount: urls.length, error: lastError || 'none' })
       if (urls.length) {
@@ -541,18 +570,6 @@ router.post('/image', async (req, res) => {
       } else {
         result = { success: false, error: lastError }
       }
-    } else {
-      result = await generateImage(prompt, { filename: `shot_${shotId}_${imageType}_${Date.now()}.png`, provider })
-
-      console.log('[/generate/image] start', { shotId, imageType, promptLength: prompt?.length })
-      console.log('[/generate/image] result', { shotId, imageType, success: result.success, hasUrl: !!result.url, url: result.url?.slice(0, 120) })
-      if (result.success && result.url) {
-        const urlField = `${imageType}_url`
-        const storedUrl = await persistRemoteAsset(result.url, `shot_${shotId}_${imageType}_${Date.now()}.png`)
-        execute(`UPDATE shots SET ${urlField} = ? WHERE id = ?`, [storedUrl, shotId])
-        result.url = storedUrl
-        console.log(`[/generate/image] saved ${urlField} for shot`, shotId)
-      }
     }
     res.json(result)
   } catch (err) {
@@ -572,6 +589,9 @@ router.post('/scene-grid', async (req, res) => {
   const shots = query('SELECT * FROM shots WHERE storyboard_scene_id = ? ORDER BY start_time, id', [scene.id]).slice(0, 4)
   if (shots.length === 0) return res.status(400).json({ error: '该场没有镜头，无法生成四宫格' })
   const episodeId = scene.episode_id
+  const gridInflightKey = `scene-grid:${scene.id}`
+  if (previewGenInflight.has(gridInflightKey)) return res.status(409).json({ error: '该场次的四宫格正在生成中，请等待完成' })
+  previewGenInflight.add(gridInflightKey)
 
   try {
     const stylePrompt = loadStylePrompt(episodeId)
@@ -588,7 +608,17 @@ router.post('/scene-grid', async (req, res) => {
     })
     if (result.success && result.url) {
       const storedUrl = await persistRemoteAsset(result.url, `scene_${sceneId}_grid_${Date.now()}.png`)
+      // 生图期间场次可能被删：不得落不存在的场次（UPDATE 0 行 + 付费图孤儿），明确失败并清图
+      const liveScene = queryOne('SELECT grid_image_url FROM storyboard_scenes WHERE id = ?', [scene.id])
+      if (!liveScene) {
+        try { removeLocalUploads([storedUrl], uploadsDir) } catch { }
+        return res.json({ success: false, error: '该场次在生成期间已被删除，四宫格未落库' })
+      }
+      const prevGrid = liveScene.grid_image_url
       execute('UPDATE storyboard_scenes SET grid_image_url = ? WHERE id = ?', [storedUrl, scene.id])
+      try {
+        if (prevGrid && bareUrl(prevGrid) !== bareUrl(storedUrl)) removeLocalUploads(filterUnreferencedUploadUrls([prevGrid]), uploadsDir)
+      } catch (e) { console.warn('[/generate/scene-grid] 旧四宫格文件清理失败（不影响出图）:', e.message) }
       result.url = storedUrl
       result.gridImageUrl = storedUrl
       try {
@@ -605,6 +635,8 @@ router.post('/scene-grid', async (req, res) => {
   } catch (err) {
     console.error('[/generate/scene-grid] error:', err)
     res.status(err.status || 500).json({ error: err.message })
+  } finally {
+    previewGenInflight.delete(gridInflightKey)
   }
 })
 
@@ -628,6 +660,11 @@ router.post('/storyboard-sheet', async (req, res) => {
     assertNotStale(episodeId, 'assets')
   } catch (err) {
     return res.status(err.status || 400).json({ error: err.message })
+  }
+  const sheetInflightKey = `storyboard-sheet:${segment.id}`
+  if (!dryRun) {
+    if (previewGenInflight.has(sheetInflightKey)) return res.status(409).json({ error: '该段的故事板正在生成中，请等待完成' })
+    previewGenInflight.add(sheetInflightKey)
   }
 
   try {
@@ -673,11 +710,21 @@ router.post('/storyboard-sheet', async (req, res) => {
     })
     if (result.success && result.url) {
       const storedUrl = await persistRemoteAsset(result.url, filename)
+      // 生图期间段可能被删：不得落不存在的段（UPDATE 0 行 + 付费图孤儿），明确失败并清图
+      const liveSeg = queryOne('SELECT storyboard_sheet_url FROM segments WHERE id = ?', [segment.id])
+      if (!liveSeg) {
+        try { removeLocalUploads([storedUrl], uploadsDir) } catch { }
+        return res.json({ success: false, error: '该段在生成期间已被删除，故事板未落库' })
+      }
+      const prevSheet = liveSeg.storyboard_sheet_url
       execute('UPDATE segments SET storyboard_sheet_url = ?, storyboard_sheet_meta = ? WHERE id = ?', [
         storedUrl,
         JSON.stringify(meta),
         segment.id,
       ])
+      try {
+        if (prevSheet && bareUrl(prevSheet) !== bareUrl(storedUrl)) removeLocalUploads(filterUnreferencedUploadUrls([prevSheet]), uploadsDir)
+      } catch (e) { console.warn('[/generate/storyboard-sheet] 旧故事板文件清理失败（不影响出图）:', e.message) }
       result.url = storedUrl
       result.storyboardSheetUrl = storedUrl
       console.log(`[/generate/storyboard-sheet] seg ${segment.id} 落库：${meta.gridCount} 格 ${meta.layout}`)
@@ -686,73 +733,8 @@ router.post('/storyboard-sheet', async (req, res) => {
   } catch (err) {
     console.error('[/generate/storyboard-sheet] error:', err)
     res.status(err.status || 500).json({ error: err.message })
-  }
-})
-
-// 场景九宫格（漫剧老李 sd-asset-engine scene-grid-template 的平台移植）：母版之外的第二张产物。
-// 与 /scene-grid（场次四宫格拼图，写 storyboard_scenes.grid_image_url）是两回事——
-// 本路由产物是资产级场景九宫格（scenes.grid_image_url），1 图 = 9 机位 = 只占 1 个 H3 素材槽，
-// 出片侧 compileShot 优先消费（无九宫格时回落母版）。
-router.post('/scene-ninegrid', async (req, res) => {
-  const { sceneId, prompt, provider, model } = req.body
-  if (!sceneId || !prompt) return res.status(400).json({ error: 'sceneId, prompt 必填' })
-  const scene = queryOne('SELECT id, episode_id, title, image_url FROM scenes WHERE id = ?', [Number(sceneId)])
-  if (!scene) return res.status(404).json({ error: '场景不存在' })
-  try {
-    assertScriptConfirmed(scene.episode_id)
-    assertNotStale(scene.episode_id, 'assets')
-  } catch (err) {
-    return res.status(err.status || 400).json({ error: err.message })
-  }
-  try {
-    // 九宫格重试上限提示（九宫格治理，Skill scene-grid-template §二降级条款：重试上限防烧
-    // 额度）：不阻断生成，只在 24h 内同场景反复重出（第 3 次起）时告警提醒先调描述再生成。
-    const recentTries = Number(queryOne(
-      "SELECT COUNT(*) AS n FROM ai_calls WHERE task = ? AND created_at > datetime('now', '-1 day')",
-      [`asset-scene-ninegrid-${Number(sceneId)}`]
-    )?.n) || 0
-    if (recentTries >= 2) {
-      recordAlert({
-        episodeId: scene.episode_id, source: 'sceneNinegridRetry', level: 'warn',
-        // 升级型去重：同场景未处置时原地更新计数，不随重试刷行
-        dedupeKey: `ninegrid:scene:${Number(sceneId)}`,
-        message: `场景「${scene.title}」24 小时内已生成 ${recentTries} 次九宫格：若机位/标注反复不满意，建议先调整场景描述再生成，避免反复消耗额度`,
-        detail: JSON.stringify({ sceneId: scene.id, recentTries }).slice(0, 1000),
-      })
-    }
-    // 锁参考图（Skill §四 开关=开 口径）：母版存在时挂母版，但只锁空间结构/陈设/材质/光照，
-    // 不锁构图与机位——九宫格的意义就是多机位，照母版构图画会退化成 9 张一样的图。
-    const master = String(scene.image_url || '').split('?')[0].trim()
-    const refs = master && isLiveRefUrl(master) ? [master] : []
-    const refNote = refs.length
-      ? `参考图1为本场景母版（定场图）：只参考其中的空间结构、陈设布局、材质与光照，严禁照搬其构图与机位——本图是九宫格多机位合集，9 格机位以文字描述为准。`
-      : ''
-    const uniqueName = sceneNinegridRelName(scene.id)
-    const result = await generateStoryboardImage(refNote + prompt, refs, {
-      filename: uniqueName,
-      provider,
-      model: model || undefined,
-      size: '1:1',
-      usageContext: { episodeId: scene.episode_id, task: `asset-scene-ninegrid-${scene.id}` },
-    })
-    if (result.success && result.url) {
-      const storedUrl = await persistRemoteAsset(result.url, uniqueName)
-      const cacheBust = `${storedUrl}?t=${Date.now()}`
-      // 九宫格治理刀②：九宫格是母版的派生产物——把派生时的母版指纹记进 gen_context.gm
-      //（与 b/l/d 同一快照体系，只增键不覆盖其余键）；母版重出后 gm ≠ 新母版 = 九宫格过时
-      //（asset-ledger 九宫格⚠️ / 出片编译 sceneGridStale 告警）。无母版时 gm 为空串 = 豁免判定。
-      let gridCtx = null
-      try { gridCtx = JSON.parse(queryOne('SELECT gen_context FROM scenes WHERE id = ?', [scene.id])?.gen_context || '') } catch { gridCtx = null }
-      if (!gridCtx || typeof gridCtx !== 'object') gridCtx = {}
-      gridCtx.gm = master
-      execute('UPDATE scenes SET grid_image_url = ?, gen_context = ? WHERE id = ?', [cacheBust, JSON.stringify(gridCtx), scene.id])
-      result.url = cacheBust
-      result.gridImageUrl = cacheBust
-    }
-    res.json(result)
-  } catch (err) {
-    console.error('[/generate/scene-ninegrid] error:', err)
-    res.status(err.status || 500).json({ error: err.message })
+  } finally {
+    if (!dryRun) previewGenInflight.delete(sheetInflightKey)
   }
 })
 
@@ -761,6 +743,9 @@ router.post('/scene-ninegrid', async (req, res) => {
 // 植被分布/小径/云量等两次脑补对不上的漂移，ep41 狮区实证）。
 // v1 栅格形状支持 2~4 个视点（单列横版格 / 2x2）；超过 4 个请逐场出图。
 const groupGridInflight = new Set()
+// 预演件（剧情分镜格 / SHOT_TEXT 卡）分钟级出图防重：同场/同镜并发只放行一个，
+// 否则双击/多端会双发付费请求，后完成者覆盖前者、另一张已落盘图成孤儿。
+const previewGenInflight = new Set()
 
 router.post('/scene-group-grid', async (req, res) => {
   const { episodeId, group, provider, model } = req.body || {}
@@ -788,7 +773,7 @@ router.post('/scene-group-grid', async (req, res) => {
   if (groupGridInflight.has(inFlightKey)) return res.status(409).json({ error: '该组同源出图正在进行中' })
   groupGridInflight.add(inFlightKey)
   try {
-    // 组锚点：布局图锁位置关系，基准图锁结构/材质/光照（不锁构图，与九宫格同口径）
+    // 组锚点：布局图锁位置关系，基准图锁结构/材质/光照（不锁构图）
     const layoutRow = queryOne(
       `SELECT image_url FROM scene_anchors WHERE episode_id = ? AND anchor_type = '${LAYOUT_ANCHOR_TYPE}' AND anchor_key = ? AND confirmed = 1`,
       [ep, g]
@@ -820,7 +805,7 @@ router.post('/scene-group-grid', async (req, res) => {
       sharedEnv,
       relations,
     })
-    // 重试治理（同九宫格口径）：24h 内反复重出（第 3 次起）告警提醒先调描述，不阻断
+    // 重试治理：24h 内反复重出（第 3 次起）告警提醒先调描述，不阻断
     const taskKey = `scene-groupgrid-${ep}`
     const recentTries = Number(queryOne(
       "SELECT COUNT(*) AS n FROM ai_calls WHERE task = ? AND created_at > datetime('now', '-1 day')",
@@ -855,23 +840,72 @@ router.post('/scene-group-grid', async (req, res) => {
       cols: layout.cols,
       outName: `assets/scene/groupgrid_cell_${m.id}_${ts}.png`,
     }))
-    const split = await splitGridCells(storedUrl, cells)
-    const written = []
-    for (const m of members) {
-      const cell = split.updates.find((u) => u.key === String(m.id))
-      if (!cell) continue
-      let prevCtx = null
-      try { prevCtx = JSON.parse(queryOne('SELECT gen_context FROM scenes WHERE id = ?', [m.id])?.gen_context || '') } catch { prevCtx = null }
-      if (!prevCtx || typeof prevCtx !== 'object') prevCtx = {}
-      prevCtx.b = baseImg || ''
-      prevCtx.l = layoutImg || ''
-      prevCtx.d = assetDescHash(m.summary)
-      prevCtx.g = bareUrl(storedUrl)
-      const cacheBust = `${cell.url}?t=${ts}`
-      execute('UPDATE scenes SET image_url = ?, gen_context = ? WHERE id = ?', [cacheBust, JSON.stringify(prevCtx), m.id])
-      written.push({ sceneId: m.id, title: m.title, url: cacheBust })
+    // 所有本次裁切格的确定性落盘 URL（含 splitGridCells 中途抛错前已写出的部分格）
+    const allCellFileUrls = cells.map((c) => `${UPLOADS_URL_SLASH}${c.outName}`)
+    try {
+      const split = await splitGridCells(storedUrl, cells)
+      const written = []
+      const unwrittenCellUrls = []
+      for (const m of members) {
+        const cell = split.updates.find((u) => u.key === String(m.id))
+        if (!cell) continue
+        // 分钟级生图期间场景可能被删/重建（id 变）或改组（id 未变但已不属于本空间组）：
+        // 两者都不得写入，否则会把 A 组的裁切格盖到 B 组场景母版上。失效格文件并入回收候选。
+        const curRow = queryOne('SELECT image_url, gen_context FROM scenes WHERE id = ? AND episode_id = ?', [m.id, ep])
+        const stillInGroup = curRow
+          ? queryOne('SELECT 1 AS hit FROM scene_analysis WHERE episode_id = ? AND scene_id = ? AND spatial_group = ? LIMIT 1', [ep, m.id, g])
+          : null
+        if (!curRow || !stillInGroup) {
+          unwrittenCellUrls.push(cell.url)
+          continue
+        }
+        let prevCtx = null
+        try { prevCtx = JSON.parse(curRow?.gen_context || '') } catch { prevCtx = null }
+        if (!prevCtx || typeof prevCtx !== 'object') prevCtx = {}
+        prevCtx.b = baseImg || ''
+        prevCtx.l = layoutImg || ''
+        prevCtx.d = assetDescHash(m.summary)
+        prevCtx.g = bareUrl(storedUrl)
+        const cacheBust = `${cell.url}?t=${ts}`
+        // 同源出图直接覆盖各场景母版图，必须与 /asset-image 同口径进版本带：否则旧图从未入历史，
+        // 版本带查不到、无法恢复，且历史接口首次访问只会把当前图补成 initial。
+        const oldImg = String(curRow?.image_url || '').split('?')[0]
+        const newBare = String(cell.url || '').split('?')[0]
+        if (oldImg && oldImg !== newBare) {
+          const hasInitial = queryOne('SELECT id FROM asset_image_history WHERE asset_type = ? AND asset_id = ? AND image_url = ?', ['scene', m.id, oldImg])
+          if (!hasInitial) {
+            execute('INSERT INTO asset_image_history (asset_type, asset_id, image_url, description, source, instruction) VALUES (?, ?, ?, ?, ?, ?)',
+              ['scene', m.id, oldImg, m.summary || '', 'initial', '历史版本'])
+          }
+        }
+        execute('UPDATE scenes SET image_url = ?, gen_context = ? WHERE id = ?', [cacheBust, JSON.stringify(prevCtx), m.id])
+        execute('INSERT INTO asset_image_history (asset_type, asset_id, image_url, description, source, instruction) VALUES (?, ?, ?, ?, ?, ?)',
+          ['scene', m.id, newBare, m.summary || '', 'generate', '同源出图'])
+        written.push({ sceneId: m.id, title: m.title, url: cacheBust })
+      }
+      if (!written.length) {
+        // 零落库：本次整图与全部裁切格均无人采用，按全局引用过滤回收文件；HTTP 409 让前端弹失败而非「0 个场景完成」假成功
+        const candidates = [bareUrl(storedUrl), ...allCellFileUrls]
+        try { removeLocalUploads(filterUnreferencedUploadUrls(candidates), uploadsDir) } catch (e) {
+          console.warn('[/generate/scene-group-grid] 零落库文件回收失败:', e.message)
+        }
+        return res.status(409).json({ success: false, error: `同源出图未落库：生成期间目标场景已被删除或已调整空间分组（原组「${g}」0 个场景可写入），请刷新场景分组后重试` })
+      }
+      if (unwrittenCellUrls.length) {
+        try { removeLocalUploads(filterUnreferencedUploadUrls(unwrittenCellUrls), uploadsDir) } catch (e) {
+          console.warn('[/generate/scene-group-grid] 失效裁切格清理失败（不影响其它场景）:', e.message)
+        }
+      }
+      res.json({ success: true, group: g, gridImageUrl: `${bareUrl(storedUrl)}?t=${ts}`, written, failedCells: cells.length - written.length })
+    } catch (err) {
+      // 切格/写库中途异常：已落盘但未被 DB 引用的整图与部分格文件按引用过滤回收（已提交的场景图受 DB 引用保护）
+      try {
+        removeLocalUploads(filterUnreferencedUploadUrls([bareUrl(storedUrl), ...allCellFileUrls]), uploadsDir)
+      } catch (e) {
+        console.warn('[/generate/scene-group-grid] 异常残留文件清理失败:', e.message)
+      }
+      throw err
     }
-    res.json({ success: true, group: g, gridImageUrl: `${bareUrl(storedUrl)}?t=${ts}`, written, failedCells: cells.length - written.length })
   } catch (err) {
     console.error('[/generate/scene-group-grid] error:', err)
     res.status(err.status || 500).json({ error: err.message })
@@ -1235,6 +1269,8 @@ router.post('/asset-image', async (req, res) => {
             message: `${assetLabel(type)}「${startName || id}」的图已生成，但其资产行在生成期间被删除，图片未能落库`,
             detail: `type=${type} oldId=${id} url=${newBareUrl}`,
           })
+          // 落库失败：已生成的新图若无人引用则回收文件，避免生成失败分支在 uploads 留下孤儿文件
+          try { removeLocalUploads(filterUnreferencedUploadUrls([newBareUrl]), uploadsDir) } catch { }
           return res.json({ success: false, error: `图已生成，但该${assetLabel(type)}在生成期间被删除，未能落库` })
         }
       }
@@ -1259,29 +1295,42 @@ router.post('/asset-image', async (req, res) => {
         }
       }
 
+      // 「以当前图按指令改造」对三类资产统一语义：新指令并入中文描述（资产唯一事实源），旧英文清空后
+      // 按新中文重译；否则道具/场景图已变但文字仍是旧版（UI 明确承诺「描述自动同步」），后续出片
+      // 文字定义与参考图互斥。
+      const editApplied = Boolean(refList.length && editInstruction)
+      const descWithInstruction = (base) => {
+        const cur = String(base || '').replace(/[。；;\s]*$/, '')
+        return (cur ? cur + '，' : '') + String(editInstruction || '').trim() + '。'
+      }
+      const finalEditedDesc = editApplied ? descWithInstruction(oldDesc) : oldDesc
+
       if (type === 'scene') {
         // 记录本次出图的注入上下文：之后基准/布局换了版本、或场景描述改了，
         // 比对 gen_context 即可判定这张图「过时」该不该重出。
-        // gm（九宫格派生时的母版指纹，九宫格治理刀②）跨母版重出保留：它描述的是九宫格的
-        // 派生源，母版换新 URL 后 gm ≠ 新母版 = 九宫格过时；随母版重出被清掉会让判定失效。
-        let prevCtx = null
-        try { prevCtx = JSON.parse(queryOne('SELECT gen_context FROM scenes WHERE id = ?', [rowId])?.gen_context || '') } catch { prevCtx = null }
         const genCtx = JSON.stringify({
           b: sceneGenBaselineFp,
           l: sceneGenLayoutFp,
-          d: assetDescHash(asset.summary),
-          ...(prevCtx && typeof prevCtx === 'object' && prevCtx.gm ? { gm: String(prevCtx.gm) } : {}),
+          d: assetDescHash(editApplied ? finalEditedDesc : asset.summary),
         })
-        execute('UPDATE scenes SET image_url = ?, gen_context = ? WHERE id = ?', [cacheBust, genCtx, rowId])
+        if (editApplied) {
+          execute('UPDATE scenes SET image_url = ?, gen_context = ?, summary = ?, summary_en = ? WHERE id = ?',
+            [cacheBust, genCtx, finalEditedDesc, '', rowId])
+          await ensureScenesEnglish(asset.episode_id ?? null)
+        } else {
+          execute('UPDATE scenes SET image_url = ?, gen_context = ? WHERE id = ?', [cacheBust, genCtx, rowId])
+        }
       } else if (type === 'prop' && stateKeyCanon) {
         // 状态版图：挂到 asset_states 行（按道具名定位——生成期间道具表可能删表重插换 id，
         // 与上方 relink 后的 rowId 取当前名同口径）。状态行被删则如实失败，不静默丢图。
         const propName = queryOne('SELECT name FROM props WHERE id = ?', [rowId])?.name || startName
+        const oldStateImg = queryOne("SELECT image_url FROM asset_states WHERE asset_type = 'prop' AND asset_key = ? AND state_key = ?", [propName, stateKeyCanon])?.image_url || ''
         const updated = execute(
           "UPDATE asset_states SET image_url = ? WHERE asset_type = 'prop' AND asset_key = ? AND state_key = ?",
           [cacheBust, propName, stateKeyCanon]
         )
         if (!updated.changes) {
+          try { removeLocalUploads(filterUnreferencedUploadUrls([newBareUrl]), uploadsDir) } catch { }
           recordAlert({
             level: 'warn', source: 'assetImageOrphan', episodeId: asset.episode_id ?? null,
             message: `道具「${propName || startName}」的状态「${stateKeyCanon}」图已生成，但状态行在生成期间被删除，图片未能落库`,
@@ -1289,11 +1338,19 @@ router.post('/asset-image', async (req, res) => {
           })
           return res.json({ success: false, error: '图已生成，但该状态在生成期间被删除，未能落库' })
         }
+        // 状态图重出直接覆盖 asset_states.image_url 且不进母版版本带：旧状态图若已无任何引用则回收，避免磁盘孤儿。
+        if (oldStateImg) {
+          try { removeLocalUploads(filterUnreferencedUploadUrls([oldStateImg]), uploadsDir) } catch { }
+        }
+      } else if (editApplied && type === 'prop') {
+        execute('UPDATE props SET image_url = ?, description = ?, description_en = ? WHERE id = ?',
+          [cacheBust, finalEditedDesc, '', rowId])
+        await ensurePropsEnglish(asset.episode_id ?? null)
       } else {
         execute(`UPDATE ${assetTable(type)} SET image_url = ? WHERE id = ?`, [cacheBust, rowId])
       }
       if (type === 'character' && histAssetId) {
-        const newDesc = refList.length && editInstruction
+        const newDesc = editApplied
           ? (() => { const cur = queryOne('SELECT description FROM project_characters WHERE id = ?', [histAssetId])?.description || ''; const base = cur.replace(/[。；;\s]*$/, ''); return (base ? base + '，' : '') + editInstruction + '。' })()
           : oldDesc
         // 资产描述可见性否定闸门（补「敞口 3」）：newDesc 里含用户手输的「改造」指令，会被
@@ -1312,8 +1369,8 @@ router.post('/asset-image', async (req, res) => {
         }).issues
         if (shouldBlockAssetDesc(newDescIssues)) return res.status(400).json(descGuardRejection(newDescIssues))
         // 中英同步根治（2026-10-24）：修图指令追加进中文 description 后，旧英文外观必须失效——
-        // 否则出片英文通道照旧值渲染（seg218 黑白熊猫事故根因）。清空后由出片前
-        // ensureShotRefsEnglish 按当前中文重译补齐。
+        // 否则出片英文通道照旧值渲染（seg218 黑白熊猫事故根因）。此处中文既已改写，
+        // 事务外立即按新中文重译回填，不能让资产停在「英文缺失」态（出片前校验会直接 422 拦下）。
         // 【2026-10-25】原这里还落告警提醒用户复核 identity_markers——该字段已下线
         // （全链路零消费），告警一并删除。
         const descChanged = newDesc !== oldDesc
@@ -1326,18 +1383,24 @@ router.post('/asset-image', async (req, res) => {
           const charName = queryOne('SELECT name FROM characters WHERE id = ?', [rowId])?.name || '未命名'
           recordAlert({
             level: 'warn', source: 'characterEditZhEnStale', episodeId: asset.episode_id ?? null,
-            message: `角色「${charName}」的外观描述已通过修图更新，英文外观已标记重建（下次出片自动按新中文重译）`,
+            message: `角色「${charName}」的外观描述已通过修图更新，正在按新中文重译英文外观`,
             detail: `新中文描述：${newDesc.slice(0, 300)}`,
           })
         }
         syncProjectCharacterToEpisodes(histAssetId)
+        if (descChanged) {
+          const projectId = asset.episode_id
+            ? queryOne('SELECT project_id FROM episodes WHERE id = ?', [asset.episode_id])?.project_id
+            : null
+          if (projectId) await ensureCharactersEnglish(projectId)
+        }
         execute('INSERT INTO asset_image_history (asset_type, asset_id, image_url, description, source, instruction) VALUES (?, ?, ?, ?, ?, ?)',
           [type, histAssetId, newBareUrl, newDesc, refList.length ? 'edit' : 'generate', editInstruction || ''])
       } else if (histAssetId && !(type === 'prop' && stateKeyCanon)) {
         // 状态版图不进 asset_image_history：历史版本表按母版资产组织，状态图的版本管理
         // 由 asset_states 行自身承担（重出直接覆盖），避免历史列表被状态图刷屏
         execute('INSERT INTO asset_image_history (asset_type, asset_id, image_url, description, source, instruction) VALUES (?, ?, ?, ?, ?, ?)',
-          [type, histAssetId, newBareUrl, oldDesc, refList.length ? 'edit' : 'generate', editInstruction || ''])
+          [type, histAssetId, newBareUrl, finalEditedDesc, refList.length ? 'edit' : 'generate', editInstruction || ''])
       }
       result.url = cacheBust
       result.styleAnchor = anchorLive || null
@@ -1345,8 +1408,10 @@ router.post('/asset-image', async (req, res) => {
         result.sceneElements = sceneElements
         result.sceneSharedEnv = sceneSharedEnv
       }
-      result.description = type === 'character' && histAssetId
-        ? (queryOne('SELECT description FROM project_characters WHERE id = ?', [histAssetId])?.description || '')
+      result.description = histAssetId
+        ? (type === 'character'
+          ? (queryOne('SELECT description FROM project_characters WHERE id = ?', [histAssetId])?.description || '')
+          : (editApplied ? finalEditedDesc : undefined))
         : undefined
 
     }
@@ -1543,6 +1608,9 @@ router.post('/layout-anchor', async (req, res) => {
   const ep = Number(episodeId)
   const g = String(group || '').trim()
   if (!ep || !g) return res.status(400).json({ error: 'episodeId/group 必填' })
+  const layoutInflightKey = `layout-anchor:${ep}:${g}`
+  if (previewGenInflight.has(layoutInflightKey)) return res.status(409).json({ error: '该空间组的布局图正在生成中，请等待完成' })
+  previewGenInflight.add(layoutInflightKey)
   try {
     assertScriptConfirmed(ep)
     try { await ensureSceneAnalysis(ep) } catch (e) {
@@ -1598,6 +1666,15 @@ router.post('/layout-anchor', async (req, res) => {
     }
     const bareStored = storedUrl.split('?')[0]
 
+    // 分钟级生图期间剧集/空间组可能被删（重提取/删集）：不得为已不存在的组登记锚（外键报错 +
+    // 付费图孤儿），明确失败并清掉刚保存的图。
+    const liveEp = queryOne('SELECT id FROM episodes WHERE id = ?', [ep])
+    const liveGroup = liveEp ? queryOne('SELECT 1 AS hit FROM scene_analysis WHERE episode_id = ? AND spatial_group = ? LIMIT 1', [ep, g]) : null
+    if (!liveEp || !liveGroup) {
+      try { removeLocalUploads([bareStored], uploadsDir) } catch { }
+      return res.json({ success: false, error: !liveEp ? '剧集在生成期间已被删除，布局图未落库' : '空间组在生成期间已不存在，布局图未落库' })
+    }
+
     const rep = queryOne(
       `SELECT s.id AS scene_id, s.scene_number FROM scene_analysis sa
        JOIN scenes s ON s.id = sa.scene_id
@@ -1623,6 +1700,8 @@ router.post('/layout-anchor', async (req, res) => {
   } catch (err) {
     console.error('[/layout-anchor] POST 失败:', err.message)
     res.status(err.status || 500).json({ error: err.message })
+  } finally {
+    previewGenInflight.delete(layoutInflightKey)
   }
 })
 
@@ -1712,8 +1791,10 @@ router.post('/layout-anchor/upload', async (req, res) => {
     console.log(`[/layout-anchor/upload] group=${g} 用户上传布局图 → ${imageUrl}`)
     res.json({ success: true, group: g, imageUrl })
   } catch (e) {
+    // 写盘后登记锚失败（如组不存在/外键约束）：按引用过滤回收刚落盘且未被引用的文件
+    try { removeLocalUploads(filterUnreferencedUploadUrls([`${UPLOADS_URL_SLASH}${name}`]), uploadsDir) } catch { }
     console.error('[/layout-anchor/upload] 失败:', e.message)
-    res.status(500).json({ error: e.message })
+    res.status(e.status || 500).json({ error: e.message })
   }
 })
 
@@ -1822,7 +1903,7 @@ router.get('/asset-image/history', (req, res) => {
   res.json({ success: true, history, current: { image_url: currentImg, description: currentDesc } })
 })
 
-router.post('/asset-image/restore', (req, res) => {
+router.post('/asset-image/restore', async (req, res) => {
   const { type, id, historyId } = req.body
   
   if (!type || !id || !historyId || !assetTable(type)) return res.status(400).json({ error: 'type, id, historyId 必填' })
@@ -1844,7 +1925,7 @@ router.post('/asset-image/restore', (req, res) => {
     // 表名/列名一律走 ASSET_META 单一事实源，不写裸字面量。
     const metaNow = ASSET_META[type]
     const restoreRow = queryOne(
-      `SELECT episode_id, ${metaNow.nameField} AS asset_name${type === 'scene' ? ', gen_context' : ''} FROM ${metaNow.table} WHERE id = ?`,
+      `SELECT episode_id, ${metaNow.nameField} AS asset_name FROM ${metaNow.table} WHERE id = ?`,
       [id]
     )
     guardAssetBatch({
@@ -1860,12 +1941,25 @@ router.post('/asset-image/restore', (req, res) => {
       execute('UPDATE project_characters SET image_url = ?, description = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
         [cacheBust, hist.description, histAssetId])
       syncProjectCharacterToEpisodes(histAssetId)
+      // 描述回滚后角色英文按源指纹判定失效，立即重译补齐（不补会以「英文外观缺失」卡住出片）。
+      const projectId = restoreRow?.episode_id
+        ? queryOne('SELECT project_id FROM episodes WHERE id = ?', [restoreRow.episode_id])?.project_id
+        : null
+      if (projectId) await ensureCharactersEnglish(projectId)
     } else {
       const descCol = assetDescField(type)
-      // 历史母版由用户主动拍板，清 b/l/d；九宫格仍在，保留其 gm 供来源比较。
-      const ctxCol = type === 'scene' ? ', gen_context = ?' : ''
-      execute(`UPDATE ${assetTable(type)} SET image_url = ?, ${descCol} = ?${ctxCol} WHERE id = ?`,
-        [cacheBust, hist.description, ...(type === 'scene' ? [sceneContextAfterMasterReplacement(restoreRow?.gen_context)] : []), id])
+      // 历史母版由用户主动拍板，清 b/l/d 母版快照（gen_context 置空）。
+      const ctxCol = type === 'scene' ? ", gen_context = ''" : ''
+      // 道具/场景没有角色那样的英文源指纹：中文描述回滚时若不清空英文列，
+      // ensure 只补空不重译，旧英文会一直与新中文错配进 prompt。
+      const prev = queryOne(`SELECT ${descCol} AS description FROM ${assetTable(type)} WHERE id = ?`, [id])
+      const descChanged = String(prev?.description || '') !== String(hist.description || '')
+      const enCol = type === 'scene' ? 'summary_en' : 'description_en'
+      const enClear = descChanged ? `, ${enCol} = ''` : ''
+      execute(`UPDATE ${assetTable(type)} SET image_url = ?, ${descCol} = ?${enClear}${ctxCol} WHERE id = ?`,
+        [cacheBust, hist.description, id])
+      if (type === 'scene') await ensureScenesEnglish(restoreRow?.episode_id ?? null)
+      else await ensurePropsEnglish(restoreRow?.episode_id ?? null)
     }
     console.log('[/asset-image/restore] restored', { type, histAssetId, historyId })
     res.json({ success: true, url: cacheBust, description: hist.description })
@@ -1897,17 +1991,15 @@ router.post('/asset-image/upload', async (req, res) => {
     const descCol = assetDescField(type)
     let oldImg = ''
     let oldDesc = ''
-    let oldGenContext = ''
     if (type === 'character') {
       const master = queryOne('SELECT image_url, description FROM project_characters WHERE id = ?', [histAssetId])
       oldImg = (master?.image_url || '').split('?')[0]
       oldDesc = master?.description || ''
     } else {
-      const row = queryOne(`SELECT image_url, ${descCol} AS description${type === 'scene' ? ', gen_context' : ''} FROM ${assetTable(type)} WHERE id = ?`, [id])
+      const row = queryOne(`SELECT image_url, ${descCol} AS description FROM ${assetTable(type)} WHERE id = ?`, [id])
       if (!row) return res.status(404).json({ error: '资产不存在' })
       oldImg = (row.image_url || '').split('?')[0]
       oldDesc = row.description || ''
-      oldGenContext = row.gen_context || ''
     }
 
     const safeId = String(id).replace(/\D/g, '') || '0'
@@ -1947,10 +2039,10 @@ router.post('/asset-image/upload', async (req, res) => {
         if (episode?.project_id) await ensureCharactersEnglish(episode.project_id, [histAssetId])
       }
     } else {
-      // 场景换图与 restore 同纪律：清母版快照，保留仍存九宫格的派生来源。
-      const ctxCol = type === 'scene' ? ', gen_context = ?' : ''
+      // 场景换图与 restore 同纪律：清母版快照 gen_context。
+      const ctxCol = type === 'scene' ? ", gen_context = ''" : ''
       execute(`UPDATE ${assetTable(type)} SET image_url = ?${ctxCol} WHERE id = ?`,
-        [cacheBust, ...(type === 'scene' ? [sceneContextAfterMasterReplacement(oldGenContext)] : []), id])
+        [cacheBust, id])
     }
     execute('INSERT INTO asset_image_history (asset_type, asset_id, image_url, description, source, instruction) VALUES (?, ?, ?, ?, ?, ?)',
       [type, histAssetId, newBareUrl, nextDesc, 'upload', '上传皮肤图'])
@@ -1984,6 +2076,11 @@ router.post('/plot-deduction-grid', async (req, res) => {
   } catch (err) {
     return res.status(err.status || 400).json({ error: err.message })
   }
+  const inflightKey = `plot-grid:${scene.id}`
+  if (!dryRun) {
+    if (previewGenInflight.has(inflightKey)) return res.status(409).json({ error: '该场次的剧情分镜格正在生成中，请等待完成' })
+    previewGenInflight.add(inflightKey)
+  }
 
   try {
     const stylePrompt = loadStylePrompt(episodeId)
@@ -2012,12 +2109,23 @@ router.post('/plot-deduction-grid', async (req, res) => {
     })
     if (result.success && result.url) {
       const storedUrl = await persistRemoteAsset(result.url, filename)
-      // upsert：同场次只留一条最新
+      // 生图期间场次可能被删（分钟级任务）：不得往已删场次插行（FK 报错 + 付费图文件孤儿），
+      // 明确失败并清掉刚保存的图。
+      if (!queryOne('SELECT id FROM storyboard_scenes WHERE id = ?', [scene.id])) {
+        try { removeLocalUploads([storedUrl], uploadsDir) } catch { }
+        return res.json({ success: false, error: '该场次在生成期间已被删除，剧情分镜格未落库' })
+      }
+      // upsert：同场次只留一条最新；被替换的旧图删行后无人引用即清文件（此前直接删行，旧文件孤儿化）
+      const prevUrls = query('SELECT image_url FROM plot_deduction_grids WHERE storyboard_scene_id = ?', [scene.id])
+        .map((r) => r.image_url).filter(Boolean)
       execute('DELETE FROM plot_deduction_grids WHERE storyboard_scene_id = ?', [scene.id])
       execute(
         'INSERT INTO plot_deduction_grids (storyboard_scene_id, layout, prompt, image_url, meta_json, content_fp) VALUES (?, ?, ?, ?, ?, ?)',
         [scene.id, layout, prompt, storedUrl, JSON.stringify(meta), meta.contentFp],
       )
+      try { removeLocalUploads(filterUnreferencedUploadUrls(prevUrls), uploadsDir) } catch (e) {
+        console.warn('[/generate/plot-deduction-grid] 旧剧情格文件清理失败（不影响出图）:', e.message)
+      }
       result.url = storedUrl
       result.plotGridUrl = storedUrl
       console.log(`[/generate/plot-deduction-grid] scene ${scene.id} 落库：${layout} ${meta.cells} 格`)
@@ -2026,6 +2134,8 @@ router.post('/plot-deduction-grid', async (req, res) => {
   } catch (err) {
     console.error('[/generate/plot-deduction-grid] error:', err)
     res.status(err.status || 500).json({ error: err.message })
+  } finally {
+    if (!dryRun) previewGenInflight.delete(inflightKey)
   }
 })
 
@@ -2054,6 +2164,11 @@ router.post('/shot-text-card', async (req, res) => {
     }
   } catch (err) {
     return res.status(err.status || 400).json({ error: err.message })
+  }
+  const cardInflightKey = `shot-text-card:${shot.id}`
+  if (!dryRun) {
+    if (previewGenInflight.has(cardInflightKey)) return res.status(409).json({ error: '该镜的 SHOT_TEXT 卡正在生成中，请等待完成' })
+    previewGenInflight.add(cardInflightKey)
   }
 
   try {
@@ -2094,24 +2209,52 @@ router.post('/shot-text-card', async (req, res) => {
 
     const topviewUrl = topResult.success ? await persistRemoteAsset(topResult.url, topviewFilename) : ''
     const shotcardUrl = cardResult.success ? await persistRemoteAsset(cardResult.url, shotcardFilename) : ''
-    // upsert：同镜只留一条最新
+    // 生图期间镜头可能被删/被移动：删了不得插空壳行（FK 报错 + 图文件孤儿），
+    // 移段则挂到镜头当前所在段（避免旧段 id 与镜头实际归属不一致）。
+    const freshShot = queryOne('SELECT segment_id FROM shots WHERE id = ?', [Number(shotId)])
+    if (!freshShot) {
+      try { removeLocalUploads([topviewUrl, shotcardUrl].filter(Boolean), uploadsDir) } catch { }
+      return res.json({ success: false, error: '该镜在生成期间已被删除，SHOT_TEXT 卡未落库' })
+    }
+    const targetSegmentId = Number(freshShot.segment_id) || segmentId
+    const prevCard = queryOne('SELECT topview_url, shotcard_url FROM shot_text_cards WHERE shot_id = ?', [shotId])
+    if (!topviewUrl && !shotcardUrl) {
+      // 两部件全失败：不得删旧卡换成空行（已有预演件仍有效，删了等于静默清空）
+      return res.json({
+        success: false,
+        error: topResult.error || cardResult.error || 'SHOT_TEXT 卡生成失败',
+        meta, topviewPrompt, shotcardPrompt, topviewUrl, shotcardUrl,
+      })
+    }
+    // 部分成功时保留失败部件的旧图（不因一次局部失败把已有预演件弄空）
+    const nextTopview = topviewUrl || prevCard?.topview_url || ''
+    const nextShotcard = shotcardUrl || prevCard?.shotcard_url || ''
+    const replacedUrls = []
+    if (topviewUrl && prevCard?.topview_url && bareUrl(prevCard.topview_url) !== bareUrl(topviewUrl)) replacedUrls.push(prevCard.topview_url)
+    if (shotcardUrl && prevCard?.shotcard_url && bareUrl(prevCard.shotcard_url) !== bareUrl(shotcardUrl)) replacedUrls.push(prevCard.shotcard_url)
+    // upsert：同镜只留一条最新；被替换的旧图无人引用即清文件
     execute('DELETE FROM shot_text_cards WHERE shot_id = ?', [shotId])
     execute(
       `INSERT INTO shot_text_cards (segment_id, shot_id, topview_url, topview_prompt, shotcard_url, shotcard_prompt, meta_json, content_fp) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      [segmentId, shotId, topviewUrl, topviewPrompt, shotcardUrl, shotcardPrompt, JSON.stringify(meta), meta.contentFp],
+      [targetSegmentId, shotId, nextTopview, topviewPrompt, nextShotcard, shotcardPrompt, JSON.stringify(meta), meta.contentFp],
     )
+    try { if (replacedUrls.length) removeLocalUploads(filterUnreferencedUploadUrls(replacedUrls), uploadsDir) } catch (e) {
+      console.warn('[/generate/shot-text-card] 旧预演件文件清理失败（不影响出图）:', e.message)
+    }
     console.log(`[/generate/shot-text-card] shot ${shotId} 落库：topview=${topviewUrl ? '✓' : '✗'} shotcard=${shotcardUrl ? '✓' : '✗'}`)
     res.json({
       success: topResult.success === true || cardResult.success === true,
       meta,
       topviewPrompt,
       shotcardPrompt,
-      topviewUrl,
-      shotcardUrl,
+      topviewUrl: nextTopview,
+      shotcardUrl: nextShotcard,
     })
   } catch (err) {
     console.error('[/generate/shot-text-card] error:', err)
     res.status(err.status || 500).json({ error: err.message })
+  } finally {
+    if (!dryRun) previewGenInflight.delete(cardInflightKey)
   }
 })
 

@@ -104,6 +104,7 @@
 //   SEGMENT_CAST_CHANGE_UNMARKED），不走本文件。
 
 import { parseDialogue } from './dialogue.js'
+import { checkVisibleScope } from './shotSizeScope.js'
 import { ruleIdForCode } from './ruleRegistry.js'
 import { DIALOGUE_LINE_RE } from './scriptSyntax.js'
 import { translateTone, emotionVisualOf } from './toneLexicon.js'
@@ -1088,20 +1089,34 @@ export function quantGuardrailWarnings(scenes = [], options = {}) {
       // 特写叠加挥臂/跨步/咆哮等大动作（C25d：镜头越紧动得越少）。
       // 发力链豁免：命中词紧前 4 字为发力动词（拧/蹬/转/挺/沉/送/折/弓/弹）时是
       // 动作链不是构图越界（拧腰/蹬地/送肩），Skill 2026-10-12 修复口径。
+      // 越界判据的扫描范围：除 description/actionNote 外，再覆盖本镜自身的末帧与出镜态——
+      // 这两个字段是编译期硬约束的来源（简报【硬性约束】逐字派生），此前完全不在机检范围内
+      // （段 591 镜 1-9 的「空手未持物」就写在 final_frame / world_state_out 里）。
+      // 不扫 world_state_in：它按契约混着上一镜末帧，会把上一镜的景别内容算到本镜头上。
+      // 有合法枚举 visibleScope 声明的镜：景别容纳只按「声明档位 vs 景别上限」序数比对（下方 QG_VISIBLE_SCOPE），
+      // 不再跑开放身体部位词表反推（避免合法局部镜被词表误杀、或越界时一病两报）；
+      // 未声明 / 非枚举值的存量或手工镜才保留原词表兜底。
+      const declaredScope = checkVisibleScope({
+        shotType,
+        raw: shot.visibleScope ?? shot.visible_scope,
+        hasCharacter: shotCharNames(shot).length > 0,
+      })
+      const hasValidScope = Boolean(declaredScope.scope)
+      const overflowText = `${text} ${strOf(shot, 'finalFrame', 'final_frame')} ${strOf(shot, 'worldStateOut', 'world_state_out')}`
       const overflow = []
-      if (isCloseup) {
+      if (!hasValidScope && isCloseup) {
         for (const w of [...CLOSEUP_BODY_OVERFLOW_WORDS, ...CLOSEUP_BIG_ACTION_WORDS]) {
-          const idx = text.indexOf(w)
+          const idx = overflowText.indexOf(w)
           if (idx < 0) continue
-          const before = text.slice(Math.max(0, idx - 4), idx)
+          const before = overflowText.slice(Math.max(0, idx - 4), idx)
           if (EXERTION_VERBS.some((v) => before.includes(v))) continue
           overflow.push(w)
         }
-      } else if (MID_SHOT_TYPES.has(shotType)) {
+      } else if (!hasValidScope && MID_SHOT_TYPES.has(shotType)) {
         for (const w of MID_SHOT_FULLBODY_WORDS) {
-          const idx = text.indexOf(w)
+          const idx = overflowText.indexOf(w)
           if (idx < 0) continue
-          const before = text.slice(Math.max(0, idx - 4), idx)
+          const before = overflowText.slice(Math.max(0, idx - 4), idx)
           if (EXERTION_VERBS.some((v) => before.includes(v))) continue
           overflow.push(w)
         }
@@ -1111,6 +1126,12 @@ export function quantGuardrailWarnings(scenes = [], options = {}) {
           `「${shotType}」装不下【${[...new Set(overflow)].join('、')}】——景别只能写它装得下的东西：特写拍到胸以下/全身或大动作（挥臂/跨步/咆哮），模型必糊；要么松景别（中近景起），要么把动作收到面部与指尖（分镜规则·2.4 景别与表演幅度绑定）`,
           label)
       }
+
+      // ㉑ 主体可见范围声明（方案 A 第二刀 · 扫描期）：生成期已硬门，这里只对存量/被编辑的镜补报。
+      // 判据 = 结构化声明 vs 景别上限的序数比较，零文本反推；无角色镜不判（物件尺度与身体不可比）。
+      // 只报「声明了但越界/非法」；缺声明不在扫描期报——存量镜普遍没有这个字段，报了是纯噪音，
+      // 缺声明由生成期告警兜（新生成必然带声明）。
+      if (declaredScope.errors.length) push('QG_VISIBLE_SCOPE', declaredScope.errors.join('；'), label)
 
       // ⑲ 局部镜排画内台词（机检 C20k）：画面收在手部/道具局部（嘴不在画内）
       // 却排了画内开口台词——模型找不到嘴会强行扭曲塞脸。画外音/旁白豁免。

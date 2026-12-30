@@ -4,12 +4,13 @@ export function logAiCall(r = {}) {
   try {
     execute(
       `INSERT INTO ai_calls
-        (kind, model, episode_id, task, in_tokens, out_tokens, frames, latency_ms, success, error_family, error_msg, prompt, payload)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        (kind, model, episode_id, run_id, task, in_tokens, out_tokens, frames, latency_ms, success, error_family, error_msg, prompt, payload)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         r.kind || 'unknown',
         r.model || '',
         r.episodeId ?? null,
+        r.runId || '',
         r.task || '',
         r.inTokens ?? null,
         r.outTokens ?? null,

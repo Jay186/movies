@@ -133,9 +133,10 @@ export async function ensureCharactersEnglish(projectId, masterIds = []) {
   const masters = query('SELECT * FROM project_characters WHERE project_id = ? ORDER BY id', [projectId])
   let translated = 0
   for (const master of masters) {
-    // 失效三态：闸门强制 / 英文缺失 / 指纹不符（中文外观已变但英文未重建——含存量指纹为空的自愈）。
+    // 失效三态：闸门强制 / 英文缺失（描述或英文名任一为空）/ 指纹不符（中文外观已变但英文未重建——含存量指纹为空的自愈）。
     const stale = String(master.description_en_source_fp || '') !== charDescSourceFp(master)
-    const need = force.has(master.id) || !String(master.description_en || '').trim() || stale
+    const need = force.has(master.id) || !String(master.description_en || '').trim()
+      || !String(master.name_en || '').trim() || stale
     if (!need) continue
     if (stale) {
       // 已确定失配的旧英文在准备失败时也必须保持失效，不能由分集原值回流。

@@ -18,12 +18,14 @@ import {
 } from '../ai/scriptBreakdown.js'
 import { recordAlert, withBufferedAlerts, writeBufferedAlerts, clearStoryboardVersionAlerts, archivePreviousRunAlerts } from '../ai/alerts.js'
 import { backfillStoryboardAssets, backfillStoryboardSpace } from '../ai/assetBackfill.js'
-import { normalizeExtractedAssets, persistAssets, stageAssets, takeStagedAssets, clearStagedAssets, assetNameKey, mergeAssetSets } from '../ai/assetPipeline.js'
+import { normalizeExtractedAssets, persistAssets, stageAssets, getStagedAssets, clearStagedAssets, assetNameKey, mergeAssetSets } from '../ai/assetPipeline.js'
+import { scriptHash } from '../scriptHash.js'
 import { auditExtractVsScript } from '../ai/extractAudit.js'
 import { config } from '../config.js'
 import { validateStoryboardImport, formatStoryboardValidationError } from '../ai/storyboardContractValidator.js'
 import { loadSceneSpatialGroups } from '../ai/sceneAnchors.js'
 import { reportProgress, finishProgress, makeReporter, getProgress, getActiveProgress, listProgress } from '../ai/progressBus.js'
+import { createStoryboardRun, runInStoryboardContext, failureSummary } from '../ai/storyboardRuns.js'
 import { PHASE } from '../ai/progressPhases.js'
 import { mergeMasterIntoEpisodeCharacters } from '../characterLibrary.js'
 import { routeIp, buildCharacterContext, resolveExplicitCharacters } from '../ai/ipRouter.js'
@@ -433,15 +435,19 @@ router.post('/assets', async (req, res) => {
   }
 
   try {
-    // 决策重试（risk 拍板后的二次调用）：优先消费服务端暂存的上次提取结果，不重复调用模型
-    let assets = decision ? takeStagedAssets(episodeId) : null
+    // 决策重试（risk 拍板后的二次调用）：优先复用服务端暂存的上次提取结果，不重复调用模型。
+    // 必须核对暂存时的剧本指纹与当前剧本一致：若拍板前剧本已被改动，旧提取结果不能拿去落库，
+    // 否则 persistAssets 会把旧剧本的资产盖上新剧本的 assets_script_fp，骗过资产新鲜度守卫。
+    const staged = decision ? getStagedAssets(episodeId) : null
+    const scriptFpNow = scriptHash(episode.script_content || '')
+    let assets = staged && staged.scriptFp === scriptFpNow ? staged.assets : null
     if (!assets) {
       const masterContext = buildMasterContextForExtraction(episode.project_id)
       const crossEpisodeEvidence = buildCrossEpisodeCharacterEvidence(episode.project_id, episodeId, {
         scriptScenes,
         scriptContent: episode.script_content,
       })
-      assets = await extractAssets(episode.script_content, artStyle, { scenes: scriptScenes, masterContext, crossEpisodeEvidence })
+      assets = await extractAssets(episode.script_content, artStyle, { scenes: scriptScenes, masterContext, crossEpisodeEvidence, episodeId })
       normalizeExtractedAssets(assets)
       // 提取后立即对账（2026-11-04）：把"漏提"从落库后告警提前到落库前补提。
       // auditExtractVsScript 用剧本对白说话人和场次标题核销三清单——漏了角色/场景，
@@ -477,6 +483,9 @@ router.post('/assets', async (req, res) => {
       if (!decision) stageAssets(episodeId, assets)
     }
     const productionBreakdown = normalizeProductionBreakdown(extractBreakdownList(assets), scriptScenes)
+    // 群演/群体条目剔除记录（normalizeExtractedAssets 按 crowd:true 结构化标记过滤）：
+    // persistAssets 内部会再次 normalize 重置该字段，故在落库前先取出。
+    const droppedCrowd = Array.isArray(assets.droppedCrowd) ? [...assets.droppedCrowd] : []
     // 统一落库：有风险未拍板 → 整体不写并返回三表合并报告；拍板/无风险 → 写入并回写指纹
     const persisted = await persistAssets(episodeId, assets, {
       guard: true,
@@ -490,6 +499,14 @@ router.post('/assets', async (req, res) => {
     clearStagedAssets(episodeId)
     persistSceneBreakdown(episodeId, productionBreakdown)
     attachAssetSourceScenes(persisted.saved, scriptScenes)
+    if (droppedCrowd.length) {
+      recordAlert({
+        level: 'info',
+        source: 'extract-crowd-dropped',
+        episodeId,
+        message: `已剔除群演/群体条目（不建角色卡）：${droppedCrowd.slice(0, 6).join('、')}${droppedCrowd.length > 6 ? ` 等共 ${droppedCrowd.length} 项` : ''}。群演由分镜与出片层用泛称描写，无需资产卡。`,
+      })
+    }
     // 指纹门控回报（2026-10-25）：某类本版产出为空而库内仍有旧行时，persistAssets
     // 已跳过该类重建并保留旧指纹（过期守卫继续生效）。此处把「为什么守卫没解除」
     // 说给人听——历史上这是零告警的静默态，用户下次操作撞 409 时无从对因。
@@ -524,6 +541,14 @@ router.post('/assets', async (req, res) => {
           message: `资产提取对账发现疑似漏提：${parts.join('；')}。请到「设定」页核对——确属剧中实体就补建资产，是误报（别名/群像）可忽略。`,
         })
       }
+      const suspects = Array.isArray(audit.suspectCharacters) ? audit.suspectCharacters : []
+      if (suspects.length) {
+        const names = suspects.slice(0, 6).map((c) => `「${c.name}」`).join('、')
+        recordAlert({
+          level: 'warn', source: 'extract-suspect-character', episodeId,
+          message: `角色资产 ${names}${suspects.length > 6 ? ` 等共 ${suspects.length} 项` : ''} 在剧本原文里查无此词、也无台词，疑似 AI 补写的群演/称谓。请到「设定」页核对，群演不需要建角色卡，可删除。`,
+        })
+      }
     } catch (e) {
       console.warn('[/generate/assets] 提取对账失败（不影响本次提取结果）:', e.message)
     }
@@ -540,7 +565,7 @@ router.post('/assets', async (req, res) => {
         level: 'warn',
         source: 'extract-orphan-image',
         episodeId,
-        message: `资产提取后 ${orphanImages.length} 项旧资产的图片未被继承（多为改名/删除）：${shown}${more}。旧图仍在覆盖前快照里，可在资产的「还原快照」找回后手动迁移。`,
+        message: `资产提取后 ${orphanImages.length} 项旧资产的图片未被本次提取继承（多为改名/删除）：${shown}${more}。请到设定页核对：改名的资产需在新资产上重新出图或上传参考图；确属不再需要的可删除对应资产卡。`,
       })
     }
     res.json({
@@ -551,6 +576,7 @@ router.post('/assets', async (req, res) => {
       scriptFp: persisted.scriptFp,
       orphanImages,
       fpHeldCategories,
+      droppedCrowd,
       audit,
       productionBreakdown,
     })
@@ -617,9 +643,10 @@ router.post('/storyboard', async (req, res) => {
   let failureMessage = ''
   let pendingAlerts = []
   let alertCutoff = 0
+  const sbRun = createStoryboardRun({ episodeId, runId, trigger: 'extract' })
   try { alertCutoff = Number(queryOne('SELECT MAX(id) AS n FROM system_alerts')?.n) || 0 } catch { }
   try {
-    const generated = await withBufferedAlerts(() => generateStoryboard(episode.script_content, project?.art_style || config.defaultArtStyle, assets, {
+    const generated = await withBufferedAlerts(() => runInStoryboardContext(sbRun, () => generateStoryboard(episode.script_content, project?.art_style || config.defaultArtStyle, assets, {
       onProgress: makeReporter(episodeId, SB_TASK.GENERATE),
       styleCategory: styleCategoryOf(project?.art_style || config.defaultArtStyle),
       // 生成路径的校验上下文（画幅/剧本/角色描述）——缺它 F4/C1/C5 在生成路径静默跳过。
@@ -648,7 +675,7 @@ router.post('/storyboard', async (req, res) => {
         }
         return map
       })(),
-    }))
+    })))
     const storyboard = generated.value
     pendingAlerts = generated.alerts
     backfillStoryboardAssets(storyboard, assets)
@@ -677,17 +704,43 @@ router.post('/storyboard', async (req, res) => {
       }
     }
     if (!validation.ok) {
+      const runAlerts = pendingAlerts.slice()
       writeBufferedAlerts(pendingAlerts, episodeId)
       pendingAlerts = []
       // Fix2：整集已生成完但被校验拒绝——续传检查点使命结束（下次全新生成，避免
       // 复读被拒内容造成"重跑还是失败"的死循环）。
       clearSceneCheckpoints(episodeId)
+      // 422 也落未确认草稿（2026-12-27）：草稿可编辑/可确认，不能只在客户端兜底保存；
+      // 保存失败不影响 422 返回体，前端再走原兜底保存路径。
+      let draftSaved = false
+      try {
+        const r = saveStoryboardDocument(episodeId, {
+          storyboardScenes: storyboard.scenes,
+          storyboard_confirmed: false,
+          storyboard_source: 'generated',
+        })
+        draftSaved = !r.error
+        if (r.error) console.warn('[storyboard] 422 草稿自动落库失败，交由前端兜底保存:', r.body)
+      } catch (saveErr) {
+        console.warn('[storyboard] 422 草稿自动落库异常，交由前端兜底保存:', saveErr.message)
+      }
+      const validationShots = (storyboard.scenes || []).flatMap((scene) => scene.shots || [])
+      sbRun.finish({
+        status: 'draft_invalid',
+        saved: draftSaved,
+        validationErrorCount: (validation.errors || []).length,
+        semanticPending: validationShots.filter((shot) => shot?.semanticReview?.status !== 'pass').length,
+        sceneCount: (storyboard.scenes || []).length,
+        shotCount: validationShots.length,
+        failure: failureSummary({ validationErrors: validation.errors, alerts: runAlerts }),
+      })
       return res.status(422).json({
         error: formatStoryboardValidationError(validation),
         code: 'STORYBOARD_CONTRACT_INVALID',
         errors: validation.errors,
         warnings: validation.warnings,
         storyboard,
+        saved: draftSaved,
       })
     }
     const durationBatch = await withBufferedAlerts(async () => { alertDurationClamps(episodeId, storyboard) })
@@ -696,6 +749,7 @@ router.post('/storyboard', async (req, res) => {
     // 再调保存，生成中途刷新/断网会让结果无人落库（实测用户刷新丢整集分镜）。
     // 落库失败不丢结果：saved=false 交回前端走原保存路径兜底。
     let saved = false
+    let saveFailureReason = ''
     try {
       const r = saveStoryboardDocument(episodeId, {
         storyboardScenes: storyboard.scenes,
@@ -703,9 +757,27 @@ router.post('/storyboard', async (req, res) => {
         storyboard_source: 'generated',
       })
       saved = !r.error
-      if (r.error) console.warn('[storyboard] 生成后落库失败，交由前端保存兜底:', r.body)
+      if (r.error) {
+        saveFailureReason = String(r.body?.error || '保存校验未通过')
+        console.warn('[storyboard] 生成后落库失败，交由前端保存兜底:', r.body)
+      }
     } catch (saveErr) {
+      saveFailureReason = String(saveErr?.message || saveErr)
       console.warn('[storyboard] 生成后落库异常，交由前端保存兜底:', saveErr.message)
+    }
+    // 防全损兜底（2026-12-28）：前端 25 分钟超时或断连放弃后，前端兜底保存根本不会触发；
+    // 若服务端落库再失败，整集已生成的分镜会随响应丢失。保存未成功时强制落一份完整备份到 tasksDir。
+    if (!saved) {
+      try {
+        fs.mkdirSync(tasksDir, { recursive: true })
+        const backupPath = path.join(tasksDir, `storyboard-unsaved-ep${episodeId}-${Date.now()}.json`)
+        fs.writeFileSync(backupPath, JSON.stringify({ episodeId, savedAt: new Date().toISOString(), reason: saveFailureReason, storyboard }, null, 2), 'utf8')
+        recordAlert({
+          episodeId, source: 'generateStoryboard', level: 'warn',
+          message: `分镜已生成但服务端自动落库未成功（${saveFailureReason || '未知原因'}），已备份完整结果，若前端兜底保存也未成功可据此恢复`,
+          detail: backupPath,
+        })
+      } catch { /* 备份失败不阻断原响应 */ }
     }
     // 只有新版分镜落库成功才替换旧版提醒；随后按新镜号绑定本轮生成期告警。
     // Fix2：完整落库 → 检查点使命结束并清除——下次「重新提取」全新生成（用户重新
@@ -720,18 +792,32 @@ router.post('/storyboard', async (req, res) => {
       ready: false,
       semanticPending: storyboard.scenes.flatMap((scene) => scene.shots || []).filter((shot) => shot.semanticReview?.status !== 'pass').map((shot) => shot.shotNumber),
     }
+    const successShots = (storyboard.scenes || []).flatMap((scene) => scene.shots || [])
+    sbRun.finish({
+      status: 'success',
+      saved,
+      validationErrorCount: 0,
+      semanticPending: Number(readiness?.semanticPending) || 0,
+      sceneCount: (storyboard.scenes || []).length,
+      shotCount: successShots.length,
+      failure: {},
+    })
     res.json({ success: true, storyboard, unmatched: storyboard.unmatched || [], validation, saved, readiness })
-    ok = true
+    ok = saved
+    if (!saved) failureMessage = saveFailureReason || '自动落库未成功（结果已备份并交由前端保存兜底）'
   } catch (err) {
     failureMessage = String(err?.message || err).slice(0, 500)
+    const catchAlerts = pendingAlerts.slice()
     writeBufferedAlerts(pendingAlerts, episodeId)
     pendingAlerts = []
     // 部分成果兜底（2026-12-26）：生成中途失败但已有完成场时，把已完成场按未确认草稿落库，
     // 500 不再等于零产出。仅在本集还没有分镜时落库——绝不覆盖用户已有成果；
     // 检查点保留，重新提取仍可续传剩余场次。
     let partialScenes = 0
+    let completedCount = 0
     try {
       const completed = Array.isArray(err?.partialScenes) ? err.partialScenes : []
+      completedCount = completed.length
       const existing = Number(queryOne('SELECT COUNT(*) AS n FROM storyboard_scenes WHERE episode_id = ?', [episodeId])?.n) || 0
       if (completed.length && !existing) {
         const partial = { scenes: completed }
@@ -766,7 +852,20 @@ router.post('/storyboard', async (req, res) => {
         detail: String(err?.stack || '').slice(0, 2000),
       })
     } catch { /* 告警落库失败不阻断错误响应 */ }
-    res.status(500).json({ error: err.message, partial: partialScenes > 0, partialScenes })
+    sbRun.finish({
+      status: completedCount > 0 ? 'partial' : 'failed',
+      saved: partialScenes > 0,
+      errorMessage: failureMessage,
+      sceneCount: completedCount,
+      failure: failureSummary({ alerts: catchAlerts, error: failureMessage }),
+    })
+    res.status(500).json({
+      error: err.message,
+      partial: partialScenes > 0,
+      partialScenes,
+      resumable: completedCount > 0,
+      completedScenes: completedCount,
+    })
   } finally {
     finishProgress(episodeId, SB_TASK.GENERATE, {
       phase: PHASE.DONE,
@@ -819,16 +918,17 @@ router.post('/storyboard-from-file', async (req, res) => {
   })
 
   let ok = false
+  const fileRun = createStoryboardRun({ episodeId, trigger: 'from_file' })
   try {
     const reviewContext = loadStoryboardReviewContext(episodeId)
-    const storyboard = await generateStoryboardFromFile(fileContent, project?.art_style || config.defaultArtStyle, assets, {
+    const storyboard = await runInStoryboardContext(fileRun, () => generateStoryboardFromFile(fileContent, project?.art_style || config.defaultArtStyle, assets, {
       onProgress: makeReporter(episodeId, SB_TASK.FROM_FILE),
       styleCategory: styleCategoryOf(project?.art_style || config.defaultArtStyle),
       episodeId,
       script: episode.script_content,
       reviewAssets: reviewContext.assets,
       reviewScopes: reviewContext.scriptScenes.map((scene) => scopeForStoryboardScene(reviewContext, { scriptSceneId: scene.id, scene_number: scene.scene_number })),
-    })
+    }))
     backfillStoryboardAssets(storyboard, assets)
     backfillStoryboardSpace(storyboard, scenes)
     const validation = validateStoryboardImport(storyboard, {
@@ -847,6 +947,14 @@ router.post('/storyboard-from-file', async (req, res) => {
       validation.ok = false
     }
     if (!validation.ok) {
+      fileRun.finish({
+        status: 'draft_invalid',
+        saved: false,
+        validationErrorCount: (validation.errors || []).length,
+        sceneCount: (storyboard.scenes || []).length,
+        shotCount: (storyboard.scenes || []).flatMap((scene) => scene.shots || []).length,
+        failure: failureSummary({ validationErrors: validation.errors }),
+      })
       return res.status(422).json({
         error: formatStoryboardValidationError(validation),
         code: 'STORYBOARD_CONTRACT_INVALID',
@@ -858,6 +966,15 @@ router.post('/storyboard-from-file', async (req, res) => {
     alertDurationClamps(episodeId, storyboard)
     // 注意：本路由不落库——文件导入是「解析→预览→用户确认导入」三段式，确认前保存会让
     // 取消键失效。落库仍由前端确认后走 POST /:id/storyboard。
+    fileRun.finish({
+      status: 'success',
+      saved: false,
+      validationErrorCount: 0,
+      semanticPending: (storyboard.scenes || []).flatMap((scene) => scene.shots || []).filter((shot) => shot.semanticReview?.status !== 'pass').length,
+      sceneCount: (storyboard.scenes || []).length,
+      shotCount: (storyboard.scenes || []).flatMap((scene) => scene.shots || []).length,
+      failure: {},
+    })
     res.json({ success: true, storyboard, unmatched: storyboard.unmatched || [], validation })
     ok = true
   } catch (err) {
@@ -868,6 +985,12 @@ router.post('/storyboard-from-file', async (req, res) => {
         detail: String(err?.stack || '').slice(0, 2000),
       })
     } catch { /* 告警落库失败不阻断错误响应 */ }
+    fileRun.finish({
+      status: 'failed',
+      saved: false,
+      errorMessage: String(err?.message || err).slice(0, 500),
+      failure: failureSummary({ error: err?.message || err }),
+    })
     res.status(500).json({ error: err.message })
   } finally {
     finishProgress(episodeId, SB_TASK.FROM_FILE, {

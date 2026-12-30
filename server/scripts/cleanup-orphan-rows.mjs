@@ -39,7 +39,8 @@ const TARGETS = [
   ['project_asset_aliases', `NOT EXISTS(SELECT 1 FROM projects p WHERE p.id = project_asset_aliases.project_id)`, false],
   ['shot_versions', `NOT EXISTS(SELECT 1 FROM shots s WHERE s.id = shot_versions.shot_id)`, false],
   ['shot_prompt_snapshots', `NOT EXISTS(SELECT 1 FROM shots s WHERE s.id = shot_prompt_snapshots.shot_id)`, false],
-  ['asset_image_history', `asset_type = 'character' AND NOT EXISTS(SELECT 1 FROM characters c WHERE c.id = asset_image_history.asset_id)`, false],
+  // 角色图片历史的 asset_id 是项目主档 id（project_characters.id），不是集级 characters 行 id
+  ['asset_image_history', `asset_type = 'character' AND NOT EXISTS(SELECT 1 FROM project_characters pc WHERE pc.id = asset_image_history.asset_id)`, false],
   ['asset_image_history', `asset_type = 'prop' AND NOT EXISTS(SELECT 1 FROM props p WHERE p.id = asset_image_history.asset_id)`, false],
   ['asset_image_history', `asset_type = 'scene' AND NOT EXISTS(SELECT 1 FROM scenes s WHERE s.id = asset_image_history.asset_id)`, false],
   ['ai_calls', `episode_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM episodes e WHERE e.id = ai_calls.episode_id)`, true],

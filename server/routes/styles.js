@@ -195,6 +195,7 @@ router.post('/', (req, res) => {
   const cat = query('SELECT * FROM style_categories WHERE category_key = ?', [targetCategoryKey])[0]
   if (!cat) return res.status(400).json({ error: `画风分类不存在：${targetCategoryKey}` })
   let coverPath = ''
+  let writtenCoverUrl = ''
   if (coverBase64) {
     const m = String(coverBase64).match(/^data:image\/(\w+);base64,(.+)$/)
     if (!m) return res.status(400).json({ error: '封面图格式不正确（需为 data:image/xxx;base64,...）' })
@@ -207,38 +208,44 @@ router.post('/', (req, res) => {
     try {
       fs.writeFileSync(filepath, Buffer.from(m[2], 'base64'))
       coverPath = `${uploadsUrl(filename)}`
+      writtenCoverUrl = coverPath
     } catch (e) {
       return res.status(500).json({ error: '封面图保存失败：' + e.message })
     }
   }
   const existingKeys = new Set(query('SELECT preset_key FROM style_presets').map((r) => r.preset_key))
   const presetKey = toPresetKey(trimmedLabel, existingKeys)
+  let result
   try {
-    const result = execute(
+    result = execute(
       `INSERT INTO style_presets
        (category_key, preset_key, label, label_en, label_ja, label_ko, emoji, prompt, slots_json, cover_path, sort_order, source, is_draft)
        VALUES (?, ?, ?, '', '', '', ?, ?, ?, ?, ?, 'USER', ?)`,
       [targetCategoryKey, presetKey, trimmedLabel, emoji || '', trimmedPrompt, slotsJson, coverPath, 0, isDraft ? 1 : 0]
     )
-    const created = {
-      key: presetKey,
-      label: trimmedLabel,
-      labelEn: '',
-      emoji: emoji || '',
-      prompt: trimmedPrompt,
-      slots: slotsParsed.slots || {},
-      coverUrl: coverPath,
-      sortOrder: 0,
-      source: 'USER',
-      category: targetCategoryKey,
-      isDraft,
-    }
-    res.json({ ok: true, id: result.lastInsertRowid, style: created })
-    refreshStylePromptEn(presetKey, { label: trimmedLabel, labelEn: '', prompt: trimmedPrompt, expectPrompt: trimmedPrompt })
-    if (slotsParsed.slots) refreshStyleSlotsEn(presetKey, { label: trimmedLabel, slots: slotsParsed.slots, expectSlotsJson: slotsJson })
   } catch (e) {
+    // 落库失败：本次新写封面无人引用，立即回收，避免落盘孤儿
+    if (writtenCoverUrl) {
+      try { removeCoverFile(writtenCoverUrl) } catch { /* 清理失败不掩盖原始错误 */ }
+    }
     return res.status(500).json({ error: '保存失败：' + e.message })
   }
+  const created = {
+    key: presetKey,
+    label: trimmedLabel,
+    labelEn: '',
+    emoji: emoji || '',
+    prompt: trimmedPrompt,
+    slots: slotsParsed.slots || {},
+    coverUrl: coverPath,
+    sortOrder: 0,
+    source: 'USER',
+    category: targetCategoryKey,
+    isDraft,
+  }
+  res.json({ ok: true, id: result.lastInsertRowid, style: created })
+  refreshStylePromptEn(presetKey, { label: trimmedLabel, labelEn: '', prompt: trimmedPrompt, expectPrompt: trimmedPrompt })
+  if (slotsParsed.slots) refreshStyleSlotsEn(presetKey, { label: trimmedLabel, slots: slotsParsed.slots, expectSlotsJson: slotsJson })
 })
 
 router.patch('/:key', (req, res) => {
@@ -290,10 +297,10 @@ router.patch('/:key', (req, res) => {
   }
 
   let coverPath = existing.cover_path
+  let writtenCoverUrl = ''
   const coverBase64 = body.coverBase64
   if (coverBase64 !== undefined) {
     if (coverBase64 === '') {
-      if (existing.cover_path) removeCoverFile(existing.cover_path)
       coverPath = ''
     } else {
       const m = String(coverBase64).match(/^data:image\/(\w+);base64,(.+)$/)
@@ -306,8 +313,8 @@ router.patch('/:key', (req, res) => {
       const filepath = path.join(uploadsDir, filename)
       try {
         fs.writeFileSync(filepath, Buffer.from(m[2], 'base64'))
-        if (existing.cover_path) removeCoverFile(existing.cover_path)
         coverPath = `${uploadsUrl(filename)}`
+        writtenCoverUrl = coverPath
       } catch (e) {
         return res.status(500).json({ error: '封面图保存失败：' + e.message })
       }
@@ -320,10 +327,10 @@ router.patch('/:key', (req, res) => {
   // body.isDraft 显式传入时用之；未传保持原值（仅改正文/封面不碰草稿态）。
   const isDraftNext = body.isDraft !== undefined ? (body.isDraft ? 1 : 0) : (existing.is_draft || 0)
 
+  // 槽位一旦改动，旧英文缓存即刻作废（编译读旧译本会与新中文槽位不一致）；
+  // 新译本由下方 refreshStyleSlotsEn 异步回填。
+  const slotsChanged = body.slots !== undefined && slotsJsonNext !== String(existing.slots_json || '')
   try {
-    // 槽位一旦改动，旧英文缓存即刻作废（编译读旧译本会与新中文槽位不一致）；
-    // 新译本由下方 refreshStyleSlotsEn 异步回填。
-    const slotsChanged = body.slots !== undefined && slotsJsonNext !== String(existing.slots_json || '')
     if (promptChanged) {
       execute(
         `UPDATE style_presets SET label = ?, prompt = ?, emoji = ?, cover_path = ?, slots_json = ?, slots_en_json = CASE WHEN ? THEN '' ELSE slots_en_json END, prompt_en = '', is_draft = ? WHERE preset_key = ?`,
@@ -335,33 +342,41 @@ router.patch('/:key', (req, res) => {
         [trimmedLabel, trimmedPrompt, emoji, coverPath, slotsJsonNext, slotsChanged ? 1 : 0, isDraftNext, key]
       )
     }
-    const updated = {
-      key,
-      label: trimmedLabel,
-      labelEn: existing.label_en,
-      emoji,
-      prompt: trimmedPrompt,
-      slots: (() => { try { return JSON.parse(slotsJsonNext || '{}') } catch { return {} } })(),
-      coverUrl: coverPath,
-      sortOrder: existing.sort_order,
-      source: 'USER',
-      category: existing.category_key,
-      isDraft: !!isDraftNext,
-    }
-    res.json({ ok: true, style: updated })
-    if (promptChanged) {
-      refreshStylePromptEn(key, {
-        label: trimmedLabel,
-        labelEn: existing.label_en || '',
-        prompt: trimmedPrompt,
-        expectPrompt: trimmedPrompt,
-      })
-    }
-    if (slotsChanged && slotsJsonNext) {
-      refreshStyleSlotsEn(key, { label: trimmedLabel, slots: JSON.parse(slotsJsonNext), expectSlotsJson: slotsJsonNext })
-    }
   } catch (e) {
+    // 落库失败：本次新写封面（若有）无人引用立即回收；旧封面此时尚未删除，库内引用不断链
+    if (writtenCoverUrl) {
+      try { removeCoverFile(writtenCoverUrl) } catch { /* 清理失败不掩盖原始错误 */ }
+    }
     return res.status(500).json({ error: '更新失败：' + e.message })
+  }
+  // 库行已切到新封面/已清空后再回收旧封面文件（落库失败不会出现库内仍指向已删文件）
+  if (existing.cover_path && existing.cover_path !== coverPath) {
+    try { removeCoverFile(existing.cover_path) } catch (e) { console.warn('[styles] 回收旧封面文件失败:', e.message) }
+  }
+  const updated = {
+    key,
+    label: trimmedLabel,
+    labelEn: existing.label_en,
+    emoji,
+    prompt: trimmedPrompt,
+    slots: (() => { try { return JSON.parse(slotsJsonNext || '{}') } catch { return {} } })(),
+    coverUrl: coverPath,
+    sortOrder: existing.sort_order,
+    source: 'USER',
+    category: existing.category_key,
+    isDraft: !!isDraftNext,
+  }
+  res.json({ ok: true, style: updated })
+  if (promptChanged) {
+    refreshStylePromptEn(key, {
+      label: trimmedLabel,
+      labelEn: existing.label_en || '',
+      prompt: trimmedPrompt,
+      expectPrompt: trimmedPrompt,
+    })
+  }
+  if (slotsChanged && slotsJsonNext) {
+    refreshStyleSlotsEn(key, { label: trimmedLabel, slots: JSON.parse(slotsJsonNext), expectSlotsJson: slotsJsonNext })
   }
 })
 
@@ -375,6 +390,12 @@ router.delete('/:key', (req, res) => {
     return res.status(403).json({ error: '系统内置画风不可删除' })
   }
 
+  try {
+    execute('DELETE FROM style_presets WHERE preset_key = ?', [key])
+  } catch (e) {
+    return res.status(500).json({ error: '删除失败：' + e.message })
+  }
+  // 行已删除后再回收封面文件：删除失败时库内引用不断链
   if (existing.cover_path) {
     try {
       removeCoverFile(existing.cover_path)
@@ -382,13 +403,7 @@ router.delete('/:key', (req, res) => {
       console.warn('[styles] 删除封面文件失败:', e.message)
     }
   }
-
-  try {
-    execute('DELETE FROM style_presets WHERE preset_key = ?', [key])
-    res.json({ ok: true, key })
-  } catch (e) {
-    return res.status(500).json({ error: '删除失败：' + e.message })
-  }
+  res.json({ ok: true, key })
 })
 
 function removeCoverFile(coverPath) {

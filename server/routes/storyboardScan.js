@@ -8,7 +8,7 @@ import { getQualitySummary, recordQualitySnapshot, loadLockedShotNumbers } from 
 import { validateStoryboardPerformance, validateStoryboardDocument } from '../ai/storyboardContractValidator.js'
 import { loadSceneSpatialGroups } from '../ai/sceneAnchors.js'
 import { loadPerfContext } from '../ai/perfContext.js'
-import { isUserActionable } from '../ai/contractUserView.js'
+import { isUserActionable, buildIssueUserGuide } from '../ai/contractUserView.js'
 import { parseScriptDocument } from '../ai/scriptDocument.js'
 import { buildScriptBeats } from '../ai/scriptBeats.js'
 import { computeBeatCoverage, validateScriptBeatContract } from '../ai/scriptBeatCoverage.js'
@@ -65,7 +65,8 @@ function runBeatShadowScan(episodeId) {
 
 function scanContractIssues(episodeId) {
   const shots = query(
-    `SELECT s.* FROM shots s JOIN storyboard_scenes ss ON ss.id = s.storyboard_scene_id
+    `SELECT s.*, (SELECT g.segment_number FROM segments g WHERE g.id = s.segment_id) AS segment_number
+     FROM shots s JOIN storyboard_scenes ss ON ss.id = s.storyboard_scene_id
      WHERE ss.episode_id = ? ORDER BY ss.scene_number, s.start_time, s.id`,
     [episodeId]
   )
@@ -195,17 +196,17 @@ function scanContractIssues(episodeId) {
     if (status !== 'pass') semanticSummary.pending++
     semanticSummary.shots.push({ shotId: shot.id, shotNumber: shot.shot_number, ...shot.semanticReviewState })
     if (status === 'pass') continue
-    // 创作期语义复核降为建议（2026-11-23）：LLM 复核员对同一稿会稳定地误判（眨眼=睡眠、
-    // 构图取舍=空间矛盾），双次复核也会一致误判——它不适合当硬门禁。硬门禁只留确定性
-    // 机检与计划期复核；创作期复核意见以黄条提示，人工判断后可照常确认/出片。
+    // 2026-11-23 裁定：确认不整集拦截，冲突镜以黄条定位（semanticSummary 同步记账）；
+    // 但出片闸 evaluateVideoSemanticGate 对 clear-conflict 硬拦且 confirmUnverified 不放行。
+    // 黄条文案必须如实写明「该镜出片前需修正」，不能写「不阻断出片/可忽略」误导用户点出片撞 422。
     if (status === 'clear-conflict') {
-      semanticWarnings.push({ code: 'SEMANTIC_REVIEW_SUGGESTION',
-        message: `镜 ${shot.shot_number}：语义复核提出待核对意见（不阻断确认/出片，建议逐条看一眼，确认无碍可忽略）`,
+      semanticWarnings.push({ code: 'SEMANTIC_REVIEW_SUGGESTION', shotId: shot.id,
+        message: `镜 ${shot.shot_number}：语义复核发现与原文冲突的待修正项（该镜出片前需先修正；不影响本集确认与其它镜头出片）`,
         shotNumber: shot.shot_number })
       continue
     }
     const [code, message] = messages[status] || messages.not_checked
-    const issue = { code, message: `镜 ${shot.shot_number}：${message}`, shotNumber: shot.shot_number }
+    const issue = { code, message: `镜 ${shot.shot_number}：${message}`, shotNumber: shot.shot_number, shotId: shot.id }
     semanticWarnings.push(issue)
   }
   return {
@@ -230,10 +231,11 @@ export function applyContractScan(episodeId) {
   if (!shots.length) return { shots, result, issues: [], scannedAt, semanticSummary }
 
   // 按镜归组 + 回写（无命中的镜也写空结果，清掉历史命中）
+  const shotNumById = new Map(shots.map((s) => [Number(s.id), String(s.shot_number || '')]))
   const issueMap = new Map()
   const absorb = (list, key) => {
     for (const it of list) {
-      const num = String(it.shotNumber || '')
+      const num = String(it.shotNumber || (it.shotId != null ? shotNumById.get(Number(it.shotId)) || '' : ''))
       if (!issueMap.has(num)) issueMap.set(num, { errors: [], warnings: [] })
       issueMap.get(num)[key].push({
         code: it.code,
@@ -303,23 +305,54 @@ router.post('/:episodeId/storyboard/scan-contract', (req, res) => {
   // 不进用户面板；QG/契约类 WARN 保留，供用户参考（只报不改，不计入红条）。
   const shotIdByNumber = new Map(shots.map((s) => [String(s.shot_number || ''), s.id]))
   const resolveIssueShotId = (it) => it.shotId ?? shotIdByNumber.get(String(it.shotNumber || '')) ?? null
+  // 小白卡视图 guide（2026-12-28）：文案与选项单一事实源 contractUserView.buildIssueUserGuide。
+  // 原 code/message 原样保留（前端 isPositionIssueItem 等判据继续读原 message），guide 只供展示与跳转。
+  const shotById = new Map(shots.map((s) => [Number(s.id), s]))
+  const prevShotById = new Map()
+  const idxByShotId = new Map()
+  for (let i = 0; i < shots.length; i += 1) {
+    prevShotById.set(Number(shots[i].id), i > 0 ? shots[i - 1] : null)
+    idxByShotId.set(Number(shots[i].id), i)
+  }
+  const hasLockedShots = shots.some((s) => Number(s.locked) === 1)
+  const withGuide = (it) => {
+    const shotId = resolveIssueShotId(it)
+    const shotRow = shotId != null ? (shotById.get(Number(shotId)) || null) : null
+    const key = `${shotRow?.id || it.shotNumber || ''}:${it.code}:${idxByShotId.get(Number(shotRow?.id)) ?? 0}`
+    return {
+      code: it.code, message: it.message, shotNumber: String(it.shotNumber || shotRow?.shot_number || ''), shotId,
+      guide: buildIssueUserGuide(it, {
+        key, shotRow, prevShotRow: shotRow ? prevShotById.get(Number(shotRow.id)) : null, hasLockedShots,
+      }),
+    }
+  }
   const userWarnings = (result.warnings || [])
     .filter(isUserActionable)
-    .map((w) => ({ code: w.code, message: w.message, shotNumber: String(w.shotNumber || ''), shotId: resolveIssueShotId(w) }))
+    .map(withGuide)
 
   // 用户可见的 ERROR 明细（2026-11-23）：此前只返回 userIssueCount 这个数字，前端红条仅显示
   // 「发现 N 处质检问题」，不列具体是哪一镜、错在哪——用户点「修复」才知道，而无法自动修复的
   // 项（如 CHARACTER_APPEARANCE_CONFLICT）连修都修不了，等于看不到诊断。明细与计数同用
   // isUserActionable 单一口径，避免前端自建第二份过滤规则。
-  const userErrors = (result.errors || [])
-    .filter(isUserActionable)
-    .map((e) => ({ code: e.code, message: e.message, shotNumber: String(e.shotNumber || ''), shotId: resolveIssueShotId(e) }))
+  // 同镜同 code 去重（本路由注释声明 userIssueCount 与 auto-fix remaining 同口径）：多层校验偶发
+  // 对同一镜同一码各报一条时，不去重会让红条计数 > remaining 清单去重后的合计数。
+  const shotNumByIdForErr = new Map(shots.map((s) => [Number(s.id), String(s.shot_number || '')]))
+  const seenErrKey = new Set()
+  const userErrors = []
+  for (const it of (result.errors || [])) {
+    if (!isUserActionable(it)) continue
+    const num = String(it.shotNumber || (it.shotId != null ? shotNumByIdForErr.get(Number(it.shotId)) || '' : ''))
+    const k = `${num}:${it.code}`
+    if (seenErrKey.has(k)) continue
+    seenErrKey.add(k)
+    userErrors.push(withGuide(it))
+  }
 
   res.json({
     ok: true,
     scannedAt,
     issues,
-    userIssueCount: result.errors.filter(isUserActionable).length,
+    userIssueCount: userErrors.length,
     userWarnings,
     userErrors,
     semanticSummary,

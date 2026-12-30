@@ -22,6 +22,7 @@ import { filterOffscreenStateEntries } from './videoSemantics.js'
 import { applyContractScan } from '../routes/storyboardScan.js'
 import { recordAlert } from './alerts.js'
 import { stripCjkParentheticals } from './shared.js'
+import { parseStateArray, stateValue } from '../../shared/storyboardState.js'
 
 // 版本快照 diff 排除集：这些列由系统派生/回写，其变化不代表"用户编辑了分镜内容"。
 // B3 噪声治理（2026-11-03 ep41 实证）：无编辑保存曾致 19/19 镜头全量升版——
@@ -316,6 +317,11 @@ export function healFinalFrameAnchors(episodeId) {
   const healed = []
   const NON_STANDING_POSTURES = new Set(['seated', 'kneeling', 'prone', 'lying'])
   for (const s of rows) {
+    // 自愈作用域与校验器 FINAL_FRAME_NOT_ENGLISH / FINAL_FRAME_STATE_MISMATCH 完全一致：
+    // 只对带合法 final 结构的存量英文镜跑英文锚点补写与英文注脚清洗。新契约 final_frame 是中文，
+    // 原先对全量镜直接跑 stripCjkParentheticals（剥掉一切含中文的括号）会把中文合法姿态括注
+    // （如「甲站在门口（双手持剑）」）误删成「甲站在门口」，静默丢失创作信息。
+    if (parseStateArray(stateValue(s, 'final')).status !== 'valid') continue
     let ffCurrent = String(s.final_frame || '')
     // 中文注脚清洗（2026-11-05 ep47 镜1-2 实证）：`Yi Er (一二)` / `Bubu (布布)` 这类
     // LLM 手写注脚违反 final_frame 纯 ASCII 硬约束，且能穿过 finalFrameHasUndeclaredChinese

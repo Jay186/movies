@@ -1,6 +1,6 @@
 import { Router } from 'express'
 import { config } from '../config.js'
-import { uploadsUrl, uploadsDir, composeRelName } from '../paths.js'
+import { uploadsUrl, uploadsDir, composeRelName, serverDir } from '../paths.js'
 import path from 'node:path'
 import fs from 'node:fs'
 import { query, queryOne, execute, transaction } from '../db.js'
@@ -8,7 +8,7 @@ import { isAutoBgmCueRow } from '../ai/bgmAutoCue.js'
 
 import { extractBlockingForScene, assembleBlockingPlan } from '../ai/doubao.js'
 import { assertScriptConfirmed } from '../ai/guards.js'
-import { uploadsUrlToAbs, segmentContentFpById } from '../ai/shared.js'
+import { uploadsUrlToAbs, segmentContentFpById, filterUnreferencedUploadUrls, moveUploadsToTrash, cleanupStaleUploadTempDirs } from '../ai/shared.js'
 import { segmentVideoReview } from '../ai/videoReview.js'
 import { listAlerts, countUnresolved, resolveAlert, resolveAlertsByShot, resolveAlertsByScene, recordAlert } from '../ai/alerts.js'
 import { mergeMasterIntoEpisodeCharacters } from '../characterLibrary.js'
@@ -16,6 +16,7 @@ import { measureLoudness, normalizeFinalLoudness, FINAL_TARGET } from '../audioL
 import { runFfmpeg, probeTailStillness, detectSilences, detectSilencesRms, probeSpeechTailCut } from '../ai/ffmpeg.js'
 import { qcVideoFile } from '../ai/qcRender.js'
 import { decideSeamDissolve, tailHoldTrimSafe } from '../ai/postHooks.js'
+import { isLocalRenderShot } from '../ai/titleCard.js'
 
 const router = Router()
 
@@ -196,6 +197,27 @@ router.get('/video/compositions', (req, res) => {
   }
 })
 
+// 删除一条已导出整集（2026-12-29）：删记录行 + 文件移入 _video_trash，
+// 与删分镜成片同口径（软删文件、硬删记录），不硬删磁盘文件。
+router.delete('/video/compositions/:id', (req, res) => {
+  const id = Number(req.params.id)
+  if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'id 必填且为正整数' })
+  try {
+    const row = queryOne('SELECT id, episode_id, url FROM compose_outputs WHERE id = ?', [id])
+    if (!row) return res.status(404).json({ error: '导出记录不存在' })
+    execute('DELETE FROM compose_outputs WHERE id = ?', [id])
+    // 先删行再判引用：这条记录本身可能就是该文件的唯一引用。
+    const movedFiles = moveUploadsToTrash(
+      filterUnreferencedUploadUrls([row.url]),
+      path.join(serverDir, '..', '_video_trash', `compose_${Date.now()}`),
+    )
+    res.json({ success: true, id, episodeId: Number(row.episode_id) || null, movedFiles })
+  } catch (err) {
+    console.error('[删除导出整集失败]', err)
+    res.status(500).json({ error: err.message || '删除导出整集失败' })
+  }
+})
+
 // 各段画幅一致性（2026-12-16）：画幅是项目级设置，做到一半改过项目画幅，旧段会保留旧画幅。
 // 归一化按面积最大的段定目标尺寸，其余段缩放后用黑边补齐——竖屏段混进横屏成片就是左右
 // 两条黑边，成片能出但画面铺不满，用户自己看不出原因。按探测到的真实宽高比分簇：
@@ -263,9 +285,29 @@ router.post('/video/compose', async (req, res) => {
      ORDER BY ss.scene_number, g.segment_number, g.id`,
     [episodeId]
   )
+  // 含本地字卡/静帧的混合段：段视频已由 concatRunsToMp4 按帧精确拼好（实拍子串整数秒不裁尾 + 本地精确帧），
+  // 不再按 Σ计划镜长（segments.duration）二次裁切，否则会把整数秒对齐多出来的实拍尾部在导出时砍回去。
+  const localRenderSegIds = new Set()
+  {
+    const segShotRows = query(
+      `SELECT t.segment_id, t.characters, t.dialogue, t.human_voice, t.duration, t.action_note, t.frame_url, t.keyframe_url,
+              t.script_span, t.description
+         FROM shots t JOIN segments g ON g.id = t.segment_id JOIN storyboard_scenes ss ON ss.id = g.storyboard_scene_id
+        WHERE ss.episode_id = ? AND t.segment_id IS NOT NULL`,
+      [episodeId]
+    )
+    const bySeg = new Map()
+    for (const r of segShotRows) {
+      if (!bySeg.has(r.segment_id)) bySeg.set(r.segment_id, [])
+      bySeg.get(r.segment_id).push(r)
+    }
+    for (const [segId, rows] of bySeg.entries()) if (rows.some(isLocalRenderShot)) localRenderSegIds.add(Number(segId))
+  }
   const withVideo = allShots.filter((s) => s.video_url && String(s.video_url).trim())
+  // missingShots 与下方合成探测（uploadsUrlToAbs 为 null 即报视频文件缺失）同口径：
+  // 本地文件已清理的分镜在 409 预检阶段就如实列出，不再等确认导出后才 400 中断。
   const missingShots = allShots
-    .filter((s) => !withVideo.some((v) => v.id === s.id))
+    .filter((s) => !String(s.video_url || '').trim() || !uploadsUrlToAbs(s.video_url, uploadsDir))
     .map((s) => s.shot_number || String(s.id))
   if (!withVideo.length) {
     return res.status(400).json({ error: '还没有已生成的镜头视频，请先出片' })
@@ -323,7 +365,7 @@ router.post('/video/compose', async (req, res) => {
       // 可带显式强制参数继续（与其它质检告警同一个 allowQualityIssues 口子）。
       qualityAlerts.push({
         id: 0, level: 'error', source: 'qc-status', shotNumber: r.shot_number,
-        message: `段 ${r.shot_number} 角色身份质检未通过（qc_status=fail）：逐帧比对发现角色与设定图不一致，请重出该段后再合成；若人工确认误判，可显式选择忽略质检结果继续`,
+        message: `段 ${r.shot_number} 成片质检未通过（qc_status=fail）：存在角色漂移、语义不符、台词尾部硬切或模型自加切镜等硬伤，请查看该段质检提醒并重出；若人工看片确认误判，可显式选择忽略质检结果继续`,
       })
     } else if (r.qc_status === 'pending') {
       qualityAlerts.push({
@@ -365,6 +407,7 @@ router.post('/video/compose', async (req, res) => {
     })
   }
 
+  cleanupStaleUploadTempDirs()
   const tmpDir = path.join(uploadsDir, `.compose_tmp_${episodeId}_${Date.now()}`)
   fs.mkdirSync(tmpDir, { recursive: true })
   try {
@@ -451,7 +494,9 @@ router.post('/video/compose', async (req, res) => {
       while (normCursor < probes.length) {
         const i = normCursor++
         const p = probes[i]
-        const targetDuration = Math.max(0.1, Number(p.s.duration) || p.duration || 0.1)
+        const targetDuration = localRenderSegIds.has(Number(p.s.id))
+          ? (p.duration || Math.max(0.1, Number(p.s.duration) || 0.1))
+          : Math.max(0.1, Number(p.s.duration) || p.duration || 0.1)
         let holdCut = targetDuration
         const tailShot = { duration: p.s.tail_duration, timing_plan_json: p.s.tail_timing_plan_json, dialogue: p.s.tail_dialogue, action_note: p.s.tail_action_note }
         if (tailHoldTrimSafe(tailShot) && p.duration > targetDuration + 0.01) {

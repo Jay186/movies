@@ -1,6 +1,6 @@
 import path from 'node:path'
 import { createHash } from 'node:crypto'
-import { UPLOADS_URL_SLASH, UPLOADS_PREFIX_RE } from '../paths.js'
+import { UPLOADS_URL_SLASH, UPLOADS_PREFIX_RE, uploadsDir } from '../paths.js'
 import fs from 'node:fs'
 import { isIP } from 'node:net'
 import { lookup } from 'node:dns/promises'
@@ -284,11 +284,31 @@ export function reconcileShotSizeScale(desc, baseShotSizeEn) {
 // 官方 ref-en：正文全英文，仅 <d> 内对白/歌词与画面可见文字保留原语言。
 // 判「中文残留」与清洗残留时先剥 <d>…</d> 块，否则合规的 <d>[Chinese] …</d> 会被误判/误删（2026-12-22）。
 const DIALOGUE_BLOCK_RE = /<d>[\s\S]*?<\/d>/gi
+const VISIBLE_TEXT_QUOTE_RE = /"[^"\n]+"/g
+
+// 官方 base-en §4.5：实物表面画内文字用英文半角双引号包住原语言原文，属于合规原文而非漏翻中文。
+export function stripQuotedVisibleText(text = '') {
+  return String(text || '').replace(VISIBLE_TEXT_QUOTE_RE, '')
+}
+
+// 对 <d> 台词块与 "..." 画内文字块以外的文本执行 fn，块内原文（含中文/标点）原样保留。
+export function protectQuotedSpans(text = '', fn) {
+  const s = String(text || '')
+  const spans = []
+  const re = /(?:<d>[\s\S]*?<\/d>|"[^"\n]+")/gi
+  const masked = s.replace(re, (m) => {
+    spans.push(m)
+    return `\u0000${spans.length - 1}\u0000`
+  })
+  const out = fn(masked)
+  return out.replace(/\u0000(\d+)\u0000/g, (_, i) => spans[Number(i)] ?? '')
+}
+
 export function stripDialogueBlocks(text = '') {
   return String(text || '').replace(DIALOGUE_BLOCK_RE, '')
 }
 export function hasCjkOutsideDialogue(text = '') {
-  return CJK_DIRTY_RE.test(stripDialogueBlocks(text))
+  return CJK_DIRTY_RE.test(stripQuotedVisibleText(stripDialogueBlocks(text)))
 }
 
 export function pickEnglish(s) {
@@ -307,9 +327,9 @@ const cleanCjkChunk = (chunk) => String(chunk || '')
 export function stripResidualCjk(s) {
   const v = clean(s)
   if (!v) return ''
-  if (!/<d>/i.test(v)) return cleanCjkChunk(v)
-  // 逐块处理：<d>…</d> 原样保留，块外照旧清洗（不含 <d> 的输入走上面早退，行为零变化）。
-  const re = new RegExp(DIALOGUE_BLOCK_RE.source, 'gi')
+  if (!/<d>/i.test(v) && !v.includes('"')) return cleanCjkChunk(v)
+  // <d>…</d> 台词与 "..." 画内文字块原样保留，块外照旧清洗。
+  const re = /(?:<d>[\s\S]*?<\/d>|"[^"\n]+")/gi
   const parts = []
   let last = 0
   let m
@@ -342,13 +362,21 @@ export function resolveAssetName(nameEn, nameCn) {
  * @returns {{ text: string, replaced: string[] }}
  */
 export function applyAssetNameMap(text, nameMap) {
-  let out = String(text || '')
+  const src = String(text || '')
   const replaced = []
-  if (!out || !(nameMap instanceof Map) || !nameMap.size) return { text: out, replaced }
+  if (!src || !(nameMap instanceof Map) || !nameMap.size) return { text: src, replaced }
   const entries = [...nameMap.entries()].sort((a, b) => b[0].length - a[0].length)
+  // "..." 画内文字按官方 §4.5 保留原文，不做资产名替换（<d> 内保持既有映射行为不变）。
+  let out = src
+  const quoteSpans = []
+  out = out.replace(VISIBLE_TEXT_QUOTE_RE, (m) => {
+    quoteSpans.push(m)
+    return `\u0000Q${quoteSpans.length - 1}\u0000`
+  })
   for (const [zh, en] of entries) {
     if (out.includes(zh)) { replaced.push(zh); out = out.split(zh).join(en) }
   }
+  out = out.replace(/\u0000Q(\d+)\u0000/g, (_, i) => quoteSpans[Number(i)] ?? '')
   return { text: out, replaced }
 }
 
@@ -396,9 +424,11 @@ export function stripCjkParentheticals(text) {
   let out = String(text || '')
   for (let round = 0; round < 3; round++) {
     const next = out
-      // 替换成空格而非空串：全角括号常紧贴单词（`Yi Er（一二）stands`），直接删会粘成
-      // `Yi Erstands`；空格由下面的折叠与标点清理收干净。
-      .replace(/[（(]\s*([^()（）]{1,24}?)\s*[)）]/g, (full, inner) => (/[\u3400-\u9fff]/.test(inner) ? ' ' : full))
+      // 只剥「英文名 + (中文注脚)」形态（括号前紧邻/隔一个空格是 ASCII 字母，如 Yi Er (一二)、Bubu（布布））。
+      // 原先见「含中文括号」就剥，对中文 final_frame 会把合法姿态括注（如「甲站在门口（双手持剑）」）误删成
+      // 「甲站在门口」。中文主体后的括号内容属创作正文，不属英文注脚。
+      // 前导保留原字母并补空格而非空串：全角括号紧贴单词时不会粘成 `Bubustands`，空格由下方折叠收干净。
+      .replace(/([A-Za-z])[ \t]*[（(]\s*([^()（）]{1,24}?)\s*[)）]/g, (full, letter, inner) => (/[\u3400-\u9fff]/.test(inner) ? `${letter} ` : full))
       // 删掉注脚后留下的双空格、以及标点前的悬空空格（"Yi Er  stands" / " , "）
       .replace(/[ \t]{2,}/g, ' ')
       .replace(/\s+([,.;:!?])/g, '$1')
@@ -782,6 +812,52 @@ export function removeLocalUploads(urls, uploadDir) {
   }
 }
 
+// 生成产物的「软删除」：把 uploads 下的文件移入回收目录（保留相对路径），不硬删。
+// 与删集/删项目的 removeLocalUploads（真删）区分；回收目录由调用方给。
+export function moveUploadsToTrash(urls, trashDir) {
+  const root = path.resolve(uploadsDir)
+  let moved = 0
+  for (const u of urls || []) {
+    if (!u || !String(u).startsWith(UPLOADS_URL_SLASH)) continue
+    try {
+      const rel = decodeURIComponent(String(u).split(/[?#]/)[0]).replace(UPLOADS_PREFIX_RE, '')
+      const abs = path.resolve(root, rel)
+      if (abs === root || !abs.startsWith(root + path.sep)) continue
+      if (!fs.existsSync(abs)) continue
+      const dest = path.join(trashDir, rel)
+      fs.mkdirSync(path.dirname(dest), { recursive: true })
+      try {
+        fs.renameSync(abs, dest)
+      } catch {
+        fs.copyFileSync(abs, dest)
+        fs.unlinkSync(abs)
+      }
+      moved++
+    } catch {  }
+  }
+  return moved
+}
+
+// 强杀重启（taskkill /F 不执行 finally）遗留的合成/字卡隐藏临时目录兜底回收。
+// 仅匹配 .compose_tmp_ / .titlecard_tmp_ 前缀且 mtime 早于阈值的目录，不碰任何业务文件。
+export function cleanupStaleUploadTempDirs(rootDir = uploadsDir, maxAgeMs = Number(config.video?.tempScratchMaxAgeMs) || 3600000) {
+  let removed = 0
+  try {
+    const cutoff = Date.now() - Math.max(0, Number(maxAgeMs) || 0)
+    for (const e of fs.readdirSync(rootDir, { withFileTypes: true })) {
+      if (!e.isDirectory() || !/^\.(?:compose_tmp|titlecard_tmp)_/.test(e.name)) continue
+      const abs = path.join(rootDir, e.name)
+      try {
+        const st = fs.statSync(abs)
+        if (st.mtimeMs > cutoff) continue
+        fs.rmSync(abs, { recursive: true, force: true })
+        removed++
+      } catch { }
+    }
+  } catch { }
+  return removed
+}
+
 export function uploadsUrlToAbs(url, uploadDir) {
   if (!url || typeof url !== 'string' || !url.startsWith(UPLOADS_URL_SLASH)) return null
   try {
@@ -965,6 +1041,53 @@ export function perfGoalSegs(raw) {
   return [0, 1, 2, 3].map((i) => parts[i] || '')
 }
 
+// 反应段统一取第 4 段位置（与 perfGoalSegs 一致，不 filter(Boolean) 防空段错位）。
+export function reactionSegmentOf(goal) {
+  return String(perfGoalSegs(goal)[3] || '').trim()
+}
+
+// 反应主体位引导动词前的名字是「被观察/被看向/被递到/被移向的人」，不是反应主体。
+// 含视线/手势/位移指向宾语动词（盯住、移向、压向、递到、绕到等），避免把接收动作的目标误判成接收者；
+// 不含「与/跟/和/让」（「让 X 一惊」的 X 恰是反应者、「A 与 B 齐齐抬头」的 B 也是反应者）。
+const REACTION_OBJECT_LEAD_SHARED_RE = /(?:等待|等候|静候|观察|看向|望向|注视|凝望|留意|看着|注意|打量|面向|朝向|察觉|移向|转向|压向|递到|递给|交到|塞到|绕到|拉到|退到|等|听|看|望|盯)(?:着|了|住)?\s*@?$/
+
+// 反应段的全部画内接收者（2026-12-28）：只认 characters 内、在子句里处于主语位的角色名。
+// 与 reactionReceiverOf（validator/计划硬校验专用，保留「唯一命中才认」）不同：
+// 这里服务于自动时间计划与反应预算提示，多接收者返回全部命中名（去重、按文中出现顺序）；
+// 宾语位（观察/看向 X）与名字包含关系（大白熊内嵌白熊）不计，避免一人拆成两人。
+export function reactionReceiversOf(goal, characters) {
+  const seg = reactionSegmentOf(goal)
+  let rawChars = characters
+  if (typeof rawChars === 'string') {
+    try { const v = JSON.parse(rawChars || '[]'); rawChars = Array.isArray(v) ? v : [] } catch { rawChars = [] }
+  }
+  const names = []
+  for (const item of (Array.isArray(rawChars) ? rawChars : [])) {
+    const name = String((item && typeof item === 'object' ? item.name : item) || '').replace(/^@/, '').trim()
+    if (name && !names.includes(name)) names.push(name)
+  }
+  if (!seg || !names.length) return []
+  const byLength = [...names].sort((a, b) => b.length - a.length)
+  const found = []
+  for (const clause of seg.split(/[，,。；;！!？?\n、]/).map((s) => s.trim()).filter(Boolean)) {
+    const occupied = []
+    for (const name of byLength) {
+      let from = 0
+      while (from <= clause.length - name.length) {
+        const at = clause.indexOf(name, from)
+        if (at < 0) break
+        from = at + 1
+        if (occupied.some(([s, e]) => at < e && at + name.length > s)) continue
+        if (REACTION_OBJECT_LEAD_SHARED_RE.test(clause.slice(Math.max(0, at - 8), at))) continue
+        occupied.push([at, at + name.length])
+        if (!found.includes(name)) found.push(name)
+        break
+      }
+    }
+  }
+  return found
+}
+
 // 统一的「LLM 输出 → JSON 对象」解析入口（2026-11-10 收敛重复实现）。
 // 背景：全库曾有三份各写各的「剥围栏 + 括号配平」提取器（本文件 extractFirstJson、
 // h3PromptTranslator.extractJsonFromText、positivePhrasing._parseRewrites、
@@ -1103,12 +1226,18 @@ export function segmentContentFpById(segmentId) {
 }
 
 export function filterUnreferencedUploadUrls(urls) {
-  const candidates = [...new Set((urls || []).map(String).filter((u) => u.startsWith(UPLOADS_URL_SLASH)))]
+  // 与 removeLocalUploads 按「剥查询串的物理路径」删除保持同一判定单位：库里 props.image_url 常带 ?t= 缓存串，
+  // 而 asset_image_history.image_url 存裸 URL——若按原始字符串比，同一物理文件的裸 URL 候选会被误判「无引用」而删掉仍被 ?t= 引用的活图。
+  const normRef = (u) => {
+    const bare = String(u || '').split(/[?#]/)[0]
+    try { return decodeURIComponent(bare) } catch { return bare }
+  }
+  const candidates = [...new Set((urls || []).map(normRef).filter((u) => u.startsWith(UPLOADS_URL_SLASH)))]
   if (!candidates.length) return []
   const referenced = new Set()
   for (const sql of uploadRefGlobalSql()) {
     try {
-      for (const row of query(sql)) { if (row.u) referenced.add(row.u) }
+      for (const row of query(sql)) { if (row.u) referenced.add(normRef(row.u)) }
     } catch {  }
   }
   return candidates.filter((u) => !referenced.has(u))

@@ -1,4 +1,4 @@
-// 三条生产入口共用的复核调用参数、诊断和证明绑定；不自行调用模型或写库。
+// 三条生产入口共用的复核调用参数、诊断和证明绑定；不自行调用模型或改写分镜内容（降级黄条动态调 recordAlert，避免静态引入 db 改变初始化时机）。
 import { config } from '../config.js'
 import { prepareStoryboardSource, reviewProofForShot } from './storyboardSemanticReview.js'
 import { parseScriptDocument } from './scriptDocument.js'
@@ -46,13 +46,37 @@ export function semanticReviewNotes(result) {
   ].filter(Boolean).join('：')).join('；') || '复核未确认全部镜头内容，请逐项对照本场原文与资产'
 }
 
-export async function prepareSceneReview(scope, assets, options) {
+export async function prepareSceneReview(scope, assets, options = {}) {
   const sourceBaseline = await prepareStoryboardSource(scope, { ...options, assets })
-  if (sourceBaseline.status !== 'prepared') {
+  if (sourceBaseline.status === 'prepared') return { ...options, sourceBaseline }
+  // 剧本拍点本身数据坏了（beats-invalid）必须照旧硬拦；只有 AI 要点提炼失败（facts-failed）才降级：
+  // 直接按拍点原文继续审（审稿提示词本就规定原文与已确认事实高于候选事实），并在 4 个生产入口共同免疫。
+  if (sourceBaseline.errorKind !== 'facts-failed') {
     throw Object.assign(new Error(`本场事实依据尚未准备完成：${sourceBaseline.error || '请重试本场核对'}`),
       { code: 'STORYBOARD_SOURCE_UNPREPARED' })
   }
-  return { ...options, sourceBaseline }
+  // 构造必须通过 sourceFp 匹配（否则 review() 234 行会重调模型）且 facts 恒为数组的 baseline。
+  const beats = (Array.isArray(sourceBaseline.beats) ? sourceBaseline.beats : []).map((beat) => {
+    const base = { ...beat, ordinal: Number(beat.ordinal), sourceText: String(beat.sourceText ?? '').trim() }
+    if ((beat.reviewStatus ?? beat.review_status) === 'confirmed') {
+      const facts = Array.isArray(beat.facts) ? beat.facts : []
+      return { ...base, facts, baselineStatus: 'confirmed' }
+    }
+    if (beat.kind === 'dialogue') return { ...base, facts: [], baselineStatus: 'prepared-empty', emptyReason: '台词原文及说话人由台词解析契约保留' }
+    return { ...base, facts: [], baselineStatus: 'prepared-empty', emptyReason: 'AI 要点提炼失败，本轮按拍点原文核对' }
+  })
+  const fallbackBaseline = { status: 'prepared', sourceFp: sourceBaseline.sourceFp, beats }
+  try {
+    const { recordAlert } = await import('./alerts.js')
+    recordAlert({
+      level: 'warn',
+      source: 'storyboardSemanticReview',
+      episodeId: options?.requestOptions?.usageContext?.episodeId ?? null,
+      message: 'AI 要点提炼失败，已按剧本拍点原文继续核对',
+      detail: String(sourceBaseline.error || '').slice(0, 500),
+    })
+  } catch { /* 降级提醒失败不阻断审稿降级 */ }
+  return { ...options, sourceBaseline: fallbackBaseline, sourceDegraded: true }
 }
 
 export function stampSceneReview(scene, result) {

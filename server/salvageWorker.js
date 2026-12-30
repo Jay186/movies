@@ -8,6 +8,18 @@ import { recordAlert } from './ai/alerts.js'
 import { segmentContentFpById } from './ai/shared.js'
 import { qcRenderAfterRender } from './ai/qcRender.js'
 import { qcDialogueAudioAfterRender } from './ai/audioSyncQc.js'
+import { segmentHasLocalRender } from './ai/titleCard.js'
+
+// 含本地渲染镜（纯字卡 / [LOCAL_STILL] 静帧）的段在出片时拆成「实拍云端串 + 本地片段」再拼接：
+// 任何单个云端 task 都只是整段的一部分，不能整段打捞/自愈覆盖。供打捞队列与重启自愈共用同一判据。
+export function segmentHasTitleCardsById(segmentId) {
+  if (!segmentId) return false
+  try {
+    return segmentHasLocalRender(query('SELECT * FROM shots WHERE segment_id = ?', [Number(segmentId)]))
+  } catch {
+    return false
+  }
+}
 
 // N6（2026-10-09）：RunningHub 云端成片链接 TTL 为 24 小时（combatVideo 下载失败兜底
 // 同源）。此前窗口只给 50 分钟就宣告"云端链接已过期"，提前 23 小时放弃——慢任务/晚出片
@@ -124,20 +136,34 @@ function runSalvageQc({ absPath, resultUrl, episodeId, shotId, shotNumber, shots
     .catch((e) => console.warn(`[salvage] 台词窗语音检测失败（不影响成片）: ${e.message}`))
 }
 
-function salvageShotRow(row, buf) {
+export function salvageShotRow(row, buf) {
+  // 打捞从读取 pending 列表到下载完成可能隔数分钟：期间内容变更会把行标 dead、删成片会把行 DELETE。
+  // 落盘与回写前必须复查本行在库里仍为 pending（其后无 await 直达同步 UPDATE，杜绝死行旧片复活）。
+  if (queryOne('SELECT status FROM salvage_queue WHERE id = ?', [row.id])?.status !== 'pending') {
+    console.log(`[salvage] 打捞行 ${row.id} 已作废/已删除（内容变更或用户删片），放弃回写旧片`)
+    return
+  }
   // 段内切（2026-10-14，任务#6）：打捞回写段级化。登记行带 segment_id → 回写 segments
   //（成片挂段级，shots.video_url 已死列）；老登记行无 segment_id 但镜已挂段（段化前登记、
   // 段化后打捞成功的过渡场景）→ 也按段回写；两者皆无才走旧镜级回写（纯镜兜底，防孤儿）。
   const segId = row.segment_id || queryOne('SELECT segment_id FROM shots WHERE id = ?', [row.shot_id])?.segment_id || null
   if (segId) {
+    if (segmentHasTitleCardsById(segId)) {
+      execute(`UPDATE salvage_queue SET status = 'dead', last_attempt_at = ?, last_error = ? WHERE id = ?`,
+        [new Date().toISOString(), '含本地字卡的段按拆分串渲染，单个云端子片段不作整段打捞，请重新出片该段', row.id])
+      console.log(`[salvage] 段 ${segId} 含本地字卡，弃用单任务整段打捞并结束该打捞项`)
+      return
+    }
     const filename = segmentVideoRelName(segId, 'salvage')
     const absPath = path.join(uploadsDir, filename)
     fs.mkdirSync(path.dirname(absPath), { recursive: true })
     fs.writeFileSync(absPath, buf)
     // 守卫与段 finalize 同款：库里已是本地新片（重出已落库）则弃用打捞旧片
-    // 打捞片没有原始 refs 快照可恢复，但内容指纹必须按当前段内容补写，
-    // 否则合成门禁与“成片过时”判定对打捞片失效。
-    const segmentContentFp = segmentContentFpById(segId)
+    // 打捞片没有原始 refs 快照可恢复，但内容指纹必须保留「云端任务生成时」那一版：
+    // finalize 失败时已写 video_content_fp；若期间用户改过段内容，这里若改写成当前指纹
+    // 会把旧片伪装成「成片新鲜」（过时判定失效）。仅当库内无指纹时才按当前内容补写兜底。
+    const existingFp = String(queryOne('SELECT video_content_fp FROM segments WHERE id = ?', [segId])?.video_content_fp || '').trim()
+    const segmentContentFp = existingFp || segmentContentFpById(segId)
     const res = execute(`UPDATE segments SET video_url = ?, video_generated = 1, video_refs_json = '', video_content_fp = ? WHERE id = ? AND (video_url IS NULL OR video_url NOT LIKE '${UPLOADS_URL_SLASH}%')`,
       [`${uploadsUrl(filename)}`, segmentContentFp, segId])
     if (res.changes > 0) {

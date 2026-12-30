@@ -13,7 +13,6 @@ const ASSET_TYPE_SECTIONS = {
   // 与服务端 generate-image.js 同步：角色只取渲染技法段，材质质感/色彩基调不注入角色服装
   character: ['渲染方式', '线条', '上色', '光影', '禁项'],
   scene: ['渲染方式', '线条', '上色', '光影', '材质质感', '色彩基调', '氛围气质', '禁项'],
-  scene_grid: ['渲染方式', '线条', '上色', '光影', '材质质感', '色彩基调', '氛围气质', '禁项'],
   prop: ['渲染方式', '线条', '上色', '材质质感', '禁项'],
 }
 function unifiedStyleText(stylePrompt, type) {
@@ -52,7 +51,7 @@ function lightingConflictsWithScene(summary, lightingEn) {
   return false
 }
 
-// 场景光照注记（定场图与九宫格共用，单点事实源）：
+// 场景光照注记（定场图使用，单点事实源）：
 // 组级光照常量（sharedEnv 中"光照｜"条目）在时，场级 lightingEn 不得再自称常量——
 // 历史上两个"常量"并存导致同组场景光照各画各的（雪山窄道/崖边实证）。
 function resolveSceneLightingNote(desc, lightingEn, sharedEnv) {
@@ -70,7 +69,7 @@ function resolveSceneLightingNote(desc, lightingEn, sharedEnv) {
     : `本画面的时间、光线方向与色调以场景描述为准，画风只统一笔触、上色与线条质感，不改变本场景既定光照。`
 }
 
-// 必见要素优先于排除清单（定场图与九宫格共用）：同一物件同时在 elements 与 excludeProps
+// 必见要素优先于排除清单（定场图使用）：同一物件同时在 elements 与 excludeProps
 // 时以必见为准。单向包含判定：只认「要素短语包含道具名」（"矮床贴墙"⊃"床"），不认反向
 // （"床头柜"⊃"床"会把该排除的道具错误留在场景里）。
 function resolveEffectiveExcludeProps(elements, excludeProps) {
@@ -158,79 +157,4 @@ export function buildAssetImagePrompt(type, p = {}) {
     `左上角标注道具名「${name || '道具'}」（全图唯一允许出现的文字），除此之外无文字、无水印、无logo。` +
     `${ASSET_NEGATIVE_PHRASE}` +
     `（negative: duplicate view angle panel, extra fifth panel, five-panel layout, standalone oversized prop render beside the four-panel sheet, repeated front view, human hand, person, silhouette）${guard}`
-}
-
-// ── 场景九宫格（对齐漫剧老李 sd-asset-engine scene-grid-template.md §二）──────────
-// 定位：母版（定场图，buildAssetImagePrompt 'scene' 分支）之外的**第二张产物**——
-// 母版管长相与空间锚点，九宫格管机位与子区域；1 张图 = 9 个视角 = 只占 1 个 H3 素材槽。
-// 平台每个场景是单一空间 → 恒用 Skill「模式A 单场景多机位」档（仅允许摄影机移动）。
-// 机位矩阵按 space_type 选表：S*（室内封闭/中型/大型）→ 表②室内；O*（室外）→ 表③自然场地街巷；
-// 缺类型默认表②（短剧场景以室内为主）。表①室外独立建筑平台暂无对应分类，不硬凑。
-
-// 摄影机矩阵唯一事实源 = server/ai/sceneCameraMatrix.js（与 Skill scene-grid-template 逐字对齐）；
-// 此前此处本地另存 2 表副本，措辞已与 server 漂移——按单一事实源纪律合并（2026-10-30）
-import { SCENE_CAMERA_MATRICES } from '../../server/ai/sceneCameraMatrix.js'
-const CIRCLED_DIGITS = '①②③④⑤⑥⑦⑧⑨'
-function gridCameraSlots(spaceType) {
-  const key = /^O/i.test(String(spaceType || '').trim()) ? '自然场地' : '室内'
-  const table = SCENE_CAMERA_MATRICES.find((m) => m.spaceType.startsWith(key))
-  return table ? table.slots.map((s, i) => [`${CIRCLED_DIGITS[i] || ''}${s.name}`, s.note]) : []
-}
-
-export function buildSceneGridPrompt(p = {}) {
-  const {
-    description = '', name = '', stylePrompt = '', styleLabel = '',
-    excludeProps = [], lightingEn = '', elements = [], sharedEnv = [], relations = [], spaceType = '',
-  } = p
-  const desc = String(description || '').trim()
-  const sceneName = String(name || '场景').trim()
-  const style = unifiedStyleText(resolveAssetStyleText(stylePrompt, styleLabel), 'scene_grid')
-    || extractAssetStyle(resolveAssetStyleText(stylePrompt, styleLabel))
-  const guardLabel = !CHARACTER_TERMS.test(styleLabel) ? styleLabel : ''
-  const guard = guardLabel
-    ? `。【画风统一约束】整幅画面风格统一为「${guardLabel}」画风，9 格之间线条、上色、光影、质感完全一致，禁止偏离画风。`
-    : '。9 格之间风格、线条、上色、光影、质感完全一致，禁止偏离。'
-  const matrix = gridCameraSlots(spaceType)
-  const matrixNote = matrix.map(([cam, note]) => `${cam}（${note}）→ 格内标注「${sceneName}·${cam.slice(1)}」`).join('；')
-  // 模式B（多子区域分配）：subAreas 有多个子区域时走模式B，否则走模式A（单场景9机位）
-  const subAreas = Array.isArray(p.subAreas) ? p.subAreas.map(x => String(x).trim()).filter(Boolean) : []
-  const isModeB = subAreas.length > 1
-  const gridAssign = isModeB ? Array.from({ length: 9 }, (_, i) => subAreas[i % subAreas.length]) : []
-  const matrixNoteB = isModeB ? gridAssign.map((a, i) => `格${i + 1}（${a}）→ 格内标注「${sceneName}·${a}」`).join('；') : ''
-  const contentAlloc = isModeB
-    ? `9 格为多子区域分配：${subAreas.join('、')}分配到 9 格（${gridAssign.map((a, i) => `格${i + 1}=${a}`).join('；')}），各子区域建筑/陈设必须与自身一致，禁止把 A 子区域搬到 B 子区域。`
-    : `9 格为同一场景「${sceneName}」的 9 个不同机位，同一空间连续摄影。`
-  const lockMode = isModeB
-    ? `【参考场景锁定】9 格共享完全相同的建筑设计与结构、材质表现、色彩体系、光照方向、阴影方向与时间段；禁止新增删除移动任何建筑/景观/背景元素。允许按子区域切换机位与视角（同一子区域内部仍只允许摄影机移动）。`
-    : `【参考场景锁定】9 格共享完全相同的建筑结构、空间布局、陈设位置、材质表现、色彩体系、光照方向、阴影方向与时间段；禁止重新设计、禁止增删移动任何场景元素，仅允许摄影机移动。`
-  const matrixLine = isModeB
-    ? `【九宫格摄影机矩阵】${matrixNoteB}。各子区域按自身空间类型选机位，逐格标注子区域名。`
-    : `【九宫格摄影机矩阵】第一行：${matrixNote.split('；').slice(0, 3).join('；')}；第二行：${matrixNote.split('；').slice(3, 6).join('；')}；第三行：${matrixNote.split('；').slice(6).join('；')}。`
-  const effExcludeProps = resolveEffectiveExcludeProps(elements, excludeProps)
-  const excludeNote = effExcludeProps.length
-    ? `各格画面中不出现${effExcludeProps.join('、')}等可移动道具，这些道具由独立设定图统一提供。`
-    : ''
-  const lightingNote = resolveSceneLightingNote(desc, lightingEn, sharedEnv)
-  const elementNote = buildElementNote(elements)
-  const elementGridNote = elementNote
-    ? `${elementNote}（九宫格口径：上述要素不要求每格都出现，但在与其相关的格子中必须明确可见，整图合起来不得遗漏任何一项。）`
-    : ''
-  const sharedEnvNote = buildSharedEnvNote(sharedEnv)
-  // 空间关系硬事实与单场出图同源（anchorTypes.buildRelationNote）：
-  // 九宫格 9 机位共用一个空间，物体间关系在每一格都必须成立（ep41 围栏消失实证的姊妹缺口）
-  const relationRaw = buildRelationNote(relations)
-  const relationGridNote = relationRaw
-    ? `${relationRaw}（九宫格口径：上述关系在每一格中都必须成立，不随机位取舍。）`
-    : ''
-  return `(场景九宫格设定图（scene nine-grid sheet）：1.3)，只生成一张图，画面为 3×3 九宫格——全图共 9 格，不多不少，不得出现第 10 格、不得拆成多张散图；` +
-    `${contentAlloc}(${desc}:1.2)，【${sceneName}】，${style}。` +
-    `${lockMode}` +
-    `${matrixLine}` +
-    `【摄影机参数】统一 50mm 镜头，统一曝光（曝光充足明亮、高调曝光、不欠曝），统一白平衡，统一景深，统一色彩风格与构图逻辑。` +
-    `【光照与曝光】整体曝光充足明亮、画面通透清晰，阴影为柔和投影、明暗过渡自然；禁止暗调、禁止大面积死黑死白（场景描述明确暗调时除外）。${lightingNote}` +
-    `${elementGridNote}${sharedEnvNote}${relationGridNote} ` +
-    `【画面标注】每格内标注对应机位名（文字清晰醒目）；若中文标注渲染失败（乱码/缺字/截断），降级为格内只标阿拉伯数字编号 1~9，但仍须保留 9 格结构，禁止无标注裸格。` +
-    `【画面纯净】本图是纯场景资产图：9 格中禁止出现任何人物、人影、肢体或动物，保持无人空镜。${excludeNote}` +
-    `${ASSET_NEGATIVE_PHRASE}` +
-    `（negative: tenth panel, extra panels, scattered separate images, people, person, human silhouette, animal, inconsistent layout between panels, inconsistent lighting between panels）${guard}`
 }

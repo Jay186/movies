@@ -417,6 +417,19 @@ async function loadImportList() {
 
 async function promote(pc) {
   if (saving.value) return
+  const existingIp = list.value.find((it) => it.name === pc.name)
+  if (existingIp) {
+    const pcImg = pc.image_url || pc.imageUrl || ''
+    const keepImgNote = pcImg ? '' : '（项目角色暂无参考图，已有 IP 的参考图将保留不变）'
+    const ok = await confirmDialog({
+      title: `IP 库已存在同名角色「${pc.name}」`,
+      description: `提升不会新建重复条目，而是更新已有同名 IP 的非空文字内容；项目角色为空的图片/音色等字段保留原值${keepImgNote}。`,
+      confirmText: '确认提升并更新',
+      cancelText: '取消',
+      tone: 'warn',
+    })
+    if (!ok) return
+  }
   saving.value = true
   busyId.value = `promote-${pc.id}`
   busyLabel.value = '提升中…'

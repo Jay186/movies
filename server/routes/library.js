@@ -38,7 +38,7 @@ router.get('/', (req, res) => {
     .all()
   const refMap = new Map(refRows.map((r) => [r.u, r.c]))
 
-  const withRef = records.map((r) => ({ ...r, referencedBy: refMap.get(r.cover_url) || 0 }))
+  const withRef = records.map((r) => ({ ...r, referencedBy: refMap.get(String(r.cover_url || '').split(/[?#]/)[0]) || 0 }))
 
   res.json({ code: 0, data: { records: withRef, total, page: pageNum, size: pageSize } })
 })
@@ -79,14 +79,29 @@ router.put('/:id', (req, res) => {
     const timestamp = Date.now()
     const random = Math.random().toString(36).substring(2, 8)
     newCoverUrl = uploadsUrl(`mine_${timestamp}_${random}.${ext}`)
-    fs.writeFileSync(
-      path.join(uploadsDir, path.basename(newCoverUrl)),
-      Buffer.from(String(imageBase64).replace(/^data:image\/\w+;base64,/, ''), 'base64')
-    )
+    try {
+      fs.writeFileSync(
+        path.join(uploadsDir, path.basename(newCoverUrl)),
+        Buffer.from(String(imageBase64).replace(/^data:image\/\w+;base64,/, ''), 'base64')
+      )
+    } catch (e) {
+      return res.status(500).json({ code: 500, msg: '图片保存失败: ' + e.message })
+    }
   }
 
-  if (name) db.prepare('UPDATE library_assets SET name = ? WHERE id = ?').run(name, id)
-  if (newCoverUrl) db.prepare('UPDATE library_assets SET cover_url = ? WHERE id = ?').run(newCoverUrl, id)
+  try {
+    db.transaction(() => {
+      if (name) db.prepare('UPDATE library_assets SET name = ? WHERE id = ?').run(name, id)
+      if (newCoverUrl) db.prepare('UPDATE library_assets SET cover_url = ? WHERE id = ?').run(newCoverUrl, id)
+    })()
+  } catch (e) {
+    // 落库失败：本次新封面无人引用，立即回收，避免落盘孤儿
+    if (newCoverUrl) {
+      try { removeLocalUploads(filterUnreferencedUploadUrls([newCoverUrl]), uploadsDir) } catch { /* 清理失败不掩盖原始错误 */ }
+    }
+    console.error('[PUT ERROR]', e)
+    return res.status(500).json({ code: 500, msg: '保存失败: ' + e.message })
+  }
 
   if (newCoverUrl && asset.cover_url && asset.cover_url.startsWith(UPLOADS_URL_SLASH)) {
     // 换库后再判旧文件引用：仍被角色等引用则保留（裂的是引用方，需走角色卡换图修复）
@@ -97,6 +112,7 @@ router.put('/:id', (req, res) => {
 })
 
 router.post('/upload', (req, res) => {
+  let writtenUrl = ''
   try {
     const { type = 'character', name = '未命名', imageBase64 } = req.body
 
@@ -120,6 +136,7 @@ router.post('/upload', (req, res) => {
     fs.writeFileSync(filepath, Buffer.from(base64Data, 'base64'))
 
     const imageUrl = `${uploadsUrl(filename)}`
+    writtenUrl = imageUrl
 
     const db = getDB()
         const bizType = ASSET_BIZ_TYPE[type] || 'CHARACTER'
@@ -143,6 +160,10 @@ router.post('/upload', (req, res) => {
       },
     })
   } catch (e) {
+    // 落库失败：本次新写封面无人引用，立即回收，避免落盘孤儿
+    if (writtenUrl) {
+      try { removeLocalUploads(filterUnreferencedUploadUrls([writtenUrl]), uploadsDir) } catch { /* 清理失败不掩盖原始错误 */ }
+    }
     console.error('[UPLOAD ERROR]', e)
     res.status(500).json({ code: 500, msg: '上传失败: ' + e.message })
   }
@@ -164,19 +185,21 @@ router.delete('/:id', (req, res) => {
 
     if (asset.cover_url) {
       const { sql: refSql, paramCount } = uploadRefCountSql()
+      const bareCoverUrl = String(asset.cover_url).split(/[?#]/)[0]
       const refRow = db.prepare(`SELECT COUNT(*) c FROM (${refSql})`).get(
-        ...new Array(paramCount).fill(asset.cover_url)
+        ...new Array(paramCount).fill(bareCoverUrl)
       )
       if (refRow.c > 0) {
         return res.status(409).json({ code: 409, msg: `该素材正被 ${refRow.c} 处引用，请先解除引用后再删除` })
       }
     }
 
-    if (asset.cover_url && asset.cover_url.startsWith(UPLOADS_URL_SLASH)) {
-      removeLocalUploads([asset.cover_url], uploadsDir)
-    }
-
+    // 与 PUT 换封面同序：先删库行（否则自身 cover_url 在引用清单内会让过滤函数自我保护），再过引用过滤删文件，
+    // 保护另一素材行 / asset_image_history / 带 ?t= 引用同一物理文件的引用方不被删成裂图。
     db.prepare('DELETE FROM library_assets WHERE id = ?').run(id)
+    if (asset.cover_url && asset.cover_url.startsWith(UPLOADS_URL_SLASH)) {
+      removeLocalUploads(filterUnreferencedUploadUrls([asset.cover_url]), uploadsDir)
+    }
 
     res.json({ code: 0, msg: '删除成功' })
   } catch (e) {

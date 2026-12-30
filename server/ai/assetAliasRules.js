@@ -2,7 +2,39 @@
 import { parseScriptDocument, canonicalScriptText } from './scriptDocument.js'
 import { validateScriptDocument } from './scriptValidation.js'
 
-// 由规则行构建 alias → canonical 映射，并把链式规则展平到终点（A→B、B→C 展平为 A→C），循环引用安全跳出。
+// 由直接映射 { from: to } 构建「幂等终态映射」：
+//   · 普通链 A→B→C（C 非键）→ { A:C, B:C }（A、B 都直达 C，二次应用不变）；
+//   · 环引用 A→B、B→A（或更长环）→ 环上所有名字统一收敛到「字典序最小成员」作确定性代表，
+//     代表自身不进 map（如 A 最小则 { B:A }）——绝不产出 { A:B, B:A } 互换映射。
+// 旧版 8 步硬截断 + 遇环 break 会留下非幂等 map（{A:B,B:A} 或链没走完停在中途），
+// 在单跳消费处（applySpeakerAlias）或跨层多次归一处造成名字互换 / 层间乒乓。
+export function buildIdempotentAliasMap(direct = {}) {
+  const flat = {}
+  const keys = Object.keys(direct || {}).filter((k) => String(direct[k] || '').trim() && String(direct[k] || '').trim() !== k)
+  for (const start of keys) {
+    const seq = [start]
+    const seen = new Map([[start, 0]])
+    let cur = start
+    let target = start
+    for (let step = 0; step < 10000; step++) {
+      const next = String(direct[cur] || '').trim()
+      if (!next || next === cur) { target = cur; break }
+      if (seen.has(next)) {
+        const cycleNodes = seq.slice(seen.get(next))
+        target = [...cycleNodes].sort()[0]
+        break
+      }
+      seen.set(next, seq.length)
+      seq.push(next)
+      cur = next
+      target = next
+    }
+    if (target && target !== start) flat[start] = target
+  }
+  return flat
+}
+
+// 由规则行构建 alias → canonical 幂等映射（链式直达终点，循环安全收敛到同一点）。
 export function buildAliasMapFromRules(rules = []) {
   const direct = {}
   for (const r of rules || []) {
@@ -11,19 +43,7 @@ export function buildAliasMapFromRules(rules = []) {
     if (!a || !c || a === c) continue
     direct[a] = c
   }
-  const flat = {}
-  for (const start of Object.keys(direct)) {
-    let cur = start
-    const seen = new Set([start])
-    for (let i = 0; i < 8; i++) {
-      const next = direct[cur]
-      if (!next || seen.has(next)) break
-      seen.add(next)
-      cur = next
-    }
-    if (cur !== start) flat[start] = cur
-  }
-  return flat
+  return buildIdempotentAliasMap(direct)
 }
 
 export function canonicalizeName(name, map = {}) {

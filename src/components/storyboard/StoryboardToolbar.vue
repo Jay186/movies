@@ -52,10 +52,10 @@ function menuClick(fn) {
         v-if="hasShots"
         type="button"
         class="pill"
-        :class="issueCount > 0 ? 'pill-warn' : 'pill-ok'"
-        :title="issueCount > 0 ? '点击查看质检问题、一键修复与机检建议' : '点击查看内容核对与优化建议（不阻断出片）'"
+        :class="issueCount > 0 ? 'pill-calm' : 'pill-ok'"
+        :title="issueCount > 0 ? '点击查看待调整清单、一键处理与机检建议' : '点击查看内容核对与优化建议（不阻断出片）'"
         @click="emit('open-qc')"
-      >{{ scanning ? '扫描中…' : (issueCount > 0 ? `${issueCount} 处问题需处理` : '质检无阻断') }} ▾</button>
+      >{{ scanning ? '扫描中…' : (issueCount > 0 ? `开拍前小调整（${issueCount}）` : '✓ 检查过了，可以顺利出片') }} ▾</button>
       <span v-else class="pill" style="color:var(--text-3);background:rgba(255,255,255,0.05)">尚未生成分镜</span>
       <span
         v-if="hasShots"

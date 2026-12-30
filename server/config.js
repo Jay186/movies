@@ -83,6 +83,9 @@ export const config = {
     // 按旧规则写就的检查（切镜收益/景别搭配/集级配比/声弧/留白互斥等）默认关闭，避免误报。
     // 置 1 可临时恢复旧口径用于回归对比。
     legacyAestheticChecks: process.env.STORYBOARD_LEGACY_AESTHETIC_CHECKS === '1',
+    // 计划层规则按场路由（2026-12-27）：无台词场省略纯台词章节、单演员场省略群像章节；
+    // 置 false 回退全量注入（逐字恢复改造前行为）。开关值进运行指纹。
+    ruleRouting: process.env.STORYBOARD_RULE_ROUTING !== 'false',
     // 分场生成固定场间串行（2026-10-07 批4）：串行是跨场接力的结构前提（第 N 场需
     // 第 N-1 场末镜摘要），并行路径已删；STORYBOARD_PARALLEL 配置随之退役。
     // fixAxis 配置同步删除：越轴修复链（fixAxisFlips）已于批1整链删除，此键无消费方。
@@ -109,6 +112,13 @@ export const config = {
     // 非触发主动作与首句台词并行时的开口缓冲（秒）：首句台词在镜首 + 本值即起声、与动作同步推进，
     // 不再默认串行 after act_main（旧版让四句台词全部晚 1.2s 起声并产生镜首死寂）。仅留短促换气缓冲。
     dialogueLeadInSeconds: Math.max(0, Number(process.env.STORYBOARD_DIALOGUE_LEAD_IN_SECONDS ?? 0.2) || 0),
+    // 台词收口后的反应留白下限（秒）：最后一句台词结束距镜尾小于本值、且时间计划无反应事件时告警。
+    dialogueTailReactionMinSec: Math.max(0, Number.isFinite(Number(process.env.STORYBOARD_DIALOGUE_TAIL_REACTION_SEC ?? 0.4)) ? Number(process.env.STORYBOARD_DIALOGUE_TAIL_REACTION_SEC ?? 0.4) : 0.4),
+    // 台词尾部静默余量下限（秒，硬不变式）：有台词的镜由时间计划推导镜长时，保证最后一句台词
+    // 收口距镜尾至少留本值秒数（模型开口延迟、不服从精确结束时间的物理兜底；0 可关闭）。
+    dialogueTailSilenceMinSec: Math.max(0, Number.isFinite(Number(process.env.STORYBOARD_DIALOGUE_TAIL_SILENCE_SEC ?? 0.4)) ? Number(process.env.STORYBOARD_DIALOGUE_TAIL_SILENCE_SEC ?? 0.4) : 0.4),
+    // 多人无台词反应镜最短时长（秒，仅提示）：群像反应需要足够时长演完，避免反应拍点被切碎。
+    groupReactionMinSec: Math.max(0, Number.isFinite(Number(process.env.STORYBOARD_GROUP_REACTION_MIN_SEC ?? 1.8)) ? Number(process.env.STORYBOARD_GROUP_REACTION_MIN_SEC ?? 1.8) : 1.8),
     // 无角色、无台词、无主动作的空镜/物证静帧/字幕卡：没有主体可「保持」，排成「停顿」事件的默认时长（秒）。
     // 比动作默认略长——这类镜要留给观众看清画面/读完字幕的时间；仍是数据可调，不写死业务判断。
     autoPauseSeconds: Math.max(0.1, Number(process.env.STORYBOARD_AUTO_PAUSE_SECONDS) || 2),
@@ -313,6 +323,9 @@ export const config = {
     // baseURL 仅作【首启 seed 初值 / 旧库迁移取值源 / 运行时兜底】：运行时取「AI 模型配置」视频通道的值（热生效）。
     // workflows 各 ID 仅作 seed / 迁移取值源。
     baseURL: (process.env.RUNNINGHUB_BASE_URL || 'https://www.runninghub.cn').replace(/\/+$/, ''),
+    // RunningHub 请求代理：Node 全局 fetch 不走系统代理，显式交给 undici dispatcher；设为 direct 可强制直连。
+    proxy: process.env.RUNNINGHUB_PROXY || process.env.HTTPS_PROXY || LOCAL_PROXY_URL,
+    connectTimeoutMs: Number(process.env.RUNNINGHUB_CONNECT_TIMEOUT_MS) || 30000,
     workflows: {
       // ↓ 以下 3 个为【休眠配置（无代码引用）】：保留定义以便将来需要时直接接线，当前无任何调用点。
       imageGenerator: process.env.RH_IMAGE_GENERATOR_WORKFLOW_ID || '2092078813630001153',
@@ -454,6 +467,15 @@ export const config = {
     shotDurationMin: Math.max(4, Number(process.env.VIDEO_SHOT_MIN_SEC) || 4),
     shotDurationMax: Math.max(1, Number(process.env.VIDEO_SHOT_MAX_SEC) || 15),
     shotDefaultDuration: Math.max(1, Number(process.env.VIDEO_SHOT_DEFAULT_SEC) || 5),
+    // 纯黑底白字卡本地渲染：字体文件由环境变量/配置指定，默认值仅作本机兜底候选，找不到则在云端调用前报错。
+    titleCardFontFile: process.env.TITLE_CARD_FONT_FILE || '',
+    // 强杀重启（taskkill /F 不执行 finally）遗留的合成/字卡隐藏临时目录兜底清理阈值（毫秒）：
+    // 只清理目录修改时间早于该阈值的目录，避免误删仍在运行的其它进程临时目录。
+    tempScratchMaxAgeMs: Math.max(60000, Number(process.env.UPLOAD_TEMP_MAX_AGE_MS) || 3600000),
+    titleCardFontCandidates: process.env.TITLE_CARD_FONT_CANDIDATES
+      ? String(process.env.TITLE_CARD_FONT_CANDIDATES).split(',').map((s) => s.trim()).filter(Boolean)
+      : ['C:/Windows/Fonts/msyh.ttc', 'C:/Windows/Fonts/simhei.ttf'],
+    titleCardSizeByRatio: { '9:16': [720, 1280], '16:9': [1280, 720], '1:1': [1080, 1080], '3:4': [720, 960] },
     // ── 冻结尾量化口径【单一事实源】（2026-10-12，集29 成片复盘）──────────────
     // 分镜侧（判定「已声明的静止尾」）与合成侧（受限死尾修剪）必须读同一套帧差指标，
     // 否则两处各说各话、口径漂移。指标 = 相邻帧 luma 平均绝对差（ffmpeg signalstats
@@ -506,6 +528,15 @@ export const config = {
     // 实测标定（ep55 段1-1/段1-2 全帧扫描）：真切点 scd.score 在 10.1~17.7，常规运动噪声最高 2.8；
     // 旧 select=gt(scene,0.3) 漏检同色调真切点（3.75s、12.92s）造成 -3.9s 假超差与 QC 帧镜对齐连锁失败。
     cutDetectScdThreshold: Math.max(1, Number(process.env.CUT_DETECT_SCD_THRESHOLD) || 8),
+    // 混合段切点检测的平台拼接点豁免窗口（秒）：本地拼接点按精确帧数定位（PTS = 帧数/fps），
+    // 窗口内实测到的画面切换视为平台自身拼接产生，只拦截窗口之外的模型自加切镜。
+    spliceCutExemptSec: Math.max(0.05, Number(process.env.SPLICE_CUT_EXEMPT_SEC) || 0.15),
+    // 高频闪烁连发簇过滤：相邻检出间隔 ≤ clusterGap 归为一簇；多帧连发且整簇跨度 < minSpan 视为闪光/抖动，不当切镜。
+    // 实测 28 条 H3 真片：闪光簇间隔 0.08~0.125s、跨度 ≤0.25s，正常切镜间隔均 ≥1.2s。
+    cutFlickerClusterGapSec: Math.max(0.05, Number(process.env.CUT_FLICKER_CLUSTER_GAP_SEC) || 0.35),
+    cutFlickerMinSpanSec: Math.max(0.05, Number(process.env.CUT_FLICKER_MIN_SPAN_SEC) || 0.3),
+    // 片尾收束忽略窗口（秒）：紧贴片尾最后这一小段的淡黑/收束不计入多余切点判定。
+    cutTailIgnoreSec: Math.max(0, Number(process.env.CUT_TAIL_IGNORE_SEC) || 0.25),
     // 部分切点未检出时，插值切点之间的最小间隔秒数（保证时间轴严格递增）。
     cutMinPairGapSeconds: Math.max(0.04, Number(process.env.CUT_MIN_PAIR_GAP_SECONDS) || 0.1),
     // 合成硬切接缝音频微淡变秒数（两侧对称微淡，不改总时长、不引起下一段音画偏移）。

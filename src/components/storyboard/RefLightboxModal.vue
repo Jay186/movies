@@ -39,7 +39,6 @@ const appearList = computed(() => (props.refItem.appear || []).filter((k) => k >
         <div v-if="refItem.picNum || refItem.subjectNum" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
           <span v-if="refItem.picNum" class="p-tag" style="font-size:11px;padding:2px 6px">P{{ refItem.picNum }}</span>
           <span v-if="refItem.subjectNum" style="color:var(--accent);font-family:var(--font-mono)">&lt;Subject {{ refItem.subjectNum }}&gt;</span>
-          <span v-if="refItem.masterSubjectNum" class="muted" style="font-size:11.5px">九宫格补充机位（挂在主体 &lt;Subject {{ refItem.masterSubjectNum }}&gt; 行内，编号 P{{ refItem.picNum }}）</span>
         </div>
         <div v-if="refItem.kind === 'continuity'">
           <span class="muted">用途：</span>这是上一段结尾定格的尾帧图，作为本段第 {{ refItem.picNum }} 张参考图上传给模型，帮助接缝自然过渡。

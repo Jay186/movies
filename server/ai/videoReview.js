@@ -42,7 +42,14 @@ export function recordSegmentVideoReview(episodeId, segmentId, { fingerprint, st
   if (!current) throw Object.assign(new Error('段不存在或不属于本集'), { status: 404 })
   if (!current.videoUrl || fingerprint !== current.fingerprint) throw Object.assign(new Error('视频或输入版本已改变，请重新打开看片界面核对'), { status: 409 })
   if (status === 'accepted' && !current.canAccept) throw Object.assign(new Error(current.reason || '工作流未就绪，无法接受当前版本'), { status: 409 })
-  const history = [...current.history, { fingerprint, videoUrl: current.videoUrl, contentFp: current.contentFp, dependencyFp: current.dependencyFp, compilerVersion: PROMPT_COMPILER_VERSION, status, notes: String(notes).trim(), reviewedAt: new Date().toISOString() }]
-  execute('UPDATE segments SET video_review_json = ? WHERE id = ?', [JSON.stringify(history), segmentId])
+  const cleanNotes = String(notes).trim()
+  const history = [...current.history, { fingerprint, videoUrl: current.videoUrl, contentFp: current.contentFp, dependencyFp: current.dependencyFp, compilerVersion: PROMPT_COMPILER_VERSION, status, notes: cleanNotes, reviewedAt: new Date().toISOString() }]
+  // 驳回写入最新修复要求；接受清空反馈并归零连续返工计数——否则上次接受的残留 retry_count
+  // 会让未来新的驳回在下一次重出时直接撞返工门（门禁文案是「已连续返工 N 轮」）。
+  execute(
+    `UPDATE segments SET video_review_json = ?, retry_feedback = ?,
+       retry_count = CASE WHEN ? = 'accepted' THEN 0 ELSE retry_count END WHERE id = ?`,
+    [JSON.stringify(history), status === 'rejected' ? cleanNotes : '', status, segmentId],
+  )
   return segmentVideoReview(episodeId, segmentId)
 }

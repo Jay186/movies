@@ -2,6 +2,8 @@ import { config } from '../config.js'
 import { parseDialogue } from './dialogue.js'
 import { measureDialogueLine } from './dialogueTiming.js'
 import { normalizeBeatText } from './scriptBeats.js'
+import { perfGoalSegs, reactionReceiversOf } from './shared.js'
+import { OFFSCREEN_STATE_MARKERS_CN } from './videoSemantics.js'
 import { evaluateTimingPlan, timingPlanValue, timingSource, explicitHoldWindows, normalizeHoldScope } from '../../shared/storyboardTiming.js'
 
 export { timingPlanValue, timingSource }
@@ -29,6 +31,76 @@ export function shotTimingEvaluation(shot) {
   }
   if (TIME_MARKER.test(String(shot.actionNote ?? shot.action_note ?? ''))) result.errors.push('时间计划模式下，动作栏只写完整动作过程；原有秒数请在计划内核对，避免两份时间安排互相冲突')
   return { ...result, plan, dialogue }
+}
+
+const roundSec = (n) => Math.round((Number(n) || 0) * 1000) / 1000
+const clipText = (text, max = 36) => {
+  const value = String(text || '').trim()
+  return value.length > max ? `${value.slice(0, max)}…` : value
+}
+const characterNamesOf = (shot) => {
+  const raw = shot?.characters
+  if (Array.isArray(raw)) return raw.map((x) => String(x || '').trim()).filter(Boolean)
+  if (typeof raw !== 'string') return []
+  try {
+    const list = JSON.parse(raw)
+    return Array.isArray(list) ? list.map((x) => String(x || '').trim()).filter(Boolean) : []
+  } catch { return [] }
+}
+
+// 反应段写明「画外 / 未入画」或「无人 / 无反应」时，本镜没有可落地的画内反应：
+// 台词贴切点与群像时长两条预算都不适用（2026-12-28 ep55 实测：18 条贴切点告警里 7 条是画外/无人）。
+const OFFSCREEN_REACTION_RE = new RegExp([
+  ...OFFSCREEN_STATE_MARKERS_CN, '画外', '画面之外', '镜头外',
+].join('|'))
+const NO_VISIBLE_REACTION_RE = /(无人|无反应|没有反应|没有任何反应)/
+
+// 反应时间预算（仅提示，不阻断）：① 最后一句台词贴着镜尾切点、且时间计划无反应事件，
+// 表演行反应段的反应没有时间落地；② 多人无台词镜的**主变化就是群像反应**、却短于下限。
+// 只读时间计划与结构化字段，不猜剧情；无计划 / 计划本身有错（另有 error 上报）时跳过。
+export function reactionPacingIssues(shot) {
+  const result = shotTimingEvaluation(shot)
+  if (!result || result.errors.length) return []
+  const reactionText = String(perfGoalSegs(String(shot?.goal ?? ''))[3] || '').trim()
+  if (!reactionText) return []
+  if (OFFSCREEN_REACTION_RE.test(reactionText) || NO_VISIBLE_REACTION_RE.test(reactionText)) return []
+  const windows = Array.isArray(result.windows) ? result.windows : []
+  const hasReactionEvent = windows.some((w) => w?.id === 'react_receiver' || (w?.kind === 'action' && w?.phase === 'reaction'))
+  const dialogueEnds = windows
+    .filter((w) => w?.kind === 'dialogue')
+    .map((w) => roundSec(w.end))
+  const lastDialogueEnd = dialogueEnds.length ? Math.max(...dialogueEnds) : null
+  const duration = roundSec(result.duration)
+  const issues = []
+  const charNames = characterNamesOf(shot)
+  // 统一与自动排期同一份反应主体识别（shared.js reactionReceiversOf）：反应段必须点名至少一个
+  // 本镜 characters 内、处于主语位的画内角色，才认为「本镜有反应需要落地」（2026-12-28 收紧误报）。
+  const receivers = reactionReceiversOf(shot.goal, charNames)
+
+  const tailMin = Math.max(0, Number(config.storyboard?.dialogueTailReactionMinSec ?? 0.4) || 0)
+  if (receivers.length > 0 && lastDialogueEnd != null && tailMin > 0 && !hasReactionEvent) {
+    const gap = roundSec(duration - lastDialogueEnd)
+    if (gap < tailMin - 0.001) {
+      issues.push({
+        code: 'DIALOGUE_TAIL_NO_REACTION',
+        message: `镜长 ${duration}s，最后一句台词在 ${lastDialogueEnd}s 收口，距镜尾只剩 ${Math.max(0, gap)}s（少于 ${tailMin}s），且时间计划里没有反应事件；表演行反应段「${clipText(reactionText)}」没有时间落地。请把台词提前收口、加反应事件或留足尾拍，或把反应归到下一镜`,
+      })
+    }
+  }
+
+  // 群像预算只判「主变化就是群像反应」的镜：反应主体复用上方 receivers（排除「留意/看向 X」宾语），
+  // 执行事件的主体（→ 之前）必须点到其中一个反应主体。定场/准备/物证镜里顺带写到的静立反应不在此列。
+  const groupMin = Math.max(0, Number(config.storyboard?.groupReactionMinSec ?? 1.8) || 0)
+  const execWindow = windows.find((w) => w?.kind === 'action' && w?.phase === 'execution')
+  const execSubjectText = String(execWindow?.visibleEvidence || '').split('→')[0]
+  const reactionIsMainAction = receivers.some((name) => execSubjectText.includes(name))
+  if (groupMin > 0 && lastDialogueEnd == null && charNames.length >= 2 && duration < groupMin - 0.001 && reactionIsMainAction) {
+    issues.push({
+      code: 'GROUP_REACTION_TOO_SHORT',
+      message: `本镜的主变化是多人反应（${charNames.length} 名角色在场、无台词）但时长仅 ${duration}s（参考下限 ${groupMin}s）——群像反应在这么短的时间内演不完，容易切碎或看不清；请延长镜长或把这拍拆到下一镜`,
+    })
+  }
+  return issues
 }
 
 // 所有生产与保存入口共用。声明的派生值发生冲突则拒写；平移不改镜内源或英文。

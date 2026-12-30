@@ -11,8 +11,22 @@ function splitClauses(text) {
   return String(text || '').split(/(?<=[；。])/).map((clause) => clause.trim()).filter(Boolean)
 }
 
+// 主语短句判定：允许「画面偏右的沈青梧蹲在…」「前景中的小福子站在…」这类带位置/景别修饰的主语
+// （旧实现只认句首第 0 个字是角色名，把「画面偏右的沈青梧…」误判为未提及，又从调度卡补一条段首旧站位，
+// 造成同一开场态里朝向/动作自相矛盾）。
+// 宾语仍不算主语：取角色名前最后一个逗号后的片段，若以「的」结尾且不含动作/介词字，才算位置修饰主语；
+// 「朝向沈青梧」「递在一二胸前」不以「的」结尾，仍判为宾语照常补全。
+const NON_SUBJECT_PREFIX_RE = /[朝向往对跟和同与把被给递看望指站蹲坐立走躺跑靠说问喊答]/
 function isSubjectClause(clause, name) {
-  return clause.replace(/^@/, '').startsWith(name)
+  const target = String(name || '').trim()
+  if (!target) return false
+  const text = String(clause || '').replace(/@/g, '')
+  const idx = text.indexOf(target)
+  if (idx < 0) return false
+  const before = text.slice(0, idx)
+  const lastSeg = before.slice(before.lastIndexOf('，') + 1).replace(/[\s·]/g, '')
+  if (lastSeg === '') return true
+  return /^[一-龥A-Za-z0-9]{1,14}的$/.test(lastSeg) && !NON_SUBJECT_PREFIX_RE.test(lastSeg)
 }
 
 function stateClauses(text, name) {

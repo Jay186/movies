@@ -600,7 +600,7 @@ const TRANSLATE_SYSTEM_PROMPT = `你是分镜英文转写编辑。忠实翻译�
    分镜的景别权威冲突。
 4. 语气词翻译成英文副词短语（如"压低声音"→ "in a hushed tone"）。
 5. 不要翻译台词内容（台词单独处理）
-6. **输出必须是纯英文**，除资产名（角色/场景/道具，按规则 2 保留中文原文）外不得出现任何中文字符
+6. **输出正文必须是纯英文**，仅允许两类中文原文：资产名（角色/场景/道具，按规则 2 保留中文原文由程序映射），以及实物表面可见文字——画内文字（匾额、招牌、旗幡、碑刻、文书手令表面字迹等实物上的字）必须逐字保留原文字与标点放进英文半角双引号 "..."（官方 §4.5，如 a red sign reading "营业中"），绝不翻译引号内文字，也不放进 <d> 台词标签。
 7. **音色克隆约束**（本次任务若标注「音色克隆角色」，下列角色台词由克隆音色朗读）：
    凡描写这些角色**发声方式**的内容，必须写成平稳克制的说法，**禁止**出现：
    鼓腮/鼓气（puffed cheeks、inflating cheeks、cheeks into spheres）、张大嘴（opening its mouth wide）、
@@ -616,6 +616,8 @@ const TRANSLATE_SYSTEM_PROMPT = `你是分镜英文转写编辑。忠实翻译�
 - description_en：只写本镜开场的必要可见状态：主体 + 画面位置 + 朝向 + 持物/接触；逐项保留源文的空间关系、遮挡、可见范围及本镜真正发生的光照或颜色变化。固定场景材质、背景陈设、角色静态外貌和段首已声明的公共光照不复述；用短语，不写完整铺陈句。
 - description_en 不写机位定位句：机位、景别、角度、运镜由结构化字段另行成句，译文里不得新增「The camera is positioned… / Eye-level camera positioned…」这类说明机位在哪的句子，也不得为「背对镜头」补写视平线、角度等源文没有的机位信息；「背对镜头 / 面向镜头」只照译为 with its back to the camera / facing the camera（2026-12-19 实测镜 2-2：右摇镜头的描述开头被补写「机位在主体后方」，与本镜机位句的摇镜直接矛盾）。
 - action_note_en：只写本镜发生的动作变化：主体 + 动作 + 受体 + 方向 + 接触 + 结果/可见反应；按先后用分号连接，省略重复主语、冠词和静态铺陈。每个动作和身体部件均须保留，不自行分解成新动作；不把 description_en 已写清的静态位置、外形或环境再复述一遍。
+- 局部与衣物归属：描述衣物或身体局部（袍摆、衣角、袖口、手、背影）时，结合原文语境或服饰指向先写人或身份称谓主语与姿态，再用 his/her 或 's 所有格带出部位（如 the seated emperor's bright-yellow hem），不得把 hem/sleeve 写成挂在 beside the chair 等物件旁的独立主语；只调整句法归属，不新增源文没有的外貌或动作。文学微动作照源文小幅动作直译，不夸大力度。
+- 画内实物文字格式：中文源里用 “…” 标出的实物表面可见字迹（牌匾/招牌/文书上写的字），转写为英文半角双引号包裹的原文字 "原文字"（如 plaque reading "..."），引号内汉字与标点一字不改，禁止译成英文释义或用 meaning/which means 替代原文；非实物的整屏黑底转场字卡不走此条。
 - soundscape_en / music_en：只译源文已有声音和乐器，不添加氛围填充或解释情绪功能；源文为空则返回空字符串。
 - tone_en：英文语气短语；原文为空则返回空字符串。
 - emotion_tone_en：把「情绪基调」翻成可直接接在 "Tone" 后面的英文短名词短语（≤${Number(RULE_REGISTRY.promptBudgets?.emotionToneMaxWords) || 0} 词，如 "muted tension" / "bright warmth"）。只写调性名词短语，不写句子、不解释剧情；原文为空则返回空字符串。
@@ -880,7 +882,7 @@ export async function translateFieldFallback(field, source, {
       }
       lastFailure = !output
         ? '输出为空'
-        : CJK_DIRTY_RE.test(output)
+        : hasCjkOutsideDialogue(output)
           ? '仍含中文'
           : !fourPartsOk
             ? '四段结构不完整'

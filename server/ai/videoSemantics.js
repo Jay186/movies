@@ -53,6 +53,9 @@ function sourceFingerprint(shot = {}) {
     dialogue: parseDialogue(shot.dialogue),
     music: text(shot.non_diegetic_music, shot.nonDiegeticMusic),
     purpose: text(shot.purpose),
+    // 镜头角色（主镜/辅助镜）已进 ctxir/sixseg 中文简报（buildIrBrief「镜头角色：」行）→ 改动会
+    // 影响整稿出片提示词；不计入指纹时单镜 PUT 改 shot_role 会命中旧快照、提示词一字未变。
+    shotRole: text(shot.shot_role, shot.shotRole),
     goal: text(shot.goal),
     emotionTone: text(shot.emotion_tone, shot.emotionTone),
     infoPoints: text(shot.info_points, shot.infoPoints),

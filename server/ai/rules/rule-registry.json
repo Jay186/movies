@@ -1,7 +1,7 @@
 {
  "schemaVersion": 2,
- "revision": 7,
- "updatedAt": "2026-12-24",
+ "revision": 8,
+ "updatedAt": "2026-12-28",
  "numbering": "RULE-0001",
  "description": "规则文档条目、审核机检码、出片端检查码的统一登记表。RULE id 是唯一规则编号；checks 是机器检查到规则的挂接。",
  "sources": {
@@ -38,10 +38,10 @@
   "platformCoreChecks": 37
  },
  "counts": {
-  "entries": 431,
+  "entries": 433,
   "creativeRules": 325,
-  "platformContracts": 106,
-  "checks": 347,
+  "platformContracts": 108,
+  "checks": 349,
   "coreChecks": 216,
   "mappedCoreChecks": 179,
   "platformCoreChecks": 37
@@ -9437,6 +9437,48 @@
    ],
    "aliases": [],
    "status": "active"
+  },
+  {
+   "id": "RULE-0432",
+   "kind": "platform-contract",
+   "authority": "platform-contract",
+   "sourceKey": "platform:DIALOGUE_TAIL_NO_REACTION",
+   "title": "dialogue tail no reaction",
+   "statement": "镜的最后一句台词收口距镜尾不足配置阈值，且时间计划没有安排反应事件——表演行反应段没有时间落地；请把台词提前收口、加反应事件或留足尾拍，或把反应归到下一镜。",
+   "domain": "platform-contract",
+   "docRef": null,
+   "docSection": null,
+   "docLine": null,
+   "parentKey": null,
+   "stages": [
+    "review"
+   ],
+   "codes": [
+    "DIALOGUE_TAIL_NO_REACTION"
+   ],
+   "aliases": [],
+   "status": "active"
+  },
+  {
+   "id": "RULE-0433",
+   "kind": "platform-contract",
+   "authority": "platform-contract",
+   "sourceKey": "platform:GROUP_REACTION_TOO_SHORT",
+   "title": "group reaction too short",
+   "statement": "多人无台词反应镜时长短于配置下限——群像反应在这么短的时间内演不完，请延长镜长或把这拍拆到下一镜。",
+   "domain": "platform-contract",
+   "docRef": null,
+   "docSection": null,
+   "docLine": null,
+   "parentKey": null,
+   "stages": [
+    "review"
+   ],
+   "codes": [
+    "GROUP_REACTION_TOO_SHORT"
+   ],
+   "aliases": [],
+   "status": "active"
   }
  ],
  "checks": [
@@ -14890,6 +14932,36 @@
     "server/ai/storyboardContractValidator.js:1114"
    ],
    "core": true,
+   "disposition": "platform-contract",
+   "ruleRefs": []
+  },
+  {
+   "code": "DIALOGUE_TAIL_NO_REACTION",
+   "aliases": [],
+   "statement": "最后一句台词收口距镜尾小于配置阈值（默认 0.4s），且时间计划无 react_receiver/phase=reaction 事件——表演行反应段没有时间落地（反应段写明画外/未入画/无人/无反应时豁免）",
+   "stages": [
+    "review"
+   ],
+   "emitters": [
+    "server/ai/shotTimingPlan.js:81",
+    "server/ai/storyboardContractValidator.js:958"
+   ],
+   "core": false,
+   "disposition": "platform-contract",
+   "ruleRefs": []
+  },
+  {
+   "code": "GROUP_REACTION_TOO_SHORT",
+   "aliases": [],
+   "statement": "多人无台词镜的主变化是群像反应（执行事件可见证据点名反应接收者）、且时长短于配置下限（默认 1.8s）——群像反应演不完（定场/准备镜豁免）",
+   "stages": [
+    "review"
+   ],
+   "emitters": [
+    "server/ai/shotTimingPlan.js:97",
+    "server/ai/storyboardContractValidator.js:958"
+   ],
+   "core": false,
    "disposition": "platform-contract",
    "ruleRefs": []
   }

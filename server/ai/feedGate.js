@@ -40,7 +40,9 @@ const SHARED_FRAME_EN = [
 // 悬空部位只拦「不定冠词 + 单数部位」（H12c）：a hand / an eye 可能凭空造出肢体。
 // 不再扫描所有无所有格部位词——in both front paws / the two round ears / Its fur …
 // 都是正常英文，按旧口径几乎必然误报。
-const BODY_PART_EN = /\b(?:a|an)\s+(?:[\w'-]+\s+){0,2}(hand|face|foot|arm|leg|eye|ear|paw|tail)\b/gi
+// (?![\w-]) 排除 eye-level / hand-drawn 等连字符复合词（\b 会把连字符当词边界误中 eye/hand）；
+// hem/sleeve 补衣物局部归属检查，仍只发 WARN 不阻断。
+const BODY_PART_EN = /\b(?:a|an)\s+(?:[\w'-]+\s+){0,2}(hand|face|foot|arm|leg|eye|ear|paw|tail|hem|sleeve)(?![\w-])/gi
 // 复合名词豁免（2026-11-08 ep47 实证误报）：「a foot bath（足浴）」里 foot 是修饰语，
 // 不是部位。这类「部位词作定语 + 物体名词」是英语固定复合词，扫描前先剥掉。
 // 只收英语构词层面的通用复合物名词，不收任何业务词。

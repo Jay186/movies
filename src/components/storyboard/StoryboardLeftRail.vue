@@ -9,8 +9,9 @@ const props = defineProps({
   selectedSegmentId: { type: [Number, String], default: null },
   jobsBySeg: { type: Object, default: () => ({}) },
   stageSegments: { type: Object, default: () => ({}) },
+  errorsByShot: { type: Object, default: () => ({}) },
 })
-const emit = defineEmits(['select'])
+const emit = defineEmits(['select', 'collapse'])
 const store = useProjectStore()
 const { thumbs, requestThumb } = useVideoThumbs()
 
@@ -19,6 +20,13 @@ const filter = ref('all')
 const closedScenes = ref(new Set())
 
 const limitsText = computed(() => `${store.shotDurationLimits?.min ?? 4}–${store.shotDurationLimits?.max ?? 15}`)
+
+// 分镜级异常计数（与右栏镜头卡同源：userErrors 合计，浮点假错源头已消不会误亮红点）
+function issueCountOf(item) {
+  let n = 0
+  for (const sh of item?.shots || []) n += (props.errorsByShot?.[sh.id]?.length || 0)
+  return n
+}
 
 function statOf(item) {
   const j = props.jobsBySeg[item.segId] || { okCount: 0, failCount: 0 }
@@ -67,7 +75,8 @@ function coverOf(item) {
   const segCtx = props.stageSegments[item.segId]
   if (segCtx?.posterUrl) return segCtx.posterUrl
   if (item.segRow?.continuityUrl) return item.segRow.continuityUrl
-  const firstImg = (segCtx?.refs || []).find((r) => r.imageUrl)?.imageUrl
+  const refs = segCtx?.refs || []
+  const firstImg = (refs.find((r) => r.kind === 'scene' && r.imageUrl) || refs.find((r) => r.imageUrl))?.imageUrl
   return firstImg || ''
 }
 watch(groups, (gs) => {
@@ -85,6 +94,7 @@ watch(groups, (gs) => {
       <div class="lr-title-row">
         <span class="lr-title">分镜目录</span>
         <span class="count-badge">{{ items.length }}</span>
+        <button type="button" class="lr-collapse-btn" title="收起分镜目录，让出宽度给中央视频区" aria-label="收起分镜目录" @click="emit('collapse')">«</button>
       </div>
       <div class="seg-ctrl">
         <div class="seg-switch">
@@ -128,6 +138,7 @@ watch(groups, (gs) => {
                   <img v-if="coverOf(item)" :src="coverOf(item)" alt="" loading="lazy" />
                   <span v-else class="seg-ph-icon">▶</span>
                   <span v-if="item.shots.length > 1" class="sth-n">{{ item.shots.length }}镜</span>
+                  <span v-if="issueCountOf(item)" class="seg-err-dot" :title="`本段有 ${issueCountOf(item)} 处异常需要调整，点进分镜可逐处处理`">{{ issueCountOf(item) }}</span>
                 </div>
                 <div class="seg-info">
                   <div class="seg-row1">
@@ -157,6 +168,7 @@ watch(groups, (gs) => {
                   <img v-if="coverOf(item)" :src="coverOf(item)" alt="" loading="lazy" />
                   <span v-else class="seg-ph-icon">▶</span>
                   <span v-if="item.shots.length > 1" class="sth-n">{{ item.shots.length }}镜</span>
+                  <span v-if="issueCountOf(item)" class="seg-err-dot" :title="`本段有 ${issueCountOf(item)} 处异常需要调整，点进分镜可逐处处理`">{{ issueCountOf(item) }}</span>
                 </div>
                 <div class="seg-info">
                   <div class="seg-row1">
@@ -179,8 +191,8 @@ watch(groups, (gs) => {
     </div>
 
     <div class="lr-foot">
-      <div><b>分镜</b> = 一次生成的一段视频（{{ limitsText }} 秒）</div>
-      <div style="margin-top:3px">里面有几个小镜头，生成后自动切换画面</div>
+      <div><b>分镜</b>：一次出片（{{ limitsText }} 秒）</div>
+      <div style="margin-top:2px">内含多个小镜头，出片自动切换</div>
     </div>
   </aside>
 </template>

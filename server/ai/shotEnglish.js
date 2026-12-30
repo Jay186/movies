@@ -16,7 +16,7 @@ import { config } from '../config.js'
 import { chatCompletion } from './doubao.js'
 import { translateShotFields, translationOutputQualityReasons } from './h3PromptTranslator.js'
 import {
-  CJK_DIRTY_RE, stripResidualCjk, applyAssetNameMap, foldDuplicateEnNames,
+  CJK_DIRTY_RE, stripResidualCjk, hasCjkOutsideDialogue, applyAssetNameMap, foldDuplicateEnNames,
   stripCjkParentheticals, clean as cleanShared, perfGoalSegs, GOAL_EN_NONE_RE, GOAL_ZH_NONE_SEG_RE,
   unwrapTextParts,
 } from './shared.js'
@@ -74,7 +74,7 @@ export function cleanEnglishFieldValue(value, nameMap) {
   // 名映射替换与翻译期删残前共用 applyAssetNameMap（长名优先口径强制一致）
   const { text: mapped, replaced: replacedNames } = applyAssetNameMap(noGloss, nameMap)
   let out = foldDuplicateEnNames(mapped)
-  const strippedCjk = CJK_DIRTY_RE.test(out)
+  const strippedCjk = hasCjkOutsideDialogue(out)
   if (strippedCjk) out = stripResidualCjk(out)
   return { cleaned: out, replacedNames, strippedCjk }
 }
@@ -86,7 +86,7 @@ function normalizeTranslatedAssetNames(fields = {}, nameMap) {
   for (const [field, value] of Object.entries(fields)) {
     if (!field.endsWith('_en') || typeof value !== 'string') continue
     fields[field] = foldDuplicateEnNames(applyAssetNameMap(value, nameMap).text)
-    if (CJK_DIRTY_RE.test(fields[field])) failures.push({ field, code: 'UNTRANSLATED_CJK', reason: '已登记专名归一后仍有中文正文' })
+    if (hasCjkOutsideDialogue(fields[field])) failures.push({ field, code: 'UNTRANSLATED_CJK', reason: '已登记专名归一后仍有中文正文' })
   }
   return failures
 }

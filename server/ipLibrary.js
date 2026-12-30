@@ -1,6 +1,25 @@
 import { query, queryOne, execute, transaction } from './db.js'
 import { syncProjectCharacterToEpisodes } from './characterLibrary.js'
+import { propagateAssetRename } from './ai/assetIds.js'
 import { guardAssetDescription } from './ai/assetDescGuard.js'
+import { removeLocalUploads, filterUnreferencedUploadUrls } from './ai/shared.js'
+import { uploadsDir, UPLOADS_URL_SLASH } from './paths.js'
+
+const normUploadUrl = (u) => String(u || '').split(/[?#]/)[0]
+
+// 被替换/清空后的旧形象、音色候选：只保留本地上传 URL，排除新值同物理文件（含 ?t= 差异）。
+function staleUploadUrls(prevUrls, nextUrls) {
+  const keep = new Set((nextUrls || []).map(normUploadUrl).filter(Boolean))
+  return [...new Set((prevUrls || []).map(normUploadUrl).filter((u) => u.startsWith(UPLOADS_URL_SLASH) && !keep.has(u)))]
+}
+
+// IP 库形象/音色旧文件回收：调用方必须在数据库写入（含事务）成功后再调用；
+// 是否真无其它引用（版本带 asset_image_history / 其它项目主档 / 集级行 / 素材库共享引用）由全局引用过滤裁定。
+export function cleanupStaleIpUploads(urls) {
+  const stale = [...new Set((urls || []).map((u) => String(u || '')).filter(Boolean))]
+  if (!stale.length) return
+  removeLocalUploads(filterUnreferencedUploadUrls(stale), uploadsDir)
+}
 
 const IP_FIELDS = ['name', 'role', 'description', 'appearance', 'image_url', 'audio_url', 'color']
 
@@ -42,9 +61,10 @@ function getIpSyncStatus(ipId) {
   const ip = getIpCharacter(ipId)
   if (!ip) return null
   const projects = query('SELECT id, title FROM projects ORDER BY id').map((p) => {
+    // 与 applyIpToProject 同口径：绑定 ip_character_id 的主档优先，避免把同名无关主档当成该 IP 的同步状态行
     const pc = queryOne(
-      'SELECT * FROM project_characters WHERE project_id = ? AND (name = ? OR ip_character_id = ?)',
-      [p.id, ip.name, ipId]
+      'SELECT * FROM project_characters WHERE project_id = ? AND (name = ? OR ip_character_id = ?) ORDER BY CASE WHEN ip_character_id = ? THEN 0 ELSE 1 END LIMIT 1',
+      [p.id, ip.name, ipId, ipId]
     )
     if (!pc) {
       return { projectId: p.id, title: p.title, status: 'missing', projectCharacterId: null, diffFields: [], stale: false }
@@ -133,41 +153,87 @@ export function applyIpToProject(ipId, projectId, { onlyExisting = false } = {})
   if (!ip) return { error: 'IP 角色不存在' }
   if (!projectId) return { error: 'projectId 必填' }
 
-  let pc = queryOne('SELECT * FROM project_characters WHERE project_id = ? AND name = ?', [projectId, ip.name])
-    || queryOne('SELECT * FROM project_characters WHERE project_id = ? AND ip_character_id = ?', [projectId, ipId])
+  // 绑定关系优先于名字：IP 改名或用户本地改过主档名后，先按当前 ip.name 查会命中另一个不相关的同名主档
+  // 并把 IP 的外观/描述/图整份覆盖到它身上，而真正绑定该 IP 的角色（旧名）反而没更新。
+  let pc = queryOne('SELECT * FROM project_characters WHERE project_id = ? AND ip_character_id = ?', [projectId, ipId])
+    || queryOne('SELECT * FROM project_characters WHERE project_id = ? AND name = ?', [projectId, ip.name])
+
+  // IP 改名回写时若新名已被项目内另一个主档占用（非当前绑定行），改名会撞 UNIQUE(project_id, name)，
+  // 且在批量同步事务里会连累全部项目回滚。此处显式跳过本项目并说明原因，不覆盖也不半改绑定角色。
+  if (pc && pc.ip_character_id && Number(pc.ip_character_id) === Number(ipId) && pc.name !== ip.name) {
+    const nameOwner = queryOne('SELECT id FROM project_characters WHERE project_id = ? AND name = ?', [projectId, ip.name])
+    if (nameOwner && Number(nameOwner.id) !== Number(pc.id)) {
+      return { skipped: true, reason: `项目中已有另一个同名角色主档「${ip.name}」，为避免覆盖同名主档与角色绑定，已跳过本项目同步（IP 绑定角色「${pc.name}」保持不变）` }
+    }
+  }
 
   let created = false
   if (!pc && onlyExisting) {
     return { skipped: true, reason: '该项目没有同名角色，已跳过' }
   }
-  const values = [ip.name, ip.role || '主角', ip.description || '', ip.appearance || '', ip.image_url || '', ip.audio_url || '', ip.color || '#6b9bd1', ip.id]
-  if (!pc) {
-    const r = execute(
-      `INSERT INTO project_characters (project_id, name, role, description, appearance, image_url, audio_url, color, ip_character_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [projectId, ...values]
-    )
-    pc = queryOne('SELECT * FROM project_characters WHERE id = ?', [r.lastInsertRowid])
-    created = true
-  } else {
-    execute(
-      `UPDATE project_characters SET name=?, role=?, description=?, appearance=?, image_url=?, audio_url=?, color=?, ip_character_id=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`,
-      [...values, pc.id]
-    )
+  // IP 改名会同步改写主档及其集级角色行名；分镜里的名字引用需按稳定 ID 同步（否则成片引用旧名断链）。
+  const oldName = pc ? String(pc.name || '') : ''
+  const prevEpisodes = pc
+    ? query('SELECT DISTINCT episode_id FROM characters WHERE project_character_id = ?', [pc.id]).map((r) => r.episode_id)
+    : []
+  // 覆盖前记录主档与全部绑定集级行的形象/音色：写库同步后不再被引用的旧文件由调用方在事务提交后回收
+  const prevUrls = []
+  if (pc) {
+    prevUrls.push(pc.image_url, pc.audio_url)
+    for (const row of query('SELECT image_url, audio_url FROM characters WHERE project_character_id = ?', [pc.id])) {
+      prevUrls.push(row.image_url, row.audio_url)
+    }
   }
-  const synced = syncProjectCharacterToEpisodes(pc.id)
-  return { projectCharacterId: pc.id, created, syncedEpisodeRows: synced }
+  const values = [ip.name, ip.role || '主角', ip.description || '', ip.appearance || '', ip.image_url || '', ip.audio_url || '', ip.color || '#6b9bd1', ip.id]
+  let synced = 0
+  transaction(() => {
+    if (!pc) {
+      const r = execute(
+        `INSERT INTO project_characters (project_id, name, role, description, appearance, image_url, audio_url, color, ip_character_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [projectId, ...values]
+      )
+      pc = queryOne('SELECT * FROM project_characters WHERE id = ?', [r.lastInsertRowid])
+      created = true
+    } else {
+      const nameChanged = Boolean(oldName) && oldName !== ip.name
+      // 改名后旧英文名失效（清空，由后续 ensureCharactersEnglish 按新名字重译）。
+      execute(
+        `UPDATE project_characters SET name=?, role=?, description=?, appearance=?, image_url=?, audio_url=?, color=?, ip_character_id=?${nameChanged ? ", name_en=''" : ''}, updated_at=CURRENT_TIMESTAMP WHERE id=?`,
+        [...values, pc.id]
+      )
+    }
+    synced = syncProjectCharacterToEpisodes(pc.id)
+    if (pc && oldName && oldName !== ip.name) {
+      for (const episodeId of prevEpisodes) {
+        propagateAssetRename(episodeId, { kind: 'character', assetId: pc.id, oldName, newName: ip.name })
+      }
+    }
+  })
+  return {
+    projectCharacterId: pc.id,
+    created,
+    syncedEpisodeRows: synced,
+    renamedFrom: oldName && oldName !== ip.name ? oldName : '',
+    staleUrls: staleUploadUrls(prevUrls, [ip.image_url, ip.audio_url]),
+  }
 }
 
 export function applyIpToAllProjects(ipId, { onlyExisting = true } = {}) {
   const projects = query('SELECT id, title FROM projects ORDER BY id')
   const results = []
+  const stale = []
   transaction(() => {
     for (const p of projects) {
-      const r = applyIpToProject(ipId, p.id, { onlyExisting })
+      const { staleUrls, ...r } = applyIpToProject(ipId, p.id, { onlyExisting })
       results.push({ projectId: p.id, title: p.title, ...r })
+      if (staleUrls?.length) stale.push(...staleUrls)
     }
   })
+  // 外层事务提交后再回收旧形象/音色文件：事务回滚时库里仍引用旧文件，不能提前删
+  if (stale.length) {
+    try { cleanupStaleIpUploads(stale) } catch (e) { console.warn('[ipLibrary] 同步后旧文件回收失败:', e.message) }
+  }
   return results
 }
 
@@ -176,23 +242,39 @@ export function promoteProjectCharacterToIp(projectCharacterId) {
   if (!pc) return { error: '项目角色不存在' }
   const existing = findIpCharacterByName(pc.name)
   let ip
-  if (existing) {
-    execute(
-      `UPDATE ip_characters SET role=?, description=?, appearance=?, image_url=?, audio_url=?, color=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`,
-      [pc.role, pc.description || '', pc.appearance || '', pc.image_url || '', pc.audio_url || '', pc.color || '#6b9bd1', existing.id]
-    )
-    ip = getIpCharacter(existing.id)
-  } else {
-    ip = createIpCharacter(pc)
-  }
-  execute('UPDATE project_characters SET ip_character_id = ? WHERE id = ?', [ip.id, pc.id])
+  transaction(() => {
+    if (existing) {
+      // 与 updateIpCharacter 同防空值清空纪律：项目角色缺参考图/音色/外观时，不能用空串把已有同名 IP 的
+      // 参考图、音色与描述抹掉。非空字段仍以项目角色为准完成提升更新。
+      execute(
+        `UPDATE ip_characters SET role=?, description=?, appearance=?, image_url=?, audio_url=?, color=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`,
+        [
+          pc.role || existing.role || '配角',
+          pc.description || existing.description || '',
+          pc.appearance || existing.appearance || '',
+          pc.image_url || existing.image_url || '',
+          pc.audio_url || existing.audio_url || '',
+          pc.color || existing.color || '#6b9bd1',
+          existing.id,
+        ]
+      )
+      ip = getIpCharacter(existing.id)
+    } else {
+      ip = createIpCharacter(pc)
+    }
+    execute('UPDATE project_characters SET ip_character_id = ? WHERE id = ?', [ip.id, pc.id])
+  })
   return { ipCharacterId: ip.id, created: !existing }
 }
 
 export function deleteIpCharacter(id) {
   const ip = getIpCharacter(id)
   if (!ip) return { error: 'IP 角色不存在' }
-  const r = execute('UPDATE project_characters SET ip_character_id = NULL WHERE ip_character_id = ?', [id])
-  execute('DELETE FROM ip_characters WHERE id = ?', [id])
-  return { success: true, unlinkedProjectCharacters: r.changes || 0 }
+  let unlinked = 0
+  transaction(() => {
+    const r = execute('UPDATE project_characters SET ip_character_id = NULL WHERE ip_character_id = ?', [id])
+    unlinked = r.changes || 0
+    execute('DELETE FROM ip_characters WHERE id = ?', [id])
+  })
+  return { success: true, unlinkedProjectCharacters: unlinked }
 }

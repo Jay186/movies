@@ -47,10 +47,11 @@ const cases = segmentIds.map(loadSegment)
 assert(cases.every((item) => item?.shots?.length), '指定段没有真实分镜')
 const compile = (data, engine) => withReadOnlyCompile(() => compileSegmentCard({ ...data, engine, params: { readOnly: true } }))
 const report = []
-let actualPairs = 0, actualProps = 0
+let actualMasters = 0, actualProps = 0
 let previews = 0
+const promptPacks = listEnginePacks().filter((pack) => pack.nodeMap?.prompt && pack.nodeMap?.image0)
 for (const data of cases) {
-  for (const pack of listEnginePacks()) {
+  for (const pack of promptPacks) {
     const compiled = await compile(data, pack.engine)
     const prompt = compiled.effectivePrompt
     const subjects = prompt.split('subject_definitions:')[1].split('summary:')[0]
@@ -71,30 +72,25 @@ for (const data of cases) {
         assert.equal(body.englishSource, 'current')
         assert.equal(body.stale, false)
         assert.equal(body.english, prompt, '当前查看必须与默认引擎正式段编译逐字相符')
-        assert.match(body.chinese, /only guides the view of that same environment/)
+        assert(typeof body.chinese === 'string' && body.chinese.trim().length > 0, '中文预览必须非空')
         previews++
       }
       assert.equal(queryOne('SELECT total_changes() AS n').n, beforeView, '写入旧快照后，查看路由必须完全只读')
     }
+    assert(!compiled.refs.some((ref) => ref.slotRole === 'scene-grid'), '退役九宫格不得进入参考槽')
     for (const master of compiled.refs.filter((ref) => ref.slotRole === 'scene-master')) {
-      const grid = compiled.refs.find((ref) => ref.slotRole === 'scene-grid' && ref.assetId === master.assetId)
-      if (!grid) continue
-      actualPairs++
+      actualMasters++
       const line = subjects.split('\n').find((value) => value.includes(pictureOf(master)))
       assert(line?.includes('fixed geometry, layout, and appearance'), '母版必须定义同场景固定空间')
-      assert(line.includes(pictureOf(grid) + ' only guides the view'), '两张实际参考应关联到同一个主体')
-      assert.equal(subjects.split('\n').filter((value) => value.includes(pictureOf(grid))).length, 1)
-      const gridIndex = compiled.refs.indexOf(grid) + 1
-      assert(!prompt.includes('<Subject ' + gridIndex + '>'), '补充机位图不得成为另一个场景主体')
+      assert(!line.includes('only guides the view'), '母版定义行不再附带多视角拼版说明')
     }
     for (const prop of pictureRefs.filter((ref) => ref.kind === 'prop')) {
       actualProps++
       const line = subjects.split('\n').find((value) => value.includes(pictureOf(prop)))
       assert(line?.includes('defines its shape, color, and material only'), '道具图只控制该道具的外观')
       assert(line.includes("Each shot directs its location, state, and use."), '道具的位置状态由镜头负责')
-      assert(prompt.includes('A matching object in the scene is the same instance.'))
     }
-    if (!pictureRefs.some((ref) => ref.slotRole === 'scene-master') || !pictureRefs.some((ref) => ref.slotRole === 'scene-grid')) continue
+    if (!pictureRefs.some((ref) => ref.slotRole === 'scene-master')) continue
     // 走上传函数读取本地文件和真实 multipart，再核对三种工作流提交的图槽实际文件名。
     const before = submits.length
     const result = await generateShotVideoV4({ engine: pack.engine, shotId: 'seg-' + data.segment.id,
@@ -118,15 +114,15 @@ for (const data of cases) {
     report.push({ segment: data.segment.id, engine: pack.engine, submittedPictureCount: pictureRefs.length })
   }
 }
-assert(actualPairs > 0 && actualProps > 0, '真实样本必须覆盖同场景双图与独立道具图')
-assert(report.length >= listEnginePacks().length, '至少一个实际段应走到三个工作流的真实请求构造')
+assert(actualMasters > 0 && actualProps > 0, '真实样本必须覆盖场景母版与独立道具图')
+assert(report.length >= promptPacks.length, '至少一个实际段应走到所有 prompt 图槽工作流的真实请求构造')
 
 const sample = cases.find(({ shots }) => shots.some((shot) => JSON.parse(shot.prop_assets || '[]').length))
 assert(sample, '需要包含道具的真实分镜')
 const context = loadStyleAndAssetRows(sample.segment.episode_id)
 const sceneShot = sample.shots.find((shot) => JSON.parse(shot.scene_assets || '[]').some((name) => context.sceneRows.some((row) =>
-  row.title === name && row.image_url && row.grid_image_url)))
-assert(sceneShot, '需要具有母版和九宫格的场景')
+  row.title === name && row.image_url)))
+assert(sceneShot, '需要具有场景母版的场景镜头')
 const collect = (ctx = context, maxVideoRefs = 9) => {
   const collector = createRefCollector({ episodeId: sample.segment.episode_id, ctx, scopeLabel: '段', maxVideoRefs, reportAlerts: false, segmentProps: true })
   collector.collectShot(sceneShot, sceneShot.id)
@@ -134,16 +130,16 @@ const collect = (ctx = context, maxVideoRefs = 9) => {
   collector.trimToMax()
   return collector
 }
-const initial = collect()
-const grid = initial.refs.find((ref) => ref.slotRole === 'scene-grid')
-assert(grid, '真实九宫格必须有效')
-const cap = initial.refs.filter((ref) => ref.image).length - 1
-const trimmed = collect(context, cap)
-assert(!trimmed.droppedByTrim.length, '略去补充图无需牺牲业务参考')
-assert(trimmed.refs.some((ref) => ref.slotRole === 'scene-master' && ref.assetId === grid.assetId))
-assert(!trimmed.refs.some((ref) => ref.slotRole === 'scene-grid' && ref.assetId === grid.assetId))
-const gridOnly = collect({ ...context, sceneRows: context.sceneRows.map((row) => row.id === grid.assetId ? { ...row, image_url: '' } : row) }, cap)
-assert(gridOnly.refs.some((ref) => ref.slotRole === 'scene-grid' && ref.assetId === grid.assetId), '仅有九宫格时必须保留唯一场景图')
+const sceneRow = context.sceneRows.find((row) => row.image_url && String(sceneShot.scene_assets || '').includes(row.title))
+assert(sceneRow, '场景行须具有场景母版')
+const legacyGridUrl = '/uploads/retired-scene-ninegrid-check.png'
+const withLegacyGrid = (row) => ({ ...row, grid_image_url: legacyGridUrl, gen_context: JSON.stringify({ gm: row.image_url }) })
+const initial = collect({ ...context, sceneRows: context.sceneRows.map((row) => row.id === sceneRow.id ? withLegacyGrid(row) : row) })
+assert(initial.refs.some((ref) => ref.slotRole === 'scene-master' && ref.assetId === sceneRow.id), '母版必须在参考中')
+assert(!initial.refs.some((ref) => ref.slotRole === 'scene-grid' || ref.image === legacyGridUrl), '退役九宫格不得与母版一同进参考')
+const gridOnly = collect({ ...context, sceneRows: context.sceneRows.map((row) => row.id === sceneRow.id ? { ...withLegacyGrid(row), image_url: '' } : row) }, 20)
+assert(!gridOnly.refs.some((ref) => ref.slotRole === 'scene-grid' || ref.image === legacyGridUrl), '母版缺失时也不得用退役九宫格兜底')
+assert(gridOnly.refs.some((ref) => ref.kind === 'scene' && !ref.image), '母版缺失时按纯文字场景主体出片')
 
 const propShot = sample.shots.find((shot) => JSON.parse(shot.prop_assets || '[]').length)
 const name = JSON.parse(propShot.prop_assets)[0]
@@ -155,7 +151,7 @@ const testStates = [
 ]
 for (const [index, state] of testStates.entries()) {
   execute(`INSERT OR REPLACE INTO asset_states (asset_type,asset_key,state_key,description_en,image_url) VALUES ('prop',?,?,?,?)`,
-    [name, state.key, state.desc, index ? grid.image : context.sceneRows.find((row) => row.id === grid.assetId).image_url])
+    [name, state.key, state.desc, index ? `${sceneRow.image_url}?state-closed=1` : sceneRow.image_url])
 }
 const stateShots = sample.shots.map((shot) => {
   const state = testStates.find((entry) => entry.shotId === shot.id)
@@ -177,4 +173,4 @@ assert.doesNotMatch(secondBody, /fully open for the first beat/)
 assert.doesNotMatch(stateResult.effectivePrompt.split('detailed_description:')[0], /first beat|second beat/)
 const auditCount = query(`SELECT COUNT(*) AS n FROM ai_calls WHERE task = 'slot-audit'`)[0].n
 assert(auditCount >= report.length)
-console.log(JSON.stringify({ ok: true, actualPairs, actualProps, actualProviderPayloads: report, previews, fallbackChecks: 2, scopedPropStates: 2, externalCalls: 0 }, null, 2))
+console.log(JSON.stringify({ ok: true, actualMasters, actualProps, actualProviderPayloads: report, previews, fallbackChecks: 2, scopedPropStates: 2, externalCalls: 0 }, null, 2))

@@ -1,7 +1,7 @@
 <script setup>
 // 故事板图（面板链）· 段级产物入口
 // 定位：一段 = 一张 N 格 CLEAN_GRID 面板图（Skill storyboard-sheet-template）。
-// 与「场景九宫格」不是一件事：九宫格是无人场景的多机位，本图是有人的动作相位。
+// 与场景资产图不是一件事：场景资产图是无人定场空镜，本图是有人的动作相位。
 // 先用「规划」看清格数与相位（dryRun，不计费），确认后再出图（会计费，二次确认）。
 import { ref, computed, watch } from 'vue'
 import { api } from '../services/api'

@@ -14,10 +14,13 @@ const props = defineProps({
   viewingJobId: { type: [String, Number], default: null },
   selectedShotId: { type: [Number, String], default: null },
   playingAll: { type: Boolean, default: false },
+  leftRailOpen: { type: Boolean, default: true },
+  shotRailOpen: { type: Boolean, default: true },
 })
 const emit = defineEmits([
   'update:viewingJobId', 'update:selectedShotId', 'select-segment',
   'toggle-play-all', 'go-video', 'open-sound', 'open-review',
+  'open-left-rail', 'open-shot-rail',
 ])
 const store = useProjectStore()
 const { thumbs, requestThumb } = useVideoThumbs()
@@ -29,6 +32,7 @@ const nextItem = computed(() => indexInAll.value >= 0 && indexInAll.value < prop
 
 const limits = computed(() => ({ min: store.shotDurationLimits?.min ?? 4, max: store.shotDurationLimits?.max ?? 15 }))
 const durationSumRounded = computed(() => Math.round((props.item?.durationSum || 0) * 10) / 10)
+const ratioShort = computed(() => String(store.aspectRatio || '').match(/(\d+:\d+)/)?.[1] || '16:9')
 const outOfRange = computed(() => !!props.item?.shots?.length && (props.item.durationSum < limits.value.min || props.item.durationSum > limits.value.max))
 const compText = computed(() => {
   if (!props.item) return ''
@@ -45,33 +49,14 @@ const REVIEW_META = {
 }
 const reviewMeta = computed(() => REVIEW_META[props.item?.videoReviewStatus] || REVIEW_META.pending)
 
-// ── 预览收起与拖拽调高 ──
+// ── 预览收起与全屏看片（视频高度由 flex 自动吃满中栏剩余空间） ──
 const stageCollapsed = ref(false)
-const videoH = ref(null)
-const resizerDragging = ref(false)
-const maxStageH = () => Math.min(380, Math.round(window.innerHeight * 0.45))
-
-function onResizerDown(e) {
-  e.preventDefault()
-  resizerDragging.value = true
-  const startY = e.clientY
-  const startH = stageBodyRef.value?.getBoundingClientRect().height || 220
-  const move = (ev) => {
-    videoH.value = Math.round(Math.max(130, Math.min(maxStageH(), startH + (ev.clientY - startY))))
-  }
-  const up = () => {
-    resizerDragging.value = false
-    window.removeEventListener('pointermove', move)
-    window.removeEventListener('pointerup', up)
-  }
-  window.addEventListener('pointermove', move)
-  window.addEventListener('pointerup', up)
-}
-function resetStageHeight() { videoH.value = null }
+const histCollapsed = ref(false)
+const isFullscreen = ref(false)
 
 // ── 播放器 ──
 const videoRef = ref(null)
-const stageBodyRef = ref(null)
+const canvasZoneRef = ref(null)
 const stageTopRef = ref(null)
 const canvasBox = ref({ width: 320, height: 180 })
 let ro = null
@@ -80,8 +65,8 @@ function updateCanvasBox() {
   const el = stageTopRef.value
   if (!el) return
   const r = el.getBoundingClientRect()
-  const availW = Math.max(60, r.width - 4)
-  const availH = Math.max(60, r.height - 4)
+  const availW = Math.max(60, r.width - 2)
+  const availH = Math.max(60, r.height - 2)
   const ratio = aspectRatioValue(store.aspectRatio)
   let w = availW
   let h = w / ratio
@@ -89,6 +74,21 @@ function updateCanvasBox() {
   canvasBox.value = { width: Math.round(w), height: Math.round(h) }
 }
 const canvasStyle = computed(() => ({ width: `${canvasBox.value.width}px`, height: `${canvasBox.value.height}px` }))
+
+async function toggleFullscreen() {
+  const el = canvasZoneRef.value
+  if (!el) return
+  try {
+    if (document.fullscreenElement) await document.exitFullscreen()
+    else await el.requestFullscreen()
+  } catch {
+    toastInfo('当前环境不支持全屏播放')
+  }
+}
+function onFullscreenChange() {
+  isFullscreen.value = document.fullscreenElement === canvasZoneRef.value
+  nextTick(() => requestAnimationFrame(updateCanvasBox))
+}
 
 const okJobs = computed(() => props.jobs.filter((j) => j.status === 'succeeded'))
 const failJobs = computed(() => props.jobs.filter((j) => j.status !== 'succeeded'))
@@ -263,6 +263,10 @@ function failStatusLabel(j) {
   return j.status === 'cancelled' ? '已取消' : j.status === 'interrupted' ? '已中断' : '生成失败'
 }
 
+function thumbAspect(j) {
+  return aspectRatioValue(j?.aspectRatio || store.aspectRatio)
+}
+
 function clickHistJob(j) {
   if (j.status !== 'succeeded') {
     openFailDetail(j)
@@ -271,8 +275,8 @@ function clickHistJob(j) {
   const nextViewId = (currentJob.value && j.id === currentJob.value.id) ? null : j.id
   emit('update:viewingJobId', nextViewId)
   stageCollapsed.value = false
-  if (nextViewId && h.fileExists === false) {
-    toastInfo('正在回看历史备选版（原片已清理）', { detail: '该版原片已不在本地，右侧可查看当次提交的英文提示词。' })
+  if (nextViewId && j.fileExists === false) {
+    toastInfo('正在回看历史备选版（原片已清理）', { detail: '该版原片已不在本地，无法播放画面，可切换其他可用版本回看。' })
     return
   }
   nextTick(() => {
@@ -301,7 +305,7 @@ async function copyFailError() {
 }
 
 // 收起条缩略图
-const pcbRefs = computed(() => (props.segCtx?.refs || []).filter((r) => r.imageUrl && r.picNum && !r.masterSubjectNum).slice(0, 5))
+const pcbRefs = computed(() => (props.segCtx?.refs || []).filter((r) => r.imageUrl && r.picNum).slice(0, 5))
 
 // 看片审核按钮放在 stage-head（StageHead 右侧）
 watch(stageTopRef, (el, prev) => {
@@ -315,14 +319,16 @@ watch(stageTopRef, (el, prev) => {
 onMounted(() => {
   nextTick(() => requestAnimationFrame(updateCanvasBox))
   window.addEventListener('resize', updateCanvasBox)
+  document.addEventListener('fullscreenchange', onFullscreenChange)
 })
 watch(stageCollapsed, () => nextTick(updateCanvasBox))
-watch(videoH, () => nextTick(updateCanvasBox))
+watch(histCollapsed, () => nextTick(updateCanvasBox))
 watch(() => store.aspectRatio, () => nextTick(() => requestAnimationFrame(updateCanvasBox)))
 watch(() => props.item?.key, () => nextTick(() => requestAnimationFrame(updateCanvasBox)))
 onBeforeUnmount(() => {
   if (ro) { ro.disconnect(); ro = null }
   window.removeEventListener('resize', updateCanvasBox)
+  document.removeEventListener('fullscreenchange', onFullscreenChange)
 })
 
 function playVideo() {
@@ -347,6 +353,7 @@ defineExpose({
     <!-- 中栏头部 StageHead -->
     <div class="stage-head">
       <div class="sh-left">
+        <button v-if="!leftRailOpen" type="button" class="btn btn-line btn-sm rail-open-btn" title="展开左侧分镜目录" @click="emit('open-left-rail')">☰ 目录</button>
         <button type="button" class="nav-arrow" :disabled="!prevItem" title="上一个分镜 (←)" @click="prevItem && emit('select-segment', prevItem.segId)">‹</button>
         <div class="sh-title-block">
           <span class="sh-code">分镜 {{ item.code }}</span>
@@ -356,7 +363,7 @@ defineExpose({
         <span class="sh-comp" :class="{ err: outOfRange }" :title="outOfRange ? `出片单段时长需在 ${limits.min}–${limits.max}s 之间，请在「短片」页调整分段` : '本分镜合计时长（一次出片生成一条视频）'">{{ compText }}</span>
       </div>
       <div class="sh-actions">
-        <button type="button" class="glass-pill" @click="stageCollapsed = !stageCollapsed">{{ stageCollapsed ? '展开预览' : '收起预览' }}</button>
+        <button type="button" class="glass-pill" title="收起后只保留切点时轴与文字稿" @click="stageCollapsed = !stageCollapsed">{{ stageCollapsed ? '展开预览' : '收起预览' }}</button>
         <span class="v-sep"></span>
         <button type="button" class="btn btn-line btn-sm" title="设置这一整段的环境声音、配乐要求和人物站位" @click="emit('open-sound')">声音与站位</button>
         <button
@@ -368,12 +375,13 @@ defineExpose({
         >
           <span class="rdot" :style="{ background: reviewMeta.color }"></span>{{ reviewMeta.label }}
         </button>
+        <button v-if="!shotRailOpen" type="button" class="btn btn-line btn-sm rail-open-btn" title="展开右侧分镜内镜头列表" @click="emit('open-shot-rail')">镜头 {{ item.shots.length }} »</button>
       </div>
     </div>
 
-    <!-- 舞台预览区 -->
+    <!-- 舞台预览区：影院画面 + 同宽切点时轴 + 横向生成历史胶片条 -->
     <div class="preview-block" :class="{ collapsed: stageCollapsed }">
-      <div ref="stageBodyRef" class="stage-body" :style="videoH && !stageCollapsed ? { height: videoH + 'px' } : {}">
+      <div ref="canvasZoneRef" class="stage-canvas-zone">
         <div class="stage-main">
           <div ref="stageTopRef" class="stage-top">
             <div
@@ -433,17 +441,28 @@ defineExpose({
                   <div class="vc-progress-knob" :style="{ left: progressPct + '%' }"></div>
                 </div>
                 <span class="vc-time mono"><b>{{ formatClock(currentTime) }}</b><i> / {{ formatClock(totalClock) }}</i></span>
+                <button
+                  type="button"
+                  class="vc-iconbtn vc-fs-btn"
+                  :title="isFullscreen ? '退出全屏 (Esc)' : '全屏看片'"
+                  :aria-label="isFullscreen ? '退出全屏' : '全屏看片'"
+                  @click.stop="toggleFullscreen"
+                >
+                  <svg v-if="!isFullscreen" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3" /></svg>
+                  <svg v-else width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v3a2 2 0 0 1-2 2H3m18 0h-3a2 2 0 0 1-2-2V3m0 18v-3a2 2 0 0 1 2-2h3M3 16h3a2 2 0 0 1 2 2v3" /></svg>
+                </button>
               </div>
 
             </div>
 
             <div v-else class="vs-empty">
-              <!-- 无成片：整块舞台居中提示，不再塞进画幅外框（竖屏外框过窄会被裁切） -->
-              <div class="vs-empty-text">
+              <!-- 无成片：按项目真实画幅画出同尺寸银幕轮廓，让主视觉比例始终明确 -->
+              <div class="vs-empty-frame" :style="canvasStyle">
+                <span class="ve-ratio-tag">{{ ratioShort }} 画幅</span>
                 <div class="ve-main">
                   <template v-if="videoError || missingLocalFile">
                     <h4>该版本视频文件已不在本地</h4>
-                    <p>本地视频文件已清理或读取失败；当次提交的英文提示词仍可在右侧查看。</p>
+                    <p>本地视频文件已清理或读取失败，无法播放画面；可在下方「生成历史」切换其他可用版本回看。</p>
                   </template>
                   <template v-else-if="item.isGenerating">
                     <h4>正在生成这条分镜成片…</h4>
@@ -451,7 +470,7 @@ defineExpose({
                   </template>
                   <template v-else>
                     <h4>本分镜还没有成片视频</h4>
-                    <p>当前共 {{ item.shots.length }} 个镜头、合计 {{ durationSumRounded }}s。可先在下方核对镜头稿与参考图，出片在「短片」页进行。</p>
+                    <p>当前 {{ item.shots.length }} 个镜头 · 合计 {{ durationSumRounded }}s（{{ ratioShort }}）。可在右侧核对镜头稿与参考资产，出片在「短片」页进行。</p>
                   </template>
                 </div>
                 <div v-if="!videoError && !missingLocalFile && !item.isGenerating" class="ve-actions">
@@ -461,94 +480,104 @@ defineExpose({
             </div>
           </div>
         </div>
+      </div>
 
-        <!-- 通栏切点时轴 -->
-        <div class="timeline-zone">
-          <div class="tl-row">
-            <span class="tl-label">切点</span>
-            <div class="tl-track" style="position:relative">
-              <button
-                v-for="(s, i) in item.shots"
-                :key="s.id"
-                type="button"
-                class="tl-block"
-                :class="{ cur: s.id === selectedShotId, playing: i === playbackShotIdx }"
-                :style="{ flexGrow: Math.max(0.1, Number(s.duration) || 1) }"
-                :title="`镜头 ${i + 1}（原镜号 ${s.shotNumber}）：段内 ${s.relStart}s – ${s.relEnd}s，点击定位播放`"
-                @click="seekToShot(i, false)"
-              >镜头 {{ i + 1 }} · {{ s.duration }}s</button>
-              <span v-if="activeVideoUrl && !videoError && !missingLocalFile && playheadPct > 0" class="tl-playhead" :style="{ left: playheadPct + '%' }"></span>
-            </div>
-            <span class="tl-clock"><b>{{ formatClock(currentTime) }}</b><i> / {{ formatClock(totalClock) }}</i></span>
-          </div>
-          <div class="tl-ticks">
-            <span class="tl-tick" style="left:0%;transform:none">0s</span>
-            <span
-              v-for="s in item.shots.slice(1)"
+      <!-- 切点时轴：与影院画面区左右严格对齐 -->
+      <div class="timeline-zone">
+        <div class="tl-row">
+          <span class="tl-label">切点</span>
+          <div class="tl-track" style="position:relative">
+            <button
+              v-for="(s, i) in item.shots"
               :key="s.id"
-              class="tl-tick"
-              :style="{ left: ((s.relStart / Math.max(0.01, relTotal)) * 100) + '%' }"
-            >{{ s.relStart }}s</span>
-            <span class="tl-tick" style="left:100%;transform:translateX(-100%)">{{ durationSumRounded }}s</span>
+              type="button"
+              class="tl-block"
+              :class="{ cur: s.id === selectedShotId, playing: i === playbackShotIdx }"
+              :style="{ flexGrow: Math.max(0.1, Number(s.duration) || 1) }"
+              :title="`镜头 ${i + 1}（原镜号 ${s.shotNumber}）：段内 ${s.relStart}s – ${s.relEnd}s，点击定位播放`"
+              @click="seekToShot(i, false)"
+            >镜头 {{ i + 1 }} · {{ s.duration }}s</button>
+            <span v-if="activeVideoUrl && !videoError && !missingLocalFile && playheadPct > 0" class="tl-playhead" :style="{ left: playheadPct + '%' }"></span>
+          </div>
+          <span class="tl-clock"><b>{{ formatClock(currentTime) }}</b><i> / {{ formatClock(totalClock) }}</i></span>
+        </div>
+        <div class="tl-ticks">
+          <span class="tl-tick" style="left:0%;transform:none">0s</span>
+          <span
+            v-for="s in item.shots.slice(1)"
+            :key="s.id"
+            class="tl-tick"
+            :style="{ left: ((s.relStart / Math.max(0.01, relTotal)) * 100) + '%' }"
+          >{{ s.relStart }}s</span>
+          <span class="tl-tick" style="left:100%;transform:translateX(-100%)">{{ durationSumRounded }}s</span>
+        </div>
+      </div>
+
+      <!-- 生成历史：横向胶片条（可一键收起把高度还给视频） -->
+      <section class="history-dock" :class="{ collapsed: histCollapsed }">
+        <div class="hb-head">
+          <span class="hb-title" title="本分镜历次出片任务（真实 video_jobs 记录）">生成历史</span>
+          <div class="hb-tabs">
+            <button type="button" :class="{ on: histFilter === 'ok' }" title="成功出片的版本，点击回看该版视频" @click="histFilter = 'ok'">可用 {{ okJobs.length }}</button>
+            <button type="button" :class="{ on: histFilter === 'fail', 'fail-tab': histFilter === 'fail' }" title="失败/取消/中断记录，点击看真实报错原文" @click="histFilter = 'fail'">失败 {{ failJobs.length }}</button>
+          </div>
+          <template v-if="isAltView">
+            <span class="hb-alt-tip">正在回看历史备选版</span>
+            <button type="button" class="mini-btn hb-back-btn" @click="backToCurrent">回到当前版</button>
+          </template>
+          <div class="ml-auto" style="display:flex;align-items:center;gap:10px;min-width:0">
+            <span class="hb-hint">点击版本卡切换回看</span>
+            <button type="button" class="mini-btn" @click="histCollapsed = !histCollapsed">{{ histCollapsed ? '展开历史 ▴' : '收起历史 ▾' }}</button>
           </div>
         </div>
-
-        <!-- 右侧 228px 生成历史列 -->
-        <aside class="stage-side">
-          <section class="side-sec side-history">
-            <div class="hb-head">
-              <span class="hb-title" title="本分镜历次出片任务（真实 video_jobs 记录）">生成历史</span>
-              <div class="hb-tabs">
-                <button type="button" :class="{ on: histFilter === 'ok' }" title="成功出片的版本，点击回看该版视频与当次提交稿" @click="histFilter = 'ok'">可用 {{ okJobs.length }}</button>
-                <button type="button" :class="{ on: histFilter === 'fail', 'fail-tab': histFilter === 'fail' }" title="失败/取消/中断记录，点击看真实报错原文" @click="histFilter = 'fail'">失败 {{ failJobs.length }}</button>
-              </div>
-            </div>
-            <div class="hb-list">
-              <template v-if="histFilter === 'ok'">
-                <template v-if="okJobs.length">
-                  <button
-                    v-for="h in okJobs.slice(0, 80)"
-                    :key="h.id"
-                    type="button"
-                    class="hj-row"
-                    :class="{ sel: h.id === activeHistRowId }"
-                    :title="`${timeLabelOf(h)} · 引擎 ${h.engine} · 点击回看该版视频与当次真实提交稿`"
-                    @click="clickHistJob(h)"
-                  >
-                    <span class="hj-thumb" :class="{ nofile: !thumbs[h.resultUrl] }">
-                      <img v-if="thumbs[h.resultUrl]" :src="thumbs[h.resultUrl]" alt="" />
-                      <template v-else>{{ h.resultUrl ? '▣' : '—' }}</template>
-                    </span>
+        <div v-show="!histCollapsed" class="hb-strip">
+          <template v-if="histFilter === 'ok'">
+            <template v-if="okJobs.length">
+              <button
+                v-for="h in okJobs.slice(0, 80)"
+                :key="h.id"
+                type="button"
+                class="hj-card"
+                :class="{ sel: h.id === activeHistRowId, nofile: h.fileExists === false }"
+                :title="`${timeLabelOf(h)} · 引擎 ${h.engine || '—'} · ${h.fileExists === false ? '原片已清理（不可播放）' : '点击回看该版视频'}`"
+                @click="clickHistJob(h)"
+              >
+                <span class="hj-thumb" :class="{ nofile: !thumbs[h.resultUrl] }" :style="{ aspectRatio: String(thumbAspect(h)) }">
+                  <img v-if="thumbs[h.resultUrl]" :src="thumbs[h.resultUrl]" alt="" />
+                  <template v-else>▣</template>
+                </span>
+                <span class="hj-info">
+                  <span class="hj-top">
                     <span class="hj-badge" :class="h.id === currentJob?.id ? 'cur' : 'hist'">{{ h.id === currentJob?.id ? '当前' : `第${verNoOf(h)}版` }}</span>
-                    <span class="hj-time">{{ timeLabelOf(h) }}</span>
                     <span class="hj-dur">{{ h.duration || '' }}s</span>
-                  </button>
-                </template>
-                <div v-else class="hb-empty">{{ jobs.length ? '没有可用版本（可点「失败」页签看失败记录）' : '本分镜还没有出片历史记录' }}</div>
-              </template>
-              <template v-else>
-                <template v-if="failJobs.length">
-                  <button
-                    v-for="h in failJobs.slice(0, 80)"
-                    :key="h.id"
-                    type="button"
-                    class="hj-row fail"
-                    title="点击查看失败详情与真实报错原文"
-                    @click="openFailDetail(h)"
-                  >
-                    <span class="hj-thumb fail">✕</span>
-                    <span class="hj-main">
-                      <span class="hj-l1">{{ shortFailReason(h) }}</span>
-                      <span class="hj-l2">{{ failStatusLabel(h) }} · {{ timeLabelOf(h) }}<template v-if="h.duration"> · {{ h.duration }}s</template></span>
-                    </span>
-                  </button>
-                </template>
-                <div v-else class="hb-empty">没有失败记录</div>
-              </template>
-            </div>
-          </section>
-        </aside>
-      </div>
+                  </span>
+                  <span class="hj-time">{{ timeLabelOf(h) }}</span>
+                </span>
+              </button>
+            </template>
+            <div v-else class="hb-empty">{{ jobs.length ? '没有可用版本（可点「失败」页签看失败记录）' : '本分镜还没有出片历史记录' }}</div>
+          </template>
+          <template v-else>
+            <template v-if="failJobs.length">
+              <button
+                v-for="h in failJobs.slice(0, 80)"
+                :key="h.id"
+                type="button"
+                class="hj-card fail"
+                title="点击查看失败详情与真实报错原文"
+                @click="openFailDetail(h)"
+              >
+                <span class="hj-thumb fail">✕</span>
+                <span class="hj-info">
+                  <span class="hj-l1">{{ shortFailReason(h) }}</span>
+                  <span class="hj-l2">{{ failStatusLabel(h) }} · {{ timeLabelOf(h) }}</span>
+                </span>
+              </button>
+            </template>
+            <div v-else class="hb-empty">没有失败记录</div>
+          </template>
+        </div>
+      </section>
 
       <div class="preview-collapsed-bar">
         <div class="pcb-left">
@@ -578,15 +607,6 @@ defineExpose({
         <button type="button" class="mini-btn" @click="stageCollapsed = false">展开预览 ▾</button>
       </div>
     </div>
-
-    <div
-      v-if="!stageCollapsed"
-      class="v-resizer"
-      :class="{ dragging: resizerDragging }"
-      title="拖动调整上方视频区高度 · 双击恢复默认"
-      @pointerdown="onResizerDown"
-      @dblclick="resetStageHeight"
-    ></div>
   </template>
 
   <!-- 出片失败详情弹窗 -->

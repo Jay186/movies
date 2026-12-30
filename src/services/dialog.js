@@ -21,6 +21,10 @@ export function confirmDialog(o = {}) {
       details: Array.isArray(o.details) ? o.details.filter((d) => d && d.label) : [],
       confirmText: o.confirmText || '确认',
       cancelText: o.cancelText || '取消',
+      // 默认两者都是 false，保持存量二值调用完全不变；左侧按钮也是动作选项时传 cancelValue，
+      // 让 ESC / 点遮罩关闭走 dismissResult（如 'cancel'）避免把「放弃弹窗」当成选左侧动作写库。
+      cancelValue: o.cancelValue ?? false,
+      dismissResult: o.dismissResult ?? false,
       tone,
       dismissOnBackdrop: o.dismissOnBackdrop ?? tone !== 'danger',
       extraActions: Array.isArray(o.extraActions) ? o.extraActions : [],

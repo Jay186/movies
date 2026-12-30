@@ -1,6 +1,7 @@
 import { Router } from 'express'
 import { query, queryOne, execute } from '../db.js'
 import { removeLocalUploads, filterUnreferencedUploadUrls } from '../ai/shared.js'
+import { uploadRefEpisodeSql } from '../ai/assetTypes.js'
 import { config } from '../config.js'
 import { uploadsDir } from '../paths.js'
 import { ensureDefaultScriptMetaLabels, loadScriptMetaLabels, replaceScriptMetaLabels } from '../ai/scriptMetaLabels.js'
@@ -93,28 +94,14 @@ router.delete('/:id', (req, res) => {
   const candidates = []
   const epRows = query('SELECT id FROM episodes WHERE project_id = ?', [req.params.id])
   const epIds = epRows.map((r) => r.id)
-  for (const ep of epRows) {
-    const rows = query(
-      `SELECT c.image_url u FROM characters c WHERE c.episode_id = ?
-       UNION ALL SELECT c2.audio_url FROM characters c2 WHERE c2.episode_id = ?
-       UNION ALL SELECT p.image_url FROM props p WHERE p.episode_id = ?
-       UNION ALL SELECT sc.image_url FROM scenes sc WHERE sc.episode_id = ?
-       UNION ALL SELECT sc2.grid_image_url FROM scenes sc2 WHERE sc2.episode_id = ?
-       UNION ALL SELECT s.frame_url FROM shots s JOIN storyboard_scenes ss ON s.storyboard_scene_id = ss.id WHERE ss.episode_id = ?
-       UNION ALL SELECT s.frame_url2 FROM shots s JOIN storyboard_scenes ss ON s.storyboard_scene_id = ss.id WHERE ss.episode_id = ?
-       UNION ALL SELECT s.video_url FROM shots s JOIN storyboard_scenes ss ON s.storyboard_scene_id = ss.id WHERE ss.episode_id = ?
-       UNION ALL SELECT s.continuity_url FROM shots s JOIN storyboard_scenes ss ON s.storyboard_scene_id = ss.id WHERE ss.episode_id = ?
-       UNION ALL SELECT s.keyframe_url FROM shots s JOIN storyboard_scenes ss ON s.storyboard_scene_id = ss.id WHERE ss.episode_id = ?
-       UNION ALL SELECT ss2.grid_image_url FROM storyboard_scenes ss2 WHERE ss2.episode_id = ?
-       UNION ALL SELECT g.video_url FROM segments g JOIN storyboard_scenes ss3 ON ss3.id = g.storyboard_scene_id WHERE ss3.episode_id = ?
-       UNION ALL SELECT g.continuity_url FROM segments g JOIN storyboard_scenes ss4 ON ss4.id = g.storyboard_scene_id WHERE ss4.episode_id = ?
-       UNION ALL SELECT g.storyboard_sheet_url FROM segments g JOIN storyboard_scenes ss5 ON ss5.id = g.storyboard_scene_id WHERE ss5.episode_id = ?
-       UNION ALL SELECT a.image_url FROM scene_anchors a WHERE a.episode_id = ?
-       UNION ALL SELECT v.image_url FROM scene_views v WHERE v.episode_id = ?
-       UNION ALL SELECT o.url FROM compose_outputs o WHERE o.episode_id = ?`,
-      [ep.id, ep.id, ep.id, ep.id, ep.id, ep.id, ep.id, ep.id, ep.id, ep.id, ep.id, ep.id, ep.id, ep.id, ep.id, ep.id, ep.id]
-    )
-    candidates.push(...rows.map((r) => r.u))
+  // 本集产出文件统一走 UPLOAD_REF_SOURCES 单一事实源（与删集/清空分镜同口径），
+  // 不再手写一份容易漏表（场景锚点/布局历史/剧情格/SHOT_TEXT 卡/出片历史等）的清单。
+  const { sql: refSql, paramCount } = uploadRefEpisodeSql()
+  if (paramCount) {
+    for (const ep of epRows) {
+      const rows = query(refSql, new Array(paramCount).fill(ep.id))
+      candidates.push(...rows.map((r) => r.u))
+    }
   }
   const pcRows = query(
     'SELECT image_url u FROM project_characters WHERE project_id = ? UNION ALL SELECT audio_url FROM project_characters WHERE project_id = ?',
@@ -123,11 +110,22 @@ router.delete('/:id', (req, res) => {
   candidates.push(...pcRows.map((r) => r.u))
 
   // 资产图历史按 asset_type+asset_id 记且无外键：删项目前先收集本项目资产 id，删后再清就找不到了。
+  // 角色历史的 asset_id 是项目主档 id（project_characters.id），不是集级 characters 行 id；
+  // 用错 id 会删不到真历史、还可能撞号误删别的主档。删除前把历史图片 URL 并入候选回收。
   const assetIds = { character: [], prop: [], scene: [] }
+  assetIds.character.push(...query('SELECT id FROM project_characters WHERE project_id = ?', [req.params.id]).map((r) => r.id))
   for (const ep of epRows) {
-    assetIds.character.push(...query('SELECT id FROM characters WHERE episode_id = ?', [ep.id]).map((r) => r.id))
     assetIds.prop.push(...query('SELECT id FROM props WHERE episode_id = ?', [ep.id]).map((r) => r.id))
     assetIds.scene.push(...query('SELECT id FROM scenes WHERE episode_id = ?', [ep.id]).map((r) => r.id))
+  }
+  for (const [assetType, ids] of Object.entries(assetIds)) {
+    if (!ids.length) continue
+    const ph = ids.map(() => '?').join(',')
+    const histRows = query(
+      `SELECT image_url AS u FROM asset_image_history WHERE asset_type = ? AND asset_id IN (${ph})`,
+      [assetType, ...ids]
+    )
+    candidates.push(...histRows.map((r) => r.u))
   }
 
   // 无外键的表不会随集级联删除：此前删项目只手动清 video_jobs，库里留下孤儿告警/调用台账/
@@ -147,6 +145,7 @@ router.delete('/:id', (req, res) => {
     execute(`DELETE FROM scene_views WHERE episode_id IN (${ph})`, epIds)
     execute(`DELETE FROM progress_snapshots WHERE episode_id IN (${ph})`, epIds)
     execute(`DELETE FROM storyboard_scene_checkpoints WHERE episode_id IN (${ph})`, epIds)
+    execute(`DELETE FROM storyboard_runs WHERE episode_id IN (${ph})`, epIds)
     execute(`DELETE FROM salvage_queue WHERE episode_id IN (${ph})`, epIds)
     execute(`DELETE FROM video_jobs WHERE episode_id IN (${ph})`, epIds)
   }

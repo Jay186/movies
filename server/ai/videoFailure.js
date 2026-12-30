@@ -15,6 +15,7 @@
 
 const STAGES = [
   { id: 'translation', label: '英文稿翻译', match: /翻译未完成/ },
+  { id: 'prompt', label: '出片稿准备', match: /提示词未完成|自写六段|机检两次未通过/ },
   { id: 'assets', label: '素材准备', match: /参考图上传失败|音色槽占位上传失败|上一镜尾部片段上传失败|占位视频准备失败|超过出片工作流/ },
   { id: 'submit', label: '提交出片平台', match: /提交任务失败/ },
   { id: 'cloud', label: '云端生成', match: /云端出片失败|queue limit|failed validation|workflow|NODE_INFO_MISMATCH|工作流/ },
@@ -41,11 +42,18 @@ const CAUSES = [
     hint: '重试无效。请确认出片平台上的工作流已保存并成功运行过一次，且配置里的工作流 ID 与之对应。',
   },
   {
+    id: 'prompt_limit',
+    label: '提示词词数超限',
+    retryable: true,
+    match: /超过单镜硬上限|超过.{0,12}硬上限.{0,8}词|detailed_description 共.*超过硬上限/,
+    hint: '出片稿正文词数超出上限，不是参考素材太多。可直接重试一次让模型重新写稿；若反复超限，请精简该段对应镜头的次要动作或环境描述（保留事实与台词）。',
+  },
+  {
     id: 'limit',
-    label: '超出数量上限',
+    label: '参考素材超上限',
     retryable: false,
-    match: /超过.{0,20}上限/,
-    hint: '请按提示精简本镜引用的角色、道具或音色后再出片。',
+    match: /参考图数量|音色参考数量|图槽上限|音色槽上限/,
+    hint: '请按提示精简本段引用的参考图或音色数量后再出片。',
   },
   {
     id: 'rate_limit',
@@ -56,10 +64,12 @@ const CAUSES = [
   },
   {
     id: 'network',
-    label: '服务连接中断',
+    label: (stage) => (stage === 'translation' || stage === 'prompt' ? '文本模型连接中断' : '出片平台连接中断'),
     retryable: true,
-    match: /连接中断|ECONNREFUSED|fetch failed|ENOTFOUND|ETIMEDOUT/,
-    hint: '文本模型服务没有连上。请确认该服务已启动，或在「AI 模型配置」里换成可用的模型后再出片。',
+    match: /连接中断|网络连接失败|ECONNREFUSED|ECONNRESET|fetch failed|ENOTFOUND|ETIMEDOUT|socket disconnected/i,
+    hint: (stage) => (stage === 'translation' || stage === 'prompt'
+      ? '文本模型服务没有连上（写提示词/翻译用的模型，不是视频生成平台）。请确认该服务已启动，或在「AI 模型配置」里检查文本通道后再出片。'
+      : '出片平台（RunningHub）连接中断，发生在素材上传/提交环节，与文本模型无关。可直接重试；若多次失败，请检查「AI 模型配置」视频通道的接口地址或本机代理是否可用。'),
   },
   {
     id: 'timeout',
@@ -133,12 +143,13 @@ export function classifyVideoFailure(job = {}) {
     || (stage.id === 'interrupted' ? CAUSES.find((c) => c.id === 'interrupted') : null)
     || UNKNOWN_CAUSE
 
+  const label = typeof cause.label === 'function' ? cause.label(stage.id) : cause.label
   const hint = typeof cause.hint === 'function' ? cause.hint(stage.id) : cause.hint
   return {
     stage: stage.id,
     stageLabel: stage.label,
     cause: cause.id,
-    causeLabel: cause.label,
+    causeLabel: label,
     retryable: cause.retryable,
     hint,
   }

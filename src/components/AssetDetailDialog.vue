@@ -124,20 +124,6 @@
           <div class="mt-1.5 text-[11px] leading-relaxed text-text-muted">留空=模型自由发挥可能乱加雾/光柱；不确定时写「清洁空气，无介质」。</div>
         </div>
 
-        <div v-if="type === 'scene'" class="mb-4 rounded-xl border border-border bg-bg-secondary p-3">
-          <div class="flex items-center justify-between">
-            <div class="text-xs font-medium text-text-secondary">场景九宫格</div>
-            <button class="rounded bg-accent/90 px-3 py-1 text-[11px] font-medium text-black transition hover:bg-accent disabled:opacity-60"
-                    :disabled="gridGenerating" @click="generateNinegrid">
-              {{ gridGenerating ? '生成中...' : (asset?.gridImageUrl ? '重新生成九宫格' : '生成九宫格') }}
-            </button>
-          </div>
-          <div class="mt-1 text-[11px] leading-relaxed text-text-muted">一张图打包本场景 9 个机位视角，出片时只占 1 个参考图槽位（母版定场图保留，两者互不替代）。</div>
-          <div v-if="asset?.gridImageUrl" class="mt-2 overflow-hidden rounded-lg border border-border bg-black">
-            <img :src="asset.gridImageUrl" :alt="`${asset.name}九宫格`" class="w-full object-contain" />
-          </div>
-        </div>
-
         <div class="mb-4 rounded-xl border border-border bg-bg-secondary p-3">
           <div class="mb-2 text-xs font-medium text-text-secondary">英文常量（系统自动生成，无需填写）</div>
 
@@ -200,13 +186,6 @@ const editInstruction = ref('')
 const genRecords = ref([])
 const showGenHistory = ref(false)
 const generating = computed(() => store.generatingAssetIds.includes(props.asset?.id))
-const gridGenerating = computed(() => store.gridGeneratingIds.includes(String(props.asset?.id)))
-
-async function generateNinegrid() {
-  if (!props.asset?.id || gridGenerating.value) return
-  const res = await store.generateSceneNinegrid(props.asset.id)
-  if (res?.success && props.asset) props.asset.gridImageUrl = res.url
-}
 
 const sourceLabel = { generate: '生成', edit: '改造', upload: '上传', initial: '初始' }
 function versionLabel(h) {

@@ -183,7 +183,15 @@ function persistParsedDocument({ episodeId, document, source, rawText, method, e
       unchanged: true,
     }
   }
-  const stableKeys = stableKeysForNextVersion(episodeId, normalizedDoc.scenes.length)
+  // 调用方（大纲操作 applyOutlineOperations / persistOutlineRows）已给每场带稳定 stableKey
+  // （排序保留原键、拆分给新场 UUID、合并保留首场键）：优先沿用，不能被按位置下标重排覆盖
+  // ——否则场排序会把 A 场的 stable_key 错配给 B 场，拍点 beat_key（含 stableKey）随之漂移、
+  // 旧拍点行被删、镜头↔拍点绑定级联丢失。纯文本保存/导入没有自带键时才按既有规则按位续用旧键。
+  const incomingKeys = (Array.isArray(document.scenes) ? document.scenes : []).map((s) => String(s?.stableKey || '').trim())
+  const useIncomingKeys = incomingKeys.length === normalizedDoc.scenes.length
+    && incomingKeys.every(Boolean)
+    && new Set(incomingKeys).size === incomingKeys.length
+  const stableKeys = useIncomingKeys ? incomingKeys : stableKeysForNextVersion(episodeId, normalizedDoc.scenes.length)
   documentWithStableKeys(normalizedDoc, stableKeys)
   // 规范序列化会重新推导摘要；用户显式编辑的摘要/用途优先保留。
   normalizedDoc.scenes.forEach((scene, index) => {
@@ -192,6 +200,11 @@ function persistParsedDocument({ episodeId, document, source, rawText, method, e
   })
 
   transaction(() => {
+    // 场行整表删插后自增 id 全变；先记录旧 id→stable_key 与分镜场现有关联，插完按 stable_key 重挂
+    // （找不到同键旧场——如被删——则置 NULL，让下游按场号/标题兜底，不留悬空旧 id）。
+    const oldSceneKeyById = new Map(query('SELECT id, stable_key FROM episode_script_scenes WHERE episode_id = ?', [episodeId])
+      .map((r) => [Number(r.id), String(r.stable_key || '')]))
+    const storyboardLinks = query('SELECT id, script_scene_id FROM storyboard_scenes WHERE episode_id = ? AND script_scene_id IS NOT NULL', [episodeId])
     execute('DELETE FROM episode_script_scenes WHERE episode_id = ?', [episodeId])
     const insert = `INSERT INTO episode_script_scenes (
       episode_id, stable_key, scene_number, title, summary, purpose,
@@ -216,6 +229,19 @@ function persistParsedDocument({ episodeId, document, source, rawText, method, e
       outline_version = outline_version + 1, outline_confirmed = 0,
       script_confirmed = 0, storyboard_confirmed = 0
       WHERE id = ?`, [normalizedText, source, rawText || '', detectSourceFormat(normalizedDoc.scenes, normalizedDoc.preamble), episodeId])
+    if (storyboardLinks.length) {
+      const newIdByKey = new Map(query('SELECT id, stable_key FROM episode_script_scenes WHERE episode_id = ?', [episodeId])
+        .map((r) => [String(r.stable_key || ''), Number(r.id)]))
+      for (const link of storyboardLinks) {
+        const oldKey = oldSceneKeyById.get(Number(link.script_scene_id))
+        const newId = oldKey ? newIdByKey.get(oldKey) : null
+        if (newId == null || Number(link.script_scene_id) === newId) {
+          if (newId == null) execute('UPDATE storyboard_scenes SET script_scene_id = NULL WHERE id = ?', [link.id])
+          continue
+        }
+        execute('UPDATE storyboard_scenes SET script_scene_id = ? WHERE id = ?', [newId, link.id])
+      }
+    }
     rebuildScriptBeats(episodeId, normalizedDoc)
   })
 

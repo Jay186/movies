@@ -3,8 +3,8 @@ import crypto from 'node:crypto'
 import { parseStateArray, stateValue, validateShotStates } from '../../shared/storyboardState.js'
 import { renderInitialStateViews, renderFinalStateViews } from './renderFinalState.js'
 
-export function locationSourceFingerprint(scene = {}) {
-  const source = {
+function locationSourceFields(scene = {}) {
+  return {
     id: Number(scene.id) || null,
     title: String(scene.title ?? scene.name ?? '').trim(),
     summary: String(scene.summary ?? scene.description ?? '').trim(),
@@ -12,7 +12,16 @@ export function locationSourceFingerprint(scene = {}) {
     spaceType: String(scene.space_type ?? scene.spaceType ?? '').trim(),
     spaceEvidence: String(scene.space_evidence ?? scene.spaceEvidence ?? '').trim(),
   }
-  return crypto.createHash('sha256').update(JSON.stringify(source)).digest('hex')
+}
+
+export function locationSourceFingerprint(scene = {}) {
+  return crypto.createHash('sha256').update(JSON.stringify(locationSourceFields(scene))).digest('hex')
+}
+
+// 不含行 id 的来源内容键：用于判断场景整表重建（只换 id）前后内容是否一致。
+export function locationSourceContentKey(scene = {}) {
+  const { id, ...content } = locationSourceFields(scene)
+  return JSON.stringify(content)
 }
 
 const normalizedJson = (raw) => {

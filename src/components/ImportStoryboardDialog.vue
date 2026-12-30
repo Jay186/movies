@@ -393,19 +393,20 @@ async function createAssets() {
   const ua = unknownAssets.value
   const name = (it) => (typeof it === 'string' ? it : it?.name || it?.title || '')
   try {
+    // 只传 name 不传空 description：这些名字可能在项目其它集已有带图/带描述的主档，传空描述会清掉共享主档文字。
     if (ua.characters.length) {
       const merged = [...episodeAssets.value.characters]
-      for (const n of ua.characters) if (!merged.some((c) => name(c) === n)) merged.push({ name: n, description: '' })
+      for (const n of ua.characters) if (!merged.some((c) => name(c) === n)) merged.push({ name: n })
       await api.saveCharacters(props.episodeId, { characters: merged })
     }
     if (ua.props.length) {
       const merged = [...episodeAssets.value.props]
-      for (const n of ua.props) if (!merged.some((p) => name(p) === n)) merged.push({ name: n, description: '' })
+      for (const n of ua.props) if (!merged.some((p) => name(p) === n)) merged.push({ name: n })
       await api.saveProps(props.episodeId, { props: merged })
     }
     if (ua.scenes.length) {
       const merged = [...episodeAssets.value.scenes]
-      for (const n of ua.scenes) if (!merged.some((s) => name(s) === n)) merged.push({ name: n, description: '' })
+      for (const n of ua.scenes) if (!merged.some((s) => name(s) === n)) merged.push({ name: n })
       await api.saveScenes(props.episodeId, { scenes: merged })
     }
   } catch (e) {

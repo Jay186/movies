@@ -6,8 +6,8 @@ import { applyShotTimingPlan, timingSource } from './shotTimingPlan.js'
 import { TIMING_PLAN_VERSION, evaluateTimingPlan } from '../../shared/storyboardTiming.js'
 import { isMainAnchorShot } from './anchorSignatures.js'
 import { planSectionOf } from './blockingDirection.js'
-import { reactionReceiverOf } from './storyboardContractValidator.js'
-import { perfGoalSegs } from './shared.js'
+import { perfGoalSegs, reactionReceiversOf } from './shared.js'
+import { normalizeActionIntent } from './actionIntent.js'
 import { config } from '../config.js'
 import { normalizeTransitionValue } from './postHooks.js'
 
@@ -96,14 +96,21 @@ export function buildDirectorTimingPlan(shot = {}, { beatOrdinals } = {}) {
     .filter((n) => !beatOrdinals || beatOrdinals.has(n))
     .map((beatOrdinal) => ({ beatOrdinal }))
   const actionSeconds = Math.max(0.1, Number(config.storyboard?.autoActionSeconds) || 1.2)
-  const intent = shot.actionIntent && typeof shot.actionIntent === 'object' ? shot.actionIntent : {}
+  // 注意：上游 preparePlanSegments 在调用本函数之后才 normalizeActionIntent，
+  // 这里必须自己归一读取（含 dialogueOrder），不能假设输入已是归一后的对象。
+  const intent = normalizeActionIntent(shot.actionIntent ?? shot.action_intent_json) || {}
   const subject = clean(intent.subject)
   const action = clean(intent.action)
   const target = clean(intent.target)
   const hasAction = Boolean(subject && action)
   const reactionText = clean(perfGoalSegs(shot.goal || '')[3])
-  const receiver = reactionReceiverOf(shot.goal || '', Array.isArray(shot.characters) ? shot.characters : [])
-  const characters = [...new Set((Array.isArray(shot.characters) ? shot.characters : []).map((c) => clean(c)).filter(Boolean))]
+  const dialogueOrder = intent.dialogueOrder === 'after_action' ? 'after_action' : 'parallel'
+  let rawChars = shot.characters
+  if (typeof rawChars === 'string') {
+    try { const v = JSON.parse(rawChars || '[]'); rawChars = Array.isArray(v) ? v : [] } catch { rawChars = [] }
+  }
+  const characters = [...new Set((Array.isArray(rawChars) ? rawChars : []).map((c) => clean(c && typeof c === 'object' ? c.name : c)).filter(Boolean))]
+  const receivers = reactionReceiversOf(shot.goal || '', characters)
 
   const dialogueLeadIn = Math.max(0, Number(config.storyboard?.dialogueLeadInSeconds ?? 0.2) || 0)
   const events = []
@@ -128,19 +135,25 @@ export function buildDirectorTimingPlan(shot = {}, { beatOrdinals } = {}) {
       visibleEvidence: `${subject}${action}${target ? `→${target}` : ''}`,
     }).id
   }
+  // 显式「主动作完成后开口」（actionIntent.dialogueOrder='after_action'）：只在声明且存在前置主动作、
+  // 且非 causeSpan 触发时生效；causeSpan（台词触发动作）方向相反，优先于 after_action 以防成环。
+  const afterActionOpening = dialogueOrder === 'after_action' && Boolean(actionId) && triggerIndex < 0
   lines.forEach((line, index) => {
     // 台词并发排布（2026-12-27 治本）：
-    // 第 1 句 after=[]（无前置依赖，offset=dialogueLeadIn 换气缓冲）：非触发主动作从 0 起演，与台词并行推进，
+    // 默认第 1 句 after=[]（无前置依赖，offset=dialogueLeadIn 换气缓冲）：非触发主动作从 0 起演，与台词并行推进，
     // 修复旧版「dlg_1 强制 after=act_main(1.2s)」导致台词全部晚 1.2s 起声、镜首空演死寂的问题。
-    // 第 2+ 句一律 after 上一句台词（同镜多句不重叠抢话）；显式 causeSpan 触发动作 after 触发句台词（先听诱因后动作）。
-    const depends = index === 0 ? null : lastDialogueId
+    // 第 2+ 句一律 after 上一句台词（同镜多句不重叠抢话）；显式 causeSpan 触发动作 after 触发句台词（先听诱因后动作）；
+    // 显式 dialogueOrder='after_action' 时首句 after 主动作完成后再开口。
+    const depends = index === 0 ? (afterActionOpening ? actionId : null) : lastDialogueId
     const offset = index === 0 ? dialogueLeadIn : 0
-    const reason = index === 0 && actionId
-      ? '首句台词与主动作并行推进，开场仅留换气缓冲'
-      : index === 0 ? '首句台词留短促换气缓冲后发声' : '按原文顺序接续发声'
+    const reason = index === 0
+      ? (afterActionOpening ? '主动作完成后开口' : actionId ? '首句台词与主动作并行推进，开场仅留换气缓冲' : '首句台词留短促换气缓冲后发声')
+      : '按原文顺序接续发声'
     const dlgId = push(dialogueEvent(index, depends, offset, reason)).id
     lastDialogueId = dlgId
-    if (index === 0 && actionId) notes.push('首句台词与主动作并行起声（保留短促换气缓冲）')
+    if (index === 0 && afterActionOpening) notes.push('首句台词在主动作完成后开口')
+    else if (index === 0 && actionId) notes.push('首句台词与主动作并行起声（保留短促换气缓冲）')
+    else if (index === 0 && dialogueOrder === 'after_action' && !actionId) notes.push('声明首句台词在主动作完成后开口，但本镜无前置主动作可等，按原排布处理')
     if (index === triggerIndex) {
       actionId = push({
         id: 'act_main', kind: 'action', phase: 'execution', after: [dlgId], offsetSeconds: 0,
@@ -149,13 +162,16 @@ export function buildDirectorTimingPlan(shot = {}, { beatOrdinals } = {}) {
       }).id
     }
   })
-  if (receiver && reactionText) {
+  if (receivers.length && reactionText) {
     // 接收者反应排在动作与台词都落定之后（after 同时引用 actionId 与 lastDialogueId 去重，取两者较晚完成时刻）。
+    // 多接收者共用一个 react_receiver 事件、subjects 放全部识别到的接收者：
+    // 既避免无主动作时拆出多个 phase=execution 事件违反「每镜恰好一个 execution」，
+    // 也保持 id='react_receiver' 与 reactionPacingIssues 的识别口径兼容。
     const reactAfter = [...new Set([actionId, lastDialogueId].filter(Boolean))]
     push({
       id: 'react_receiver', kind: 'action', phase: actionId ? 'reaction' : 'execution', after: reactAfter, offsetSeconds: 0,
       durationSeconds: actionSeconds, reason: actionId ? '接收者在本镜内的可见反应（待主动作与发言落定后呈现）' : '本镜唯一的可见变化是接收者反应，按主要动作排布',
-      sourceRefs, subjects: [receiver], visibleEvidence: reactionText,
+      sourceRefs, subjects: receivers, visibleEvidence: reactionText,
     })
   }
   if (!events.length) {
@@ -192,15 +208,39 @@ export function bindDirectorTiming(shot, timingPlan) {
   return { ...timingPlan, source: timingSource(shot, parseDialogue(shot.dialogue)) }
 }
 
+const round3 = (n) => Math.round((Number(n) || 0) * 1000) / 1000
+
+// 台词尾部静默余量不变式：有台词的镜，推导镜长必须比最后一句台词收口至少晚 tailMinSec。
+// 只上调末尾保持 tailHoldSeconds 把镜长撑出余量，不移动任何事件（不推迟台词、不改动作顺序）。
+// dialogue 必须传完整台词数组（evaluateTimingPlan 按 dialogueIndex 索引 lines）。
+export function ensureDialogueTailSilence(plan, dialogue = [], { tailMinSec = config.storyboard?.dialogueTailSilenceMinSec ?? 0.4, actionNote = '' } = {}) {
+  if (!plan || !Array.isArray(plan.events) || !(Number(tailMinSec) > 0)) return { plan, notes: [] }
+  const lines = Array.isArray(dialogue) ? dialogue : []
+  if (!lines.length || lines.some((d) => !textOf(d))) return { plan, notes: [] }
+  const source = timingSource({ actionNote: clean(actionNote) || '台词尾部余量核算' }, lines)
+  const probe = evaluateTimingPlan({ ...plan, source }, { source, lines: lines.map((line) => measureDialogueLine(line)) })
+  if (probe.errors.length) return { plan, notes: [] }
+  const dlgEnds = probe.windows.filter((w) => w?.kind === 'dialogue').map((w) => Number(w.end)).filter(Number.isFinite)
+  if (!dlgEnds.length) return { plan, notes: [] }
+  const lastEnd = Math.max(...dlgEnds)
+  const currentTail = Math.max(0, Number(plan.tailHoldSeconds) || 0)
+  if (probe.contentSeconds + currentTail - lastEnd >= Number(tailMinSec) - 1e-6) return { plan, notes: [] }
+  const nextTail = round3(lastEnd + Number(tailMinSec) - probe.contentSeconds)
+  const prevReason = clean(plan.tailReason)
+  const tailReason = prevReason ? (prevReason.includes('静默') ? prevReason : `${prevReason}；含台词收尾静默余量`) : '台词收尾后保留静默余量并延续末态'
+  return {
+    plan: { ...plan, tailHoldSeconds: nextTail, tailReason },
+    notes: [`台词尾部预留 ${tailMinSec}s 静默余量（末尾保持调至 ${nextTail}s）`],
+  }
+}
+
 export function prepareDirectorShot(shot, { sceneText, beatOrdinals, previousOrdinals }) {
   if (!sourceText(sceneText).includes(sourceText(shot.scriptSpan))) throw new Error('scriptSpan 必须逐字引用本场连续原文')
   const director = shot.director
   if (!clean(director?.viewpoint) || !clean(director?.composition)) throw new Error('缺少导演视点或确保关键动作可见的构图')
-  const revealAfterBeatOrdinals = director.revealAfterBeatOrdinals
-  if (!Array.isArray(revealAfterBeatOrdinals) || new Set(revealAfterBeatOrdinals).size !== revealAfterBeatOrdinals.length
-    || revealAfterBeatOrdinals.some((id) => !beatOrdinals.has(id) || !previousOrdinals.has(id))) {
-    throw new Error('揭示依赖必须引用前镜已呈现的本场拍点；同镜的先后关系请用事件依赖')
-  }
+  // 揭示依赖不再作为硬约束：保留兼容字段位置与原数组值（不改值 → 存量 shotFp 与审核证明不受影响），
+  // 缺失或非法类型只补空数组，不再因模型多填/填错序号把整场计划打回重跑。
+  const revealAfterBeatOrdinals = Array.isArray(director.revealAfterBeatOrdinals) ? director.revealAfterBeatOrdinals : []
   const notes = []
   let timing = shot.timingPlan
   const autoTiming = config.storyboard?.autoTimingPlan !== false
@@ -272,11 +312,14 @@ export function prepareDirectorShot(shot, { sceneText, beatOrdinals, previousOrd
   // 暂借拍摄意图校验阶段容量，单镜写完后再绑定真实动作正文。
   const draft = { ...shot, dialogue, startTime: 0,
     actionNote: [shot.visualIntent || shot.purpose, ...events.map((event) => event?.visibleEvidence)].filter(Boolean).join('\n') }
-  const scheduled = applyShotTimingPlan({ ...draft, timingPlan: bindDirectorTiming(draft, plan) }, { checkDerived: false })
+  const silenced = ensureDialogueTailSilence(plan, dialogue, { actionNote: draft.actionNote })
+  notes.push(...silenced.notes)
+  const finalPlan = silenced.plan
+  const scheduled = applyShotTimingPlan({ ...draft, timingPlan: bindDirectorTiming(draft, finalPlan) }, { checkDerived: false })
   // 拍摄计划衔接选择器：显式产出受控值「硬切」/「承接」/技巧标准名；模型漏填或非法空值默认「硬切」，
   // 消除全库 transition_in 为空导致下游 shouldCarryContinuityToNextShot 永远判 false 的断链。
   const normalizedTransitionIn = normalizeTransitionValue(shot.transitionIn ?? shot.transition_in) || '硬切'
-  return { duration: scheduled.duration, dialogue, timingPlan: plan, transitionIn: normalizedTransitionIn, notes }
+  return { duration: scheduled.duration, dialogue, timingPlan: finalPlan, transitionIn: normalizedTransitionIn, notes }
 }
 
 // 续段的【人物初始位】确定性承接声明（2026-12-26）：续段首镜承接上一段末镜的既有站位，
@@ -286,7 +329,7 @@ export function prepareDirectorShot(shot, { sceneText, beatOrdinals, previousOrd
 // 也就不会新增镜像、跨段映射冲突与站位锚点告警（实测见 generated/card-preserve-measure.txt）。
 const CONTINUATION_INITIAL_POSITIONS = '【人物初始位】本段由超长段拆分而来，是上一段的续段：首镜开场承接上一段末镜的既有站位与姿态，不得回退到原段开场的初始位。'
 
-function replacePlanSection(plan, section, replacement) {
+export function replacePlanSection(plan, section, replacement) {
   const text = String(plan || '')
   const at = text.indexOf(section)
   if (at < 0) return `${text}\n${replacement}`.trim()

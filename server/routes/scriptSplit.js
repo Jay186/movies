@@ -187,6 +187,14 @@ router.post('/import', (req, res) => {
     if (analysis.badScenes.length) {
       return res.status(422).json({ error: `有 ${analysis.badScenes.length} 个场次块未能识别为标准场，请先在文本中修正场标后重试（如：${analysis.badScenes[0].slice(0, 40)}）` })
     }
+    // 「只导入合规集」下若全部集都被跳过，不能返回 success:true + episodes:[] 假装成功
+    // （前端会据此提示「已生成 N 集」并关闭弹窗，实际库里一集没建）。明确 422 说明原因。
+    if (!built.episodes.some((e) => !e.skipped)) {
+      return res.status(422).json({
+        error: '当前所有分集都超过时长上限，按「只导入合规集」全部跳过后没有任何可导入剧集。请调大时长上限、取消「只导入合规集」或调整切分刀口。',
+        code: 'ALL_EPISODES_SKIPPED',
+      })
+    }
 
     const rawOpeningModes = Array.isArray(body.openingModes) ? body.openingModes : []
     const placement = computePlacement(projectId)

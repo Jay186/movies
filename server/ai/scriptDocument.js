@@ -277,7 +277,12 @@ export function parseScriptDocument(rawText, options = {}) {
       }
       const cast = trimmed.match(CAST_LINE_RE)
       if (cast) {
-        for (const name of splitList(cast[1])) {
+        for (const rawName of splitList(cast[1])) {
+          // 人物行括注是年龄/身份说明（如「甲（青年）」「乙(侍女)」）而非名字本体，与整本导入
+          // normalizeCastLine 同口径剥离；否则 cast 同时出现「甲（青年）」与对白 speaker「甲」两条，
+          // 既污染大纲 cast/breakdown 与资产匹配，又使按本名建 key 的别名规则漏改人物行旧名。
+          const name = rawName.replace(/（[^（）]*）/g, '').replace(/\([^()]*\)/g, '').trim()
+          if (!name) continue
           // △/∆ 是红果动作行前缀符号，人物名里出现只可能是历史序列化污染
           // （「∆定格」曾被误判台词进 cast、随人物行回写正文）——解析侧剥离，
           // 下次保存人物行自愈，不做一次性数据修复（2026-11-12）。

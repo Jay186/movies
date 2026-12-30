@@ -7,7 +7,8 @@
 // 前端零入口的死管线；原 guard=false 不拦截路径随之退役。）
 import { query, queryOne, execute, transaction } from '../db.js'
 import { scriptHash } from '../scriptHash.js'
-import { CJK_DIRTY_RE, assetNameKey } from './shared.js'
+import { CJK_DIRTY_RE, assetNameKey, filterUnreferencedUploadUrls, removeLocalUploads } from './shared.js'
+import { uploadsDir } from '../paths.js'
 import {
   replaceEpisodeCharacters,
   mergeMasterIntoEpisodeCharacters,
@@ -30,6 +31,8 @@ import { ensureCharactersEnglish } from './characterEnglish.js'
 import { ensurePropsEnglish, ensureScenesEnglish } from './assetEnglish.js'
 import { guardAssetBatch, collectPropStateFields, resolveClearedAssetDescAlerts } from './assetDescGuard.js'
 import { alignAssetsWithProjectMasters } from './assetMasterAlign.js'
+import { locationSourceFingerprint, locationSourceContentKey } from './shotState.js'
+import { analysisFingerprint } from './sceneAnchors.js'
 
 // ───────────────────────── 归一化（从 generate-script.js 移入） ─────────────────────────
 
@@ -93,6 +96,17 @@ export function normalizeExtractedAssets(assets) {
   if (!out.characters.length && !out.props.length && !out.scenes.length) {
     throw new Error('AI 未提取到任何资产，请重试')
   }
+  // 群演/群体不建卡（2026-12-29）：提取契约要求群体条目标 crowd:true；此处按结构化标记剔除，
+  // 不做中文词表判定（换题材即失效）。被剔除的条目名记在 out.droppedCrowd 供调用方告警。
+  out.droppedCrowd = []
+  out.characters = (Array.isArray(out.characters) ? out.characters : []).filter((c) => {
+    if (c && typeof c === 'object' && c.crowd === true) {
+      const n = String(c.name || '').trim()
+      if (n) out.droppedCrowd.push(n)
+      return false
+    }
+    return true
+  })
   out.characters = dedupeAssets(out.characters, (c) => (typeof c === 'string' ? c : c.name))
   out.props = dedupeAssets(out.props, (p) => (typeof p === 'string' ? p : p.name))
   out.scenes = dedupeAssets(out.scenes, (s) => (typeof s === 'string' ? s : s.name))
@@ -113,17 +127,16 @@ function pruneStaged(now = Date.now()) {
 export function stageAssets(episodeId, assets) {
   if (episodeId == null || !assets) return
   pruneStaged()
-  stagedAssets.set(String(episodeId), { assets, at: Date.now() })
+  const ep = queryOne('SELECT script_content FROM episodes WHERE id = ?', [episodeId])
+  const scriptFp = scriptHash(ep?.script_content || '')
+  stagedAssets.set(String(episodeId), { assets, at: Date.now(), scriptFp })
 }
 
-// 取出并消费（一次性）：无暂存或已过期返回 null
-export function takeStagedAssets(episodeId) {
+// 非破坏性读取暂存结果（供 risk 拍板重试在剧本未变时复用）；成功落库后由 clearStagedAssets 清理，
+// 落库抛错时不丢暂存，避免用户点一次重试就重付一次 LLM 提取。
+export function getStagedAssets(episodeId) {
   pruneStaged()
-  const key = String(episodeId)
-  const entry = stagedAssets.get(key)
-  if (!entry) return null
-  stagedAssets.delete(key)
-  return entry.assets
+  return stagedAssets.get(String(episodeId)) || null
 }
 
 export function clearStagedAssets(episodeId) {
@@ -178,7 +191,7 @@ export function restoreAssetStates(rows) {
 
 export function remapSceneReferencesAfterRebuild(episodeId, oldScenes) {
   try {
-    const newScenes = query('SELECT id, title, scene_number FROM scenes WHERE episode_id = ?', [episodeId])
+    const newScenes = query('SELECT id, title, scene_number, summary, spatial_context, space_type, space_evidence FROM scenes WHERE episode_id = ?', [episodeId])
     for (const table of ['scene_group_locks', 'scene_anchors']) {
       const refs = query(`SELECT id, scene_id FROM ${table} WHERE episode_id = ?`, [episodeId])
       const { updates, unmatched } = remapSceneRefs(oldScenes, newScenes, refs)
@@ -195,6 +208,154 @@ export function remapSceneReferencesAfterRebuild(episodeId, oldScenes) {
           detail: JSON.stringify(unmatched).slice(0, 2000),
         })
       }
+    }
+    // 场景整表重建后自增 id 全变：分镜场位置引用（storyboard_scenes.location_refs_json）及镜头
+    // 首末态里的 sourceSceneId（supportRef / kind=location 遮挡位置）必须按旧→新场景 id 重挂，
+    // 否则出片编译 bindLocationRefs 会判「位置引用的来源场景资产不存在」直接 422。
+    const oldIdRows = (Array.isArray(oldScenes) ? oldScenes : [])
+      .map((s) => ({ id: Number(s?.id), scene_id: Number(s?.id) }))
+      .filter((r) => Number.isInteger(r.id) && r.id > 0)
+    const idMap = new Map()
+    if (oldIdRows.length) {
+      const idRemap = remapSceneRefs(oldScenes, newScenes, oldIdRows)
+      for (const u of idRemap.updates) idMap.set(Number(u.from), Number(u.to))
+    }
+    if (idMap.size) {
+      const mapId = (value) => {
+        const n = Number(value)
+        return idMap.has(n) ? idMap.get(n) : value
+      }
+      let locRowsChanged = 0
+      const oldSceneById = new Map((Array.isArray(oldScenes) ? oldScenes : []).map((s) => [Number(s?.id), s]))
+      const newSceneById = new Map(newScenes.map((s) => [Number(s.id), s]))
+      // 场景整表重建后 scene_analysis.scene_id 同样重挂，避免被 cleanupOrphanedSceneRefs 整集清空
+      // （分组/元素/空间关系/基准锚引用丢失，且同内容也会因 id 变而重跑分析 LLM）。
+      const analysisRows = query('SELECT id, scene_id, scene_number FROM scene_analysis WHERE episode_id = ?', [episodeId])
+      let analysisRowsChanged = 0
+      for (const row of analysisRows) {
+        const mapped = idMap.get(Number(row.scene_id))
+        if (!mapped) continue
+        const newNo = Number(newSceneById.get(Number(mapped))?.scene_number ?? row.scene_number)
+        execute('UPDATE scene_analysis SET scene_id = ?, scene_number = ? WHERE id = ?', [mapped, newNo, row.id])
+        analysisRowsChanged++
+      }
+      if (analysisRowsChanged && analysisRows.length) {
+        // 内容（除 id 外）完全一致才把集级指纹同步成新 id 指纹（否则保持旧指纹，ensureSceneAnalysis
+        // 仍会按指纹失配重析，符合「场景内容变了要重析」语义）。
+        const storedFp = String(queryOne('SELECT fingerprint FROM scene_analysis WHERE episode_id = ? LIMIT 1', [episodeId])?.fingerprint || '')
+        const oldList = Array.isArray(oldScenes) ? oldScenes : []
+        const contentSame = oldList.length === newScenes.length && oldList.every((oldS) => {
+          const mapped = idMap.get(Number(oldS?.id))
+          const ns = mapped != null ? newSceneById.get(Number(mapped)) : null
+          if (!ns) return false
+          return Number(oldS.scene_number) === Number(ns.scene_number)
+            && String(oldS.title ?? '') === String(ns.title ?? '')
+            && String(oldS.summary ?? '') === String(ns.summary ?? '')
+            && String(oldS.spatial_context ?? '') === String(ns.spatial_context ?? '')
+        })
+        if (contentSame && storedFp && storedFp === analysisFingerprint(oldList)) {
+          execute('UPDATE scene_analysis SET fingerprint = ? WHERE episode_id = ?', [analysisFingerprint(newScenes), episodeId])
+        }
+      }
+      if (analysisRowsChanged) console.log(`[sceneIdRemap] 场景重建后 scene_analysis 已重挂 scene_id：${analysisRowsChanged} 行`)
+      for (const row of query(`SELECT id, location_refs_json FROM storyboard_scenes
+        WHERE episode_id = ? AND COALESCE(location_refs_json, '') NOT IN ('', '[]')`, [episodeId])) {
+        let refs
+        try { refs = JSON.parse(row.location_refs_json); if (!Array.isArray(refs)) continue } catch { continue }
+        let changed = false
+        const next = refs.map((ref) => {
+          if (!ref || typeof ref !== 'object' || ref.sourceSceneId == null) return ref
+          const mapped = mapId(ref.sourceSceneId)
+          if (Number(mapped) === Number(ref.sourceSceneId)) return ref
+          changed = true
+          const nextRef = { ...ref, sourceSceneId: mapped }
+          // 场景整表重建只换行 id：来源指纹含 id，若内容（除 id 外）完全一致须同步刷新指纹，
+          // 否则内容没变也会被 LOCATION_SOURCE_STALE 拦死出片；内容确有变化则保留旧指纹强制人工复核。
+          const oldScene = oldSceneById.get(Number(ref.sourceSceneId))
+          const newScene = newSceneById.get(Number(mapped))
+          if (oldScene && newScene && ref.sourceFingerprint
+            && String(ref.sourceFingerprint) === locationSourceFingerprint(oldScene)
+            && locationSourceContentKey(oldScene) === locationSourceContentKey(newScene)) {
+            nextRef.sourceFingerprint = locationSourceFingerprint(newScene)
+          }
+          return nextRef
+        })
+        if (!changed) continue
+        execute('UPDATE storyboard_scenes SET location_refs_json = ? WHERE id = ?', [JSON.stringify(next), row.id])
+        locRowsChanged++
+      }
+      const remapDeep = (value) => {
+        if (Array.isArray(value)) return value.map(remapDeep)
+        if (value && typeof value === 'object') {
+          const out = {}
+          for (const [k, v] of Object.entries(value)) {
+            if (k === 'sourceSceneId' && v != null) {
+              const mapped = mapId(v)
+              out[k] = Number(mapped) === Number(v) ? v : mapped
+            } else out[k] = remapDeep(v)
+          }
+          return out
+        }
+        return value
+      }
+      let stateRowsChanged = 0
+      for (const row of query(`SELECT s.id, s.initial_state_json, s.final_state_json
+        FROM shots s JOIN storyboard_scenes ss ON ss.id = s.storyboard_scene_id
+        WHERE ss.episode_id = ? AND (COALESCE(s.initial_state_json, '') != '' OR COALESCE(s.final_state_json, '') != '')`, [episodeId])) {
+        const updates = {}
+        for (const col of ['initial_state_json', 'final_state_json']) {
+          const raw = String(row[col] || '').trim()
+          if (!raw) continue
+          let parsed
+          try { parsed = JSON.parse(raw) } catch { continue }
+          const next = remapDeep(parsed)
+          if (JSON.stringify(next) !== JSON.stringify(parsed)) updates[col] = JSON.stringify(next)
+        }
+        const cols = Object.keys(updates)
+        if (!cols.length) continue
+        execute(`UPDATE shots SET ${cols.map((c) => `${c} = ?`).join(', ')} WHERE id = ?`, [...cols.map((c) => updates[c]), row.id])
+        stateRowsChanged++
+      }
+      if (locRowsChanged || stateRowsChanged) {
+        console.log(`[sceneIdRemap] 场景重建后位置引用已重挂：分镜场 location_refs ${locRowsChanged} 行、镜头首末态 sourceSceneId ${stateRowsChanged} 行`)
+      }
+      // 镜头 scene_ids_json 同样是本集 scenes.id 副本：重建后按旧→新重挂（已删除场景置 null），
+      // 保持 ID 与 scene_assets 位置对齐、不再退化成按名兜底或指向失效行。
+      let shotSceneIdsChanged = 0
+      for (const row of query(
+        `SELECT s.id, s.scene_ids_json FROM shots s JOIN storyboard_scenes ss ON ss.id = s.storyboard_scene_id
+          WHERE ss.episode_id = ? AND COALESCE(s.scene_ids_json, '') NOT IN ('', '[]')`, [episodeId]
+      )) {
+        let ids = null
+        try { const v = JSON.parse(row.scene_ids_json); if (Array.isArray(v)) ids = v } catch { ids = null }
+        if (!ids) continue
+        let changed = false
+        const next = ids.map((id) => {
+          if (id == null) return id
+          const n = Number(id)
+          if (idMap.has(n)) {
+            const mapped = idMap.get(n)
+            if (String(mapped) !== String(id)) changed = true
+            return mapped
+          }
+          if (oldSceneById.has(n)) { changed = true; return null }
+          return id
+        })
+        if (!changed) continue
+        execute('UPDATE shots SET scene_ids_json = ? WHERE id = ?', [JSON.stringify(next), row.id])
+        shotSceneIdsChanged++
+      }
+      if (shotSceneIdsChanged) console.log(`[sceneIdRemap] 场景重建后镜头 scene_ids_json 已重挂：${shotSceneIdsChanged} 行`)
+      // 资产图片历史（asset_image_history）按 asset_id 记场景行 id：整表重建换 id 后旧版本
+      // 全部失联（版本带查不到历史行，GET history 还会把当前图重新插成 initial）。
+      // 同口径按旧→新 id 重挂；已删除场景的行保持原样（清理脚本兜底）。
+      let historyRowsChanged = 0
+      for (const [oldId, newId] of idMap.entries()) {
+        if (Number(oldId) === Number(newId)) continue
+        const r = execute("UPDATE asset_image_history SET asset_id = ? WHERE asset_type = 'scene' AND asset_id = ?", [newId, oldId])
+        historyRowsChanged += Number(r?.changes || 0)
+      }
+      if (historyRowsChanged) console.log(`[sceneIdRemap] 场景重建后图片历史已重挂：${historyRowsChanged} 行`)
     }
   } catch (e) {
     console.warn(`[sceneIdRemap] 引用重挂失败（不影响重建结果）: ${e.message}`)
@@ -344,25 +505,32 @@ function buildIncomingForDiff(table, oldMap, incoming) {
 //   「保留我的」= 库内行优先，LLM 状态文本不落；编辑保存路径恒 false（UI 无状态载荷）。
 export function rebuildEpisodeProps(episodeId, props = [], { isExtract = false, collectBound = null, writeStates = false } = {}) {
   transaction(() => {
-    const oldByName = new Map(
-      query('SELECT name, name_en, description_en, owner, description, image_url FROM props WHERE episode_id = ?', [episodeId])
-        .map((r) => [assetNameKey(r.name), r])
-    )
+    const oldPropRowsAll = query('SELECT id, name, name_en, description_en, owner, description, image_url FROM props WHERE episode_id = ?', [episodeId])
+    const oldByName = new Map(oldPropRowsAll.map((r) => [assetNameKey(r.name), r]))
+    const oldById = new Map(oldPropRowsAll.map((r) => [Number(r.id), r]))
+    const historyIdMap = new Map()
+    const claimedHistOld = new Set()
+    const imageHistoryOps = []
     const stateSnapshot = snapshotAssetStatesForNames('prop', [
       ...oldByName.keys(),
       ...props.map((p) => (typeof p === 'string' ? p : (p.name || ''))).filter(Boolean),
     ])
     execute('DELETE FROM props WHERE episode_id = ?', [episodeId])
+    const oldToNewPropId = new Map()
     for (const p of props) {
       const isStr = typeof p === 'string'
       const name = isStr ? p : (p.name || '')
       if (!name) continue
       const old = oldByName.get(assetNameKey(name))
-      const description = isStr ? '' : (p.description || '')
+      const idPairOld = !isExtract && !isStr && p.id != null ? oldById.get(Number(p.id)) : null
+      const description = isStr ? '' : (p.description !== undefined ? (p.description || '') : (idPairOld ? (idPairOld.description || '') : ''))
       const finalOwner = isStr ? (old?.owner || '') : (p.owner ?? old?.owner ?? '')
+      // 手工编辑未提交图片键（imageUrl/image_url 均 undefined）时保留旧行参考图，不被缺省 '' 抹掉。
       const imgUrl = isExtract
         ? (isStr ? (old?.image_url || '') : (p.imageUrl || p.image_url || old?.image_url || ''))
-        : (isStr ? '' : (p.imageUrl || p.image_url || ''))
+        : (isStr ? '' : (p.imageUrl !== undefined || p.image_url !== undefined
+          ? (p.imageUrl || p.image_url || '')
+          : String(idPairOld?.image_url || old?.image_url || '')))
       let finalNameEn = ''
       let finalDescriptionEn = ''
       if (isExtract) {
@@ -385,10 +553,81 @@ export function rebuildEpisodeProps(episodeId, props = [], { isExtract = false, 
         'INSERT INTO props (episode_id, name, description, owner, image_url, name_en, description_en) VALUES (?, ?, ?, ?, ?, ?, ?)',
         [episodeId, name, description, finalOwner, imgUrl, finalNameEn, finalDescriptionEn]
       )
+      // 手工编辑（!isExtract）前端原地改名会保留真实库行 id（新建行用 makeLocalId 不会撞旧自增 id）：
+      // id 配对优先于名字配对——否则链式/互换改名（A→B、B→C）按新名查 oldByName 会拿到另一个道具的旧行，
+      // 把它的图片历史与旧→新 id 映射错挂到本行名下（同名字段继承口径仍用上方 old，不变）。idPairOld 已在上方声明。
+      const mapOld = idPairOld || old
+      if (mapOld?.id != null) oldToNewPropId.set(Number(mapOld.id), Number(ins.lastInsertRowid))
+      // 图片历史重挂：优先按提交的旧行 id 配对，再退回同名配对；仅用于 asset_image_history 重挂。
+      const histOld = idPairOld || old || (!isStr && p.id != null ? oldById.get(Number(p.id)) : null)
+      if (histOld?.id != null) {
+        const histOldId = Number(histOld.id)
+        if (!claimedHistOld.has(histOldId)) {
+          claimedHistOld.add(histOldId)
+          historyIdMap.set(histOldId, Number(ins.lastInsertRowid))
+        }
+      }
+      // 换图进版本带（素材库换封面等保存路径会改 image_url）：旧图与新图差异在事务末尾统一补历史行
+      const prevHistImg = String(histOld?.image_url || '').split('?')[0]
+      const nextHistImg = String(imgUrl || '').split('?')[0]
+      if (histOld?.id != null && prevHistImg && prevHistImg !== nextHistImg) {
+        imageHistoryOps.push({
+          newId: Number(ins.lastInsertRowid),
+          prevImg: prevHistImg,
+          prevDesc: String(histOld.description || ''),
+          nextImg: nextHistImg,
+          nextDesc: String(description || ''),
+        })
+      }
       collectBound?.set(assetNameKey(name), {
         id: ins.lastInsertRowid, name, description,
         owner: finalOwner, image_url: imgUrl, name_en: finalNameEn, description_en: finalDescriptionEn,
       })
+    }
+    // 道具整表重建后自增 id 全变：镜头 prop_ids_json 必须按旧→新 id 重挂（已删除/改名道具置 null，
+    // 由随后的改名传播/保存路径补算），否则全库镜头的 ID 绑定副本全部悬空。
+    if (oldPropRowsAll.length) {
+      const oldIdSet = new Set(oldPropRowsAll.map((r) => Number(r.id)))
+      for (const row of query(
+        `SELECT s.id, s.prop_ids_json FROM shots s JOIN storyboard_scenes ss ON ss.id = s.storyboard_scene_id
+          WHERE ss.episode_id = ? AND COALESCE(s.prop_ids_json, '') NOT IN ('', '[]')`, [episodeId]
+      )) {
+        let ids = null
+        try { const v = JSON.parse(row.prop_ids_json); if (Array.isArray(v)) ids = v } catch { ids = null }
+        if (!ids) continue
+        let changed = false
+        const next = ids.map((id) => {
+          if (id == null) return id
+          const n = Number(id)
+          if (!oldIdSet.has(n)) return id
+          const mapped = oldToNewPropId.has(n) ? oldToNewPropId.get(n) : null
+          if (mapped !== id) changed = true
+          return mapped
+        })
+        if (changed) execute('UPDATE shots SET prop_ids_json = ? WHERE id = ?', [JSON.stringify(next), row.id])
+      }
+    }
+    // 道具整表重建换 id 后图片历史失联：按旧→新行 id 重挂（已删除道具的行保持原样，清理脚本兜底）。
+    let historyRowsChanged = 0
+    for (const [oldId, newId] of historyIdMap.entries()) {
+      if (oldId === newId) continue
+      const r = execute("UPDATE asset_image_history SET asset_id = ? WHERE asset_type = 'prop' AND asset_id = ?", [newId, oldId])
+      historyRowsChanged += Number(r?.changes || 0)
+    }
+    if (historyRowsChanged) console.log(`[assetPipeline] 道具整表重建后图片历史已重挂：${historyRowsChanged} 行（episode=${episodeId}）`)
+    // 道具换图进版本带（同 /asset-image 口径）：旧图未入过历史先补 initial，新图补一行；
+    // 否则手动换图后旧图无版本可回、新图也不在当前版本带（GET history 的 is_current 无对应行）。
+    const normHistUrl = (u) => String(u || '').split('?')[0]
+    for (const op of imageHistoryOps) {
+      const histRows = query('SELECT image_url FROM asset_image_history WHERE asset_type = ? AND asset_id = ?', ['prop', op.newId])
+      if (op.prevImg && !histRows.some((h) => normHistUrl(h.image_url) === op.prevImg)) {
+        execute('INSERT INTO asset_image_history (asset_type, asset_id, image_url, description, source, instruction) VALUES (?, ?, ?, ?, ?, ?)',
+          ['prop', op.newId, op.prevImg, op.prevDesc, 'initial', '历史版本'])
+      }
+      if (op.nextImg && !histRows.some((h) => normHistUrl(h.image_url) === op.nextImg)) {
+        execute('INSERT INTO asset_image_history (asset_type, asset_id, image_url, description, source, instruction) VALUES (?, ?, ?, ?, ?, ?)',
+          ['prop', op.newId, op.nextImg, op.nextDesc, 'upload', '替换封面'])
+      }
     }
     restoreAssetStates(stateSnapshot)
 
@@ -511,6 +750,8 @@ export async function persistAssets(episodeId, assets, options = {}) {
   // 批4：提取项→落库行的显式绑定（写入时刻捕获）+ 旧图孤儿检测（改名丢图的可见化）
   const bound = { characters: new Map(), props: new Map(), scenes: new Map() }
   const orphanImages = []
+  // 提取重建删掉的资产/失效锚点文件回收候选（全部落库完成后按引用过滤真删）
+  const removedFileCandidates = []
 
   // ── 角色：走 characterLibrary 的主设定联动写入（含其内部快照） ──
   if (effectiveCharacters.length) {
@@ -518,6 +759,7 @@ export async function persistAssets(episodeId, assets, options = {}) {
     const charWrite = replaceEpisodeCharacters(episodeId, projectId, effectiveCharacters, {
       source: 'extract', mergeStrategy,
     })
+    if (charWrite?.staleFiles?.length) removedFileCandidates.push(...charWrite.staleFiles)
     // 落库闸门纠正了 IP 角色外观：事务外按正确中文补齐英文外观（出片消费英文）
     await ensureCharactersEnglish(projectId, charWrite?.pendingEnglish || [])
     for (const r of query('SELECT name, description, image_url FROM characters WHERE episode_id = ? ORDER BY id', [episodeId])) {
@@ -554,6 +796,17 @@ export async function persistAssets(episodeId, assets, options = {}) {
     snapshotBeforeExtract({ episodeId, trigger: `${trigger}-props`, tables: ['props'] })
     // writeStates=!wantsKeep：拍板「保留我的」时库内状态行优先（快照回放已保），LLM 状态文本不落
     rebuildEpisodeProps(episodeId, effectiveProps, { isExtract: true, collectBound: bound.props, writeStates: !wantsKeep })
+    // 提取重建删掉的道具：历史行与文件回收（同资产页删道具口径）。存活/同名道具的历史已在
+    // rebuildEpisodeProps 内重挂到新 id，仍留在旧道具 id 下的历史行只属于本次不再存在的道具。
+    if (oldPropRows.length) {
+      const oldPropIds = oldPropRows.map((r) => Number(r.id))
+      const ph = oldPropIds.map(() => '?').join(',')
+      for (const r of oldPropRows) if (r.image_url) removedFileCandidates.push(r.image_url)
+      for (const h of query(`SELECT image_url AS u FROM asset_image_history WHERE asset_type = 'prop' AND asset_id IN (${ph})`, oldPropIds)) {
+        if (h.u) removedFileCandidates.push(h.u)
+      }
+      execute(`DELETE FROM asset_image_history WHERE asset_type = 'prop' AND asset_id IN (${ph})`, oldPropIds)
+    }
     for (const r of query('SELECT name, description, image_url FROM props WHERE episode_id = ? ORDER BY id', [episodeId])) {
       const old = oldPropByName.get(assetNameKey(r.name))
       if (old?.image_url && (old.description || '') !== (r.description || '')) {
@@ -588,7 +841,7 @@ export async function persistAssets(episodeId, assets, options = {}) {
     })
     if (recordAlerts) recordPipelineDiff(trigger, episodeId, 'scenes', oldSceneByTitle, effectiveScenes, '一键全流程')
     snapshotBeforeExtract({ episodeId, trigger: `${trigger}-scenes`, tables: ['scenes'] })
-    const oldSceneIdSnapshot = query('SELECT id, title, scene_number FROM scenes WHERE episode_id = ?', [episodeId])
+    const oldSceneIdSnapshot = query('SELECT id, title, scene_number, summary, spatial_context, space_type, space_evidence FROM scenes WHERE episode_id = ?', [episodeId])
     transaction(() => {
       const oldByTitle = new Map(
         query('SELECT * FROM scenes WHERE episode_id = ? ORDER BY scene_number', [episodeId]).map((r) => [assetNameKey(r.title), r])
@@ -680,6 +933,27 @@ export async function persistAssets(episodeId, assets, options = {}) {
       restoreAssetStates(stateSnapshot)
     })
     remapSceneReferencesAfterRebuild(episodeId, oldSceneIdSnapshot)
+    // 提取重建删掉的场景与失效锚点：历史行与文件回收（同资产页删场景口径）。
+    // 存活的同名/同场次场景历史已在 remapSceneReferencesAfterRebuild 内重挂到新 id；
+    // 仍留在旧场景 id 上的历史行只属于本次不再存在的场景。
+    const liveSceneIdSet = new Set(query('SELECT id FROM scenes WHERE episode_id = ?', [episodeId]).map((r) => Number(r.id)))
+    const deletedSceneIds = oldSceneRows.map((r) => Number(r.id)).filter((id) => !liveSceneIdSet.has(id))
+    if (deletedSceneIds.length) {
+      const ph = deletedSceneIds.map(() => '?').join(',')
+      for (const r of oldSceneRows) if (deletedSceneIds.includes(Number(r.id)) && r.image_url) removedFileCandidates.push(r.image_url)
+      for (const h of query(`SELECT image_url AS u FROM asset_image_history WHERE asset_type = 'scene' AND asset_id IN (${ph})`, deletedSceneIds)) {
+        if (h.u) removedFileCandidates.push(h.u)
+      }
+      execute(`DELETE FROM asset_image_history WHERE asset_type = 'scene' AND asset_id IN (${ph})`, deletedSceneIds)
+    }
+    // cleanupOrphanedSceneRefs 会删除挂到已删场景的 spatial/scene 锚点：先把它们的图并入回收候选
+    for (const row of query(
+      `SELECT image_url FROM scene_anchors WHERE episode_id = ? AND anchor_type IN ('spatial', 'scene')
+         AND scene_id NOT IN (SELECT id FROM scenes WHERE episode_id = ?)`,
+      [episodeId, episodeId]
+    )) {
+      if (row.image_url) removedFileCandidates.push(row.image_url)
+    }
     cleanupOrphanedSceneRefs(episodeId)
     // 事务外按新中文补齐被不变式清空的英文（同角色/道具纪律）
     await ensureScenesEnglish(episodeId)
@@ -745,6 +1019,13 @@ export async function persistAssets(episodeId, assets, options = {}) {
     if (String(old.image_url || '').trim() && !consumedSceneKeys.has(assetNameKey(old.title))) {
       orphanImages.push({ type: 'scene', extractedName: '', oldName: old.title, imageUrl: old.image_url })
     }
+  }
+
+  // 提取重建删除资产后的文件回收（全部落库完成后做引用过滤：仍被其它记录引用的共享文件不动）
+  try {
+    if (removedFileCandidates.length) removeLocalUploads(filterUnreferencedUploadUrls(removedFileCandidates), uploadsDir)
+  } catch (e) {
+    console.warn('[assetPipeline] 提取重建删除资产的文件回收失败（不影响已落库结果）:', e.message)
   }
 
   return { risk: false, saved, staleAssets, scriptFp, bound, orphanImages, fpHeldCategories }

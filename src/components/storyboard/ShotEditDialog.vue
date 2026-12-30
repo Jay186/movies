@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed } from 'vue'
+import { ref, computed, onMounted, nextTick } from 'vue'
 import { useProjectStore } from '../../stores/project'
 import { api } from '../../services/api'
 import { confirmDialog } from '../../services/dialog'
@@ -12,9 +12,22 @@ const props = defineProps({
   shot: { type: Object, required: true },
   episodeId: { type: [Number, String], required: true },
   indexInSeg: { type: Number, default: 0 },
+  focusField: { type: String, default: '' },
 })
 const emit = defineEmits(['close', 'saved', 'open-timing', 'open-state'])
 const store = useProjectStore()
+const bodyAnchorRef = ref(null)
+onMounted(async () => {
+  if (!props.focusField) return
+  await nextTick()
+  const root = bodyAnchorRef.value?.closest?.('.m-body')
+  const el = root?.querySelector?.(`[data-field="${CSS.escape(props.focusField)}"]`)
+  if (el) {
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    el.classList.add('focus-flash')
+    setTimeout(() => el.classList.remove('focus-flash'), 2200)
+  }
+})
 
 const hasPlan = computed(() => hasTimingPlan(props.shot))
 const structuredFinal = computed(() => hasStructuredState(props.shot, 'final'))
@@ -205,14 +218,14 @@ async function save() {
     :close-disabled="saving"
     @close="emit('close')"
   >
-    <div class="form-grid">
-      <div class="form-row" style="margin:0">
+    <div ref="bodyAnchorRef" class="form-grid">
+      <div class="form-row" style="margin:0" data-field="shotType">
         <label class="form-label">景别</label>
         <select v-model="form.shotType" class="select">
           <option v-for="opt in shotTypeOptions" :key="opt" :value="opt">{{ opt }}</option>
         </select>
       </div>
-      <div class="form-row" style="margin:0">
+      <div class="form-row" style="margin:0" data-field="cameraAngle">
         <label class="form-label">机位（9 档）</label>
         <select v-model="form.cameraAngle" class="select">
           <option v-for="opt in STORYBOARD_EDIT_OPTIONS.cameraAngles" :key="opt" :value="opt">{{ opt }}</option>
@@ -240,12 +253,12 @@ async function save() {
       <div class="pos-hint">「承接」/对位类手法会挂上一镜尾帧锚并按规则走短叠化；「硬切」与吞接缝类手法直接切镜。</div>
     </div>
 
-    <div class="form-row">
+    <div class="form-row" data-field="description">
       <label class="form-label">画面描述（进镜时刻的持续状态）</label>
       <textarea v-model="form.description" class="textarea" style="min-height:110px" placeholder="画面里谁在哪里、什么姿态、视觉中心是什么"></textarea>
     </div>
 
-    <div class="form-row">
+    <div class="form-row" data-field="actionNote">
       <label class="form-label">动作过程{{ hasPlan ? '（由时间计划管理，已锁定）' : '' }}</label>
       <textarea v-model="form.actionNote" class="textarea" :disabled="hasPlan" style="min-height:88px" :placeholder="hasPlan ? '' : '写清动作的准备、执行、结果与反应过程'"></textarea>
       <div v-if="hasPlan" class="pos-hint">
@@ -254,7 +267,7 @@ async function save() {
       </div>
     </div>
 
-    <div class="form-row">
+    <div class="form-row" data-field="dialogue">
       <label class="form-label">台词{{ hasPlan ? '（由时间计划管理，已锁定）' : '（可增删多句）' }}</label>
       <div v-if="!form.dialogue.length" style="padding:10px;border:1px dashed var(--line-strong);border-radius:8px;color:var(--text-3);font-size:12px;margin-bottom:8px">
         本镜暂无台词{{ hasPlan ? '' : '，可点击下方「+ 添加一句」' }}
@@ -264,7 +277,7 @@ async function save() {
           <input v-model="d.character" class="input" :disabled="hasPlan" placeholder="说话人" />
           <input v-model="d.tone" class="input" :disabled="hasPlan" placeholder="语气" />
           <input v-model="d.text" class="input" :disabled="hasPlan" placeholder="台词内容" />
-          <input v-model.number="d.startTime" class="input" type="number" step="0.1" :disabled="hasPlan" title="本镜内开始时间（全片绝对秒）" placeholder="秒" />
+          <input v-model.number="d.startTime" class="input" type="number" step="0.1" :disabled="hasPlan" :title="`全片绝对秒（本镜从 ${Number(shot.startTime ?? shot.start_time ?? 0).toFixed(3)}s 开始，改这里请填全片第几秒）`" placeholder="全片秒" />
           <button type="button" class="mini-btn" style="height:28px;padding:0" :disabled="hasPlan" title="删除这句台词" @click="removeDialogue(d)">×</button>
         </div>
         <div class="dlg-row-sub">
@@ -282,7 +295,7 @@ async function save() {
         <label class="form-label">构图要点（composition）</label>
         <textarea v-model="form.composition" class="textarea" style="min-height:76px" placeholder="画面构图与主体位置关系"></textarea>
       </div>
-      <div class="form-row" style="margin:0">
+      <div class="form-row" style="margin:0" data-field="finalFrame">
         <label class="form-label">{{ structuredFinal ? '末帧画面（由结构化结束状态生成，只读）' : '尾帧画面（final_frame，下一镜接着它拍）' }}</label>
         <textarea v-model="form.finalFrame" class="textarea" style="min-height:76px" :readonly="structuredFinal"></textarea>
         <div v-if="structuredFinal" class="pos-hint">

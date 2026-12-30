@@ -564,6 +564,19 @@ export async function compileShotCard({ shot, shotId, params = {}, updateProgres
       detail: JSON.stringify({ label: a.label, labelEn: String(a.labelEn || ''), subjectNum: a.subjectNum }).slice(0, 2000),
     })
   }
+  // 主体英文名缺失（2026-12-30 静默面治理）：缺 name_en 时 subject_definitions / retention 会
+  // 退化成通用占位 "reference N"——资产有英文描述仍能过出片 422 门，但提示词里主体无名，
+  // 多主体时易被模型当成无关联对象。与画外说话人缺英文名同口径，只告警不阻断。
+  for (const r of refs) {
+    if (!['character', 'scene', 'prop'].includes(r.kind)) continue
+    if (String(r.labelEn || '').trim()) continue
+    recordAlert({
+      episodeId: shot.episode_id, shotId, shotNumber: shot.shot_number,
+      source: 'assetNameEnMissing', level: 'warn',
+      message: `镜 ${shot.shot_number} 的${kindLabelZh(r.kind)}「${r.label}」缺英文名（name_en）：出片提示词里该主体只能退化为通用占位 reference N（提示词主体无名，多主体时易被模型当成无关联对象）。请到设定页重新保存该资产以补齐英文名`,
+      detail: JSON.stringify({ kind: r.kind, label: r.label, labelEn: '' }).slice(0, 1000),
+    })
+  }
   updateProgress({ phase: '编译出片提示词...' })
   // ── ctxir 整稿分流（设计定稿 v2 §4.4，局部改动不重构）────────────────────────
   // pipeline=ctxir 时旁路 translate 注入与 buildShotVideoPromptV4 英文装配：
@@ -943,7 +956,7 @@ export function loadStyleAndAssetRows(episodeId) {
   const charRowsAll = mergeMasterIntoEpisodeCharacters(
     query('SELECT id, project_character_id, name, name_en, role, description, description_en, description_en_source_fp, appearance, appearance_version, image_url, audio_url, color FROM characters WHERE episode_id = ?', [episodeId])
   )
-  const sceneRows = query('SELECT id, scene_number, title, title_en, summary, summary_en, image_url, grid_image_url, lighting_en, air_medium, time_of_day, location, air_medium_en, time_of_day_en, gen_context, spatial_context, space_type, space_evidence FROM scenes WHERE episode_id = ?', [episodeId])
+  const sceneRows = query('SELECT id, scene_number, title, title_en, summary, summary_en, image_url, lighting_en, air_medium, time_of_day, location, air_medium_en, time_of_day_en, gen_context, spatial_context, space_type, space_evidence FROM scenes WHERE episode_id = ?', [episodeId])
   const propRows = query('SELECT id, name, name_en, description, description_en, image_url, owner FROM props WHERE episode_id = ?', [episodeId])
   return {
     stylePrompt,
@@ -1111,9 +1124,6 @@ export function createRefCollector({ episodeId, ctx, scopeLabel, maxVideoRefs = 
     const oi = kindOrderOf(inc.kind)
     const oc = kindOrderOf(cur.kind)
     if (oi !== oc) return oi < oc
-    if (inc.kind === 'scene' && inc.assetId != null && inc.assetId === cur.assetId && inc.slotRole !== cur.slotRole) {
-      return inc.slotRole === 'scene-master'
-    }
     return String(inc.label || '') < String(cur.label || '')
   }
   const dedupeRecord = (loser, winner) => {
@@ -1132,18 +1142,20 @@ export function createRefCollector({ episodeId, ctx, scopeLabel, maxVideoRefs = 
     })
   }
   const makeRef = (label, desc, kind, image, {
-    labelEn, descEn, lightingEn, stateEn, assetId, version, airMediumEn, timeOfDayEn, slotRole, sourceName, propOwner,
+    labelEn, descEn, lightingEn, stateEn, assetId, version, airMediumEn, timeOfDayEn, slotRole, sourceName, propOwner, audioUrl,
   }) => ({
     label: String(label || ''), desc: String(desc || ''), kind, image,
-    // 资产本名（2026-10-26）：refs 的 label 可能是**显示名**（场景双投后带「·场景母版 /
-    // ·九宫格多机位」后缀），不能直接当身份键用。段内「参考→出现镜次」映射必须按资产本名
+    // 资产本名（2026-10-26）：refs 的 label 可能是**显示名**（场景参考带「·场景母版」
+    // 后缀），不能直接当身份键用。段内「参考→出现镜次」映射必须按资产本名
     // / 资产 ID 建键，否则第 2 镜起会静默失去该参考的约束（seg248 实证）。
     sourceName: String(sourceName || ''),
     labelEn: String(labelEn || ''), descEn: String(descEn || ''),
     lightingEn: String(lightingEn || ''),
     stateEn: String(stateEn || ''),
-    // 同一场景可包含母版与机位图。母版是环境事实源，机位图只补视角，在槽位不足时先降级。
     slotRole: String(slotRole || ''),
+    // 角色参考音色 URL（仅角色 kind 有值）：随 video_refs_json 落库，供 videoStale 比对
+    // 「换声/删声后旧成片过时」；非角色恒空串。
+    audioUrl: String(audioUrl || ''),
     // 场景结构化字段的英文版（2026-10-24 接通出片消费）：air_medium/time_of_day 的中文值
     // 提取期已落库，但出片提示词走英文通道——中文值注不进去，故消费 _en 列。
     // 非场景 kind 恒空串，不参与注入。
@@ -1158,13 +1170,6 @@ export function createRefCollector({ episodeId, ctx, scopeLabel, maxVideoRefs = 
     // 角色参考图做唯一外观事实源。非道具 kind 恒空串。
     propOwner: String(propOwner || ''),
   })
-  const sceneGridSource = (s) => {
-    const master = String(s?.image_url || '').trim()
-    const gm = (() => { try { return String(JSON.parse(s?.gen_context || '{}').gm || '') } catch { return '' } })()
-    return { gm, masterBare: master.split('?')[0], stale: Boolean(gm && master && gm !== master.split('?')[0]) }
-  }
-  // 所有参考回落路径都排除已确认失配的旧九宫格。
-  const sceneRefImage = (s) => String(s?.image_url || '').trim() || (!sceneGridSource(s).stale && String(s?.grid_image_url || '').trim()) || ''
   // airMediumEn / timeOfDayEn 仅场景 kind 有值（2026-10-24 启用此前预留的死参）：
   // 角色/道具调用点不传，makeRef 落空串，注入层按空跳过——与 lightingEn 同纪律。
   // antiDriftEn / designSystem 已于 2026-11-05 随反漂移/造型体系下线移除。
@@ -1268,7 +1273,7 @@ export function createRefCollector({ episodeId, ctx, scopeLabel, maxVideoRefs = 
         }
         pushRef(c.name, c.description, 'character', c.image_url, {
           labelEn: c.name_en, descEn: c.description_en, assetId: c.projectCharacterId ?? c.project_character_id,
-          version: c.appearance_version,
+          version: c.appearance_version, audioUrl: c.audio_url,
         })
       }
       else {
@@ -1360,7 +1365,7 @@ export function createRefCollector({ episodeId, ctx, scopeLabel, maxVideoRefs = 
         })
         continue
       }
-      if (s && !sceneRefImage(s)) {
+      if (s && !String(s.image_url || '').trim()) {
         emitAlert({
           episodeId, shotId: alertShotId, shotNumber: shot.shot_number, source: 'sceneImage', level: 'warn',
           fingerprintHint: `scene:${s.id}`,
@@ -1371,26 +1376,12 @@ export function createRefCollector({ episodeId, ctx, scopeLabel, maxVideoRefs = 
         continue
       }
       if (s) {
-        // 母版和九宫格各占一张图片槽，提示词按场景 ID 把两张图归入同一个主体。
+        // 场景参考只挂主视角母版 1 张（H3 实测多视角拼版会稀释空间约束）。
         const sceneMaster = String(s.image_url || '').trim()
-        const sceneGrid = String(s.grid_image_url || '').trim()
-        const { gm, masterBare, stale: gridStale } = sceneGridSource(s)
         if (sceneMaster) {
           // 场景槽现在带本集 scenes.id 与资产本名：段内镜次映射按 ID/本名建键，
           // 不再依赖带后缀的显示名（显示名加工 = 映射失配 = 后镜丢场景权威源）。
           pushSceneRef(s, sceneMaster, 'scene-master', `${s.title}·场景母版`)
-        }
-        if (sceneGrid && !gridStale) {
-          pushSceneRef(s, sceneGrid, 'scene-grid', `${s.title}·九宫格多机位`)
-        }
-        // 已知派生母版失配时只投当前母版；来源未知的旧九宫格继续兼容。
-        if (sceneGrid && gridStale) {
-          emitAlert({
-            episodeId, shotId: alertShotId, shotNumber: shot.shot_number, source: 'sceneGridStale', level: 'warn',
-            fingerprintHint: `scene:${s.id}`,
-            message: `镜 ${shot.shot_number} 的场景「${s.title}」九宫格已过时：它基于旧版母版生成，本次仅使用当前母版，旧九宫格不进入出片参考。请到设定页重新生成九宫格`,
-            detail: JSON.stringify({ sceneId: s.id, sceneTitle: s.title, gridMasterFp: gm, currentMaster: masterBare }).slice(0, 2000),
-          })
         }
       }
       else {
@@ -1425,10 +1416,9 @@ export function createRefCollector({ episodeId, ctx, scopeLabel, maxVideoRefs = 
     // 再用 sceneMissingZeroAnchor 兜底（结果缺什么）。合并会让「判据拦了什么」与
     // 「最终缺什么」两个数互相污染（:1274-1275 已就此立规）。
     if (crossBlocked.length && !refs.some((r) => r.kind === 'scene')) {
-      const fallback = crossBlocked.find((s) => sceneRefImage(s))
+      const fallback = crossBlocked.find((s) => String(s?.image_url || '').trim())
       if (fallback) {
-        const master = String(fallback.image_url || '').trim()
-        pushSceneRef(fallback, sceneRefImage(fallback), master ? 'scene-master' : 'scene-grid')
+        pushSceneRef(fallback, String(fallback.image_url || '').trim(), 'scene-master')
         emitAlert({
           episodeId, shotId: alertShotId, shotNumber: shot.shot_number, source: 'sceneCrossScene', level: 'warn',
           fingerprintHint: 'zero-anchor-fallback',
@@ -1508,17 +1498,6 @@ export function createRefCollector({ episodeId, ctx, scopeLabel, maxVideoRefs = 
     dedupeRefs()
     const imageRefCount = () => refs.filter((r) => String(r.image || '').trim()).length
     while (imageRefCount() > maxVideoRefs) {
-      // 先降级补充机位图，优先保住环境母版或该场景唯一可用的图。
-      const angleIdx = refs.findLastIndex((r) => r.image && r.kind === 'scene' && r.slotRole === 'scene-grid'
-        && r.assetId != null && refs.some((master) => master.kind === 'scene' && master.slotRole === 'scene-master' && master.assetId === r.assetId && master.image))
-      if (angleIdx >= 0) {
-        const [angle] = refs.splice(angleIdx, 1)
-        emitAlert({
-          episodeId, source: 'refSupplementaryTrim', level: 'warn', fingerprintHint: `scene:${angle.assetId}`,
-          message: `参考图槽不足，本${scopeLabel}使用「${angle.sourceName}」场景母版，省略补充机位图。镜头机位仍按分镜执行。`,
-        })
-        continue
-      }
       let dropIdx = refs.findLastIndex((r) => r.image && r.kind === 'prop')
       if (dropIdx < 0) dropIdx = refs.findLastIndex((r) => r.image && r.kind === 'scene')
       if (dropIdx >= 0) { droppedByTrim.push(refs[dropIdx]); refs.splice(dropIdx, 1); continue }
@@ -2031,14 +2010,14 @@ function shotSynopsisSourceZh(shot) {
 }
 
 // ③ summary 可打标签的主体表：summary 流句与段装配器的 Shot flow 行共用同一张表
-//    （两处各写一份必然漂移）。isSupplementary 由调用方给出补充图判定。
-function taggableSubjectsOf(refs, { cjk = false, isSupplementary = () => false } = {}) {
+//    （两处各写一份必然漂移）。
+function taggableSubjectsOf(refs, { cjk = false } = {}) {
   return refs
     .map((r, i) => ({
-      index: i + 1, kind: r.kind, supplementary: isSupplementary(r),
+      index: i + 1, kind: r.kind,
       name: cjk ? (clean(r.sourceName || r.label) || clean(r.labelEn)) : resolveAssetName(r.labelEn, r.sourceName || r.label),
     }))
-    .filter((r) => !r.supplementary && ['character', 'scene', 'prop'].includes(r.kind) && r.name)
+    .filter((r) => ['character', 'scene', 'prop'].includes(r.kind) && r.name)
 }
 
 // 光照事实判据：排除「目光/眼神光/眼光/时光/光泽」等非照明词（实测「神情冷峻而目光沉静」中的「光」
@@ -2289,10 +2268,7 @@ export async function buildSegmentVideoPromptV4(segment = {}, shots = [], ctx = 
   const synopses = []
   const shotSoundscapes = new Map()
   let previousEndEn = ''
-  const flowTaggableSubjects = taggableSubjectsOf(ctx.refs || [], {
-    cjk: !!ctx.allowCjk,
-    isSupplementary: (r) => r.kind === 'scene' && r.slotRole === 'scene-grid',
-  })
+  const flowTaggableSubjects = taggableSubjectsOf(ctx.refs || [], { cjk: !!ctx.allowCjk })
   let clipOffset = 0
   for (let i = 0; i < k; i++) {
     const s = list[i]
@@ -2730,7 +2706,7 @@ function stripRedundantDialogueQuotes(text, dialogueRaw) {
 // 供 buildShotVideoPromptV4（装配措辞）与分镜工作台参考包预览（界面角标）共用，
 // 保证界面标出的 P 号 / Subject 号与真实编译稿逐字一致。
 // 规则：picNum 只统计 image 非空的参考；Subject 号 = refs 数组下标 + 1（由调用处 i + 1 给出），
-// continuity/endframe 与有主场景母版的 scene-grid 补充图不单列 <Subject> 定义行。
+// continuity/endframe 不单列 <Subject> 定义行。
 export function computeRefSlotNumbers(refs = []) {
   const list = Array.isArray(refs) ? refs : []
   const pictureNums = new Map()
@@ -2739,20 +2715,7 @@ export function computeRefSlotNumbers(refs = []) {
     if (String(r?.image || '').trim()) pictureNums.set(r, ++pictureCount)
   }
   const picNum = (r) => pictureNums.get(r) ?? null
-  const sceneMasters = new Map(list
-    .filter((r) => r.kind === 'scene' && r.slotRole === 'scene-master' && r.assetId != null && picNum(r))
-    .map((r) => [r.assetId, r]))
-  const sceneAngles = new Map()
-  const supplementaryRefs = new Set()
-  for (const ref of list) {
-    if (ref.kind !== 'scene' || ref.slotRole !== 'scene-grid' || !picNum(ref)) continue
-    const master = sceneMasters.get(ref.assetId)
-    if (!master) continue
-    if (!sceneAngles.has(master)) sceneAngles.set(master, [])
-    sceneAngles.get(master).push(ref)
-    supplementaryRefs.add(ref)
-  }
-  return { pictureNums, picNum, sceneMasters, sceneAngles, supplementaryRefs }
+  return { pictureNums, picNum }
 }
 
 export async function buildShotVideoPromptV4(shot = {}, ctx = {}) {
@@ -2816,7 +2779,7 @@ export async function buildShotVideoPromptV4(shot = {}, ctx = {}) {
   const cjk = !!ctx.allowCjk
   // <Picture N> 只给真实图片编号；纯文字主体仍占 <Subject N>，但不引用不存在的图。
   // 两套编号因此天然错位：Subject = refs 顺序，Picture = 有图子序列顺序（与上传一致）。
-  const { picNum, sceneAngles, supplementaryRefs } = computeRefSlotNumbers(refs)
+  const { picNum } = computeRefSlotNumbers(refs)
   // ── 段内切两种从属模式（2026-10-13，任务#4；仅由 buildSegmentVideoPromptV4 注入）──
   // __paragraph：本函数只产出本镜的 detailed_description 段落（[Shot k] 标签 + 段内
   //   相对时间），段级六段骨架由段装配器生成。措辞唯一事实源仍在同一函数内。
@@ -2919,7 +2882,6 @@ export async function buildShotVideoPromptV4(shot = {}, ctx = {}) {
   }
 
   const subjectLines = refs.map((r, i) => {
-    if (supplementaryRefs.has(r)) return ''
     // 首帧锚已下线（2026-10-04 用户拍板）：kind='firstframe' 的声明分支随锚移除。
     if (r.kind === 'continuity') {
       if (continuationVideo) {
@@ -2985,14 +2947,8 @@ export async function buildShotVideoPromptV4(shot = {}, ctx = {}) {
     // 的状态与门后空间的可见性无条件只来自镜头文字——无条件不变式，不依赖是否检测到门。
     const SCENE_MOVABLE_STATE_OVERRIDE = 'Its pictures define the fixed structure only: whether doors, windows, drawers, or lids are open or closed, and whether a space behind a door is visible, come solely from each shot\'s description.'
     if (r.kind === 'scene' && pic) {
-      const angles = sceneAngles.get(r) || []
-      const role = r.slotRole === 'scene-grid'
-        ? `<Picture ${pic}> shows different viewpoints of this one environment. Render one continuous environment from the shot's camera, as a single full frame.`
-        : `<Picture ${pic}> establishes its fixed geometry, layout, and appearance.`
-      const angleRole = angles.length
-        ? ` ${angles.map((item) => `<Picture ${picNum(item)}>`).join(', ')} only show the same environment from other viewpoints; they define its layout and appearance only, and each shot's camera angle and view come from that shot's own description. Render one continuous scene in a single full frame.`
-        : ''
-      return `<Subject ${i + 1}> is ${name} (${typeLabel}). ${role}${angleRole} ${SCENE_MOVABLE_STATE_OVERRIDE}`
+      const role = `<Picture ${pic}> establishes its fixed geometry, layout, and appearance.`
+      return `<Subject ${i + 1}> is ${name} (${typeLabel}). ${role} ${SCENE_MOVABLE_STATE_OVERRIDE}`
     }
     if (r.kind === 'prop' && pic) {
       return `<Subject ${i + 1}> is ${name} (prop). <Picture ${pic}> defines its shape, color, and material only${d ? `, ${d.replace(/[.\s]+$/, '')}` : ''}. Each shot directs its location, state, and use.`
@@ -3142,7 +3098,7 @@ export async function buildShotVideoPromptV4(shot = {}, ctx = {}) {
     : compactStyle
       ? truncateStyle(compactStyle, 700)
       : truncateStyle(stripShotLanguage(pickEnglish(stylePromptEn) || pickEnglish(stylePrompt)), 300)
-  const currentSceneRefs = refs.filter((r) => r.kind === 'scene' && !supplementaryRefs.has(r) && (
+  const currentSceneRefs = refs.filter((r) => r.kind === 'scene' && (
     (r.assetId != null && pairedSceneIds.some((id) => id != null && Number(id) === Number(r.assetId)))
     || [r.sourceName, r.label, r.labelEn].some((name) => name && declaredSceneNames.includes(String(name)))
   ))
@@ -3228,7 +3184,7 @@ export async function buildShotVideoPromptV4(shot = {}, ctx = {}) {
     return `<Subject ${i + 1}>`
   }
   const charRefs = refs.map((r, i) => ({ r, i })).filter(({ r }) => r.kind === 'character')
-  const envRefs = refs.map((r, i) => ({ r, i })).filter(({ r }) => r.kind === 'scene' && !supplementaryRefs.has(r))
+  const envRefs = refs.map((r, i) => ({ r, i })).filter(({ r }) => r.kind === 'scene')
   const propRefs = refs.map((r, i) => ({ r, i })).filter(({ r }) => r.kind === 'prop')
   const anchorRefs = refs.map((r, i) => ({ r, i })).filter(({ r }) => ['continuity', 'endframe'].includes(r.kind))
   // 画风短名：summary 段与 detailed_description 段都写画风。detailed_description 写完整原文
@@ -3269,7 +3225,6 @@ export async function buildShotVideoPromptV4(shot = {}, ctx = {}) {
 
   parts.push('retention_analysis:')
   const visualRetention = refs.map((r, i) => {
-    if (supplementaryRefs.has(r)) return ''
     // 首帧锚已下线（2026-10-04）：fully_preserved 声明分支随锚移除。
     if (r.kind === 'continuity') {
       // 瘦身（2026-10-03）：≈420 → 约 210 字符。
@@ -3310,12 +3265,7 @@ export async function buildShotVideoPromptV4(shot = {}, ctx = {}) {
     const sceneScope = r.kind === 'scene' ? segAppearOf(r) : ''
     if (r.kind === 'scene' && pic) {
       if (!sceneScope) return ''
-      const angles = sceneAngles.get(r) || []
-      const source = r.slotRole === 'scene-grid' ? 'one consistent layout across the viewpoints' : 'the fixed layout and appearance'
-      const angleUse = angles.length
-        ? ` ${angles.map((item) => `<Picture ${picNum(item)}>`).join(', ')} are other viewpoints of the same environment and define its layout and appearance only; the camera angle and view come from this shot's own description.`
-        : ''
-      return `<Subject ${i + 1}> (appears in ${sceneScope}): partially_preserved - preserve ${source} from ${anchorLabel} as this shot's own camera sees it.${angleUse}`
+      return `<Subject ${i + 1}> (appears in ${sceneScope}): partially_preserved - preserve the fixed layout and appearance from ${anchorLabel} as this shot's own camera sees it.`
     }
     if (r.kind === 'prop' && pic) {
       const scope = segAppearOf(r)
@@ -3591,7 +3541,7 @@ export async function buildShotVideoPromptV4(shot = {}, ctx = {}) {
   // 标签」做一次标签归一（裸名 → <Subject N>）。
   // taggableSubjects 的定义提前到此处：summary 流句的标签归一与 detailed_description 的
   // 首现打标共用同一张表（两处各写一份必然漂移——画风毒词/动词表都吃过这个教训）。
-  const taggableSubjects = taggableSubjectsOf(refs, { cjk, isSupplementary: (r) => supplementaryRefs.has(r) })
+  const taggableSubjects = taggableSubjectsOf(refs, { cjk })
   const flowSubjectNames = taggableSubjects
     .filter((r) => r.kind === 'character' || r.kind === 'prop')
     .map((r) => r.name)

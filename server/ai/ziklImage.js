@@ -51,7 +51,7 @@ async function fetchWithRetry(url, init, { timeoutMs = config.timeouts.http.gene
     try {
       const r = await undiciFetch(url, { ...init, signal: controller.signal, dispatcher: getZiklDispatcher() })
       // 499（网关判定客户端在请求完成前断开）是本地代理链路的瞬时故障，非语义错误
-      // （2026-10-19 场景九宫格 6.3s 即返回 client_canceled 实锤，同任务此前 48s 成功）：
+      // （2026-10-19 场景图生成 6.3s 即返回 client_canceled 实锤，同任务此前 48s 成功）：
       // 非末次尝试走重试；末次才原样返回，保住网关错误体给前端展示
       if (r.ok || (r.status < 500 && (r.status !== 499 || attempt === attempts - 1))) {
         res = r

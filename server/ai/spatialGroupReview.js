@@ -33,20 +33,20 @@ const MEMBERS_SQL = `
   WHERE sa.episode_id = ? AND sa.spatial_group = ?
   ORDER BY s.scene_number ASC, s.id ASC`
 
-const SYNC_SOLO_GROWN = `spatial_group_review.status = '${REVIEW_STATUS.SKIPPED}' AND (SELECT COUNT(*) FROM scene_analysis sa3 WHERE sa3.episode_id = spatial_group_review.episode_id AND sa3.spatial_group = spatial_group_review.spatial_group) > 1`
 // 代表场景变化（换场景/场景重建后 id 变化）不等于基准失效：基准是这个「空间组」的图，
 // 与哪一场当代表无关。此前这里会把 review 重置成 pending + 清空 baseline，却不删锚——
-// 于是界面说「没定参考图」、出图却仍在注入旧锚（ep41 实证）。只保留 solo→多成员的失效重置。
+// 于是界面说「没定参考图」、出图却仍在注入旧锚（ep41 实证）。
+// 多场景组的 sync 不再改写 status/baseline（既不能因代表变化重置，也不能把用户显式
+// 跳过「跳过」掉——旧 SYNC_SOLO_GROWN 只看 status='skipped' 且成员数>1，把用户显式跳过
+// 误当 solo 自动跳过，每次 sync 都翻回 pending，skip 永远不生效）；solo→多成员恢复待确认
+// 改由日志状态区分：单场景组存储恒为 pending（仅展示层显示 skipped，见 getSpatialGroupReviewStatus），
+// 组变大后自然以 pending 待确认，而用户显式 skip 落库的 skipped 原样保留。
 const SYNC_DEFAULT_SQL = `
   INSERT INTO spatial_group_review (episode_id, spatial_group, rep_scene_id, rep_scene_number, status)
   VALUES (?, ?, ?, ?, '${REVIEW_STATUS.PENDING}')
   ON CONFLICT(episode_id, spatial_group) DO UPDATE SET
     rep_scene_id = excluded.rep_scene_id,
     rep_scene_number = excluded.rep_scene_number,
-    status = CASE WHEN (${SYNC_SOLO_GROWN})
-                   THEN '${REVIEW_STATUS.PENDING}' ELSE spatial_group_review.status END,
-    baseline_image_url = CASE WHEN (${SYNC_SOLO_GROWN})
-                   THEN '' ELSE spatial_group_review.baseline_image_url END,
     updated_at = CURRENT_TIMESTAMP`
 
 const SYNC_RESET_SQL = `
@@ -61,11 +61,11 @@ const SYNC_RESET_SQL = `
 
 const SYNC_SOLO_SQL = `
   INSERT INTO spatial_group_review (episode_id, spatial_group, rep_scene_id, rep_scene_number, status)
-  VALUES (?, ?, ?, ?, '${REVIEW_STATUS.SKIPPED}')
+  VALUES (?, ?, ?, ?, '${REVIEW_STATUS.PENDING}')
   ON CONFLICT(episode_id, spatial_group) DO UPDATE SET
     rep_scene_id = excluded.rep_scene_id,
     rep_scene_number = excluded.rep_scene_number,
-    status = '${REVIEW_STATUS.SKIPPED}',
+    status = '${REVIEW_STATUS.PENDING}',
     baseline_image_url = '',
     updated_at = CURRENT_TIMESTAMP`
 
@@ -229,6 +229,9 @@ export function createSpatialGroupReview(deps) {
         baselineImageUrl = repImg
         baselineReused = true
       }
+      // 单场景组恒显示「跳过」（自动跳过，不落库为 skipped——见 SYNC_SOLO_SQL 注释）：
+      // 组变大后存储状态 pending 会自然回到待确认，而用户显式跳过的多场景组不会被重置。
+      if (Number(g.member_count) <= 1) status = REVIEW_STATUS.SKIPPED
       if (status === REVIEW_STATUS.CONFIRMED || status === REVIEW_STATUS.SKIPPED) done++
 
       const landmarkSet = new Set()
@@ -310,11 +313,23 @@ export function createSpatialGroupReview(deps) {
     await syncSpatialGroupReview(episodeId)
 
     if (action === REVIEW_ACTION.CONFIRM) {
-      // 支持从任意成员场景的图设为基准（传 sceneId）；不传则用代表场景
+      // 支持从任意成员场景的图设为基准（传 sceneId）；不传则用代表场景。
+      // 传了 sceneId 必须校验它此刻仍属于本组（scene_analysis.spatial_group = group）：
+      // 页面加载后若发生过重析/重新分组，旧 sceneId 可能已归别组——不校验会把别的空间图
+      // 设成本组基准并注入整组场景出图。
       const sceneIdNum = Number(sceneId) || 0
-      const src = sceneIdNum
-        ? queryOne('SELECT id, scene_number, title, image_url FROM scenes WHERE id = ? AND episode_id = ?', [sceneIdNum, episodeId])
-        : queryOne(REP_SQL, [episodeId, group])
+      let src = null
+      if (sceneIdNum) {
+        src = queryOne(
+          `SELECT s.id, s.scene_number, s.title, s.image_url
+             FROM scenes s JOIN scene_analysis sa ON sa.scene_id = s.id AND sa.episode_id = s.episode_id
+            WHERE s.id = ? AND s.episode_id = ? AND sa.spatial_group = ?`,
+          [sceneIdNum, episodeId, group]
+        )
+        if (!src) throw HttpError(409, 'scene_not_in_group')
+      } else {
+        src = queryOne(REP_SQL, [episodeId, group])
+      }
       const img = bareUrl(src?.image_url)
       if (!img) throw HttpError(409, 'no_baseline_image')
       const anchorSceneId = src?.scene_id || src?.id || 0

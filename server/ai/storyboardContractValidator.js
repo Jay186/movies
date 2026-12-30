@@ -18,7 +18,7 @@ import { ruleIdForCode } from './ruleRegistry.js'
 import { isHardCutTransition, isContinuityTransition, parseTransition, TECHNIQUE_EXECUTION_WORDS, hasExplicitTailHold } from './postHooks.js'
 import { finalFrameHasUndeclaredChinese } from './shotEnglish.js'
 import { dialogueTimingIssues, dialogueTailHoldSeconds } from './dialogueTiming.js'
-import { applyShotTimingPlan, shotTimingEvaluation } from './shotTimingPlan.js'
+import { applyShotTimingPlan, shotTimingEvaluation, reactionPacingIssues } from './shotTimingPlan.js'
 import { ACTION_LIMB_VERBS, ACTION_TRAVEL_VERBS } from './storyboardRules.js'
 import { quantGuardrailWarnings, SEAM_TRANSITION_WORDS } from './quantGuardrails.js'
 // 演出层级判据：主镜/辅助镜由 shotRole 判定（只认角色标记，不再依赖情绪锚点签名表）。
@@ -372,7 +372,7 @@ export function spaceEvidenceConstrained(evidence) {
   })
 }
 
-function validateSpace(shot, errors) {
+function validateSpace(shot, errors, warnings) {
   const type = textOf(shot, 'spaceType', 'space_type')
   const evidence = textOf(shot, 'spaceEvidence', 'space_evidence')
   if (!type || !evidence) {
@@ -386,7 +386,9 @@ function validateSpace(shot, errors) {
   // 受限判定：与 auto-fix 弱证据覆盖共用 spaceEvidenceConstrained（B2 同源，词表/豁免单一事实源）。
   const constrained = spaceEvidenceConstrained(evidence)
   if (type === 'O1' && constrained) pushIssue(errors, 'SPACE_EVIDENCE_CONTRADICTION', 'O1 不能搭配显示夹持、遮挡或半封闭的证据', shot)
-  if (type === 'O2' && !constrained) pushIssue(errors, 'SPACE_EVIDENCE_WEAK', 'O2 必须在 spaceEvidence 中说明夹持、遮挡或通行受限事实', shot)
+  // 词表同义表达误报面实测高（2026-12-27 ep55 3/3 误报：「受墙体限制/局促/狭小」未命中词表）：
+  // 按 R 系先例降为 warn 只提示，不进 contract_issues_json.errors 硬拦出片；空间强证据继承修复仍可用。
+  if (type === 'O2' && !constrained) pushIssue(warnings, 'SPACE_EVIDENCE_WEAK', 'O2 建议在 spaceEvidence 中说明夹持、遮挡或通行受限事实（当前证据未命中参考词表，可人工判断或一键修复）', shot)
   if (type.startsWith('S') && /(露天|河滩|山崖|森林|街道|户外|室外)/i.test(evidence)) {
     pushIssue(errors, 'SPACE_INDOOR_OUTDOOR_CONTRADICTION', `${type} 的证据描述为室外空间`, shot)
   }
@@ -702,21 +704,38 @@ function worldStateEntries(...texts) {
 // 「画面之外/画外」两个变体保留为历史写法兼容（超集方向安全，只影响豁免面）。
 const OFF_FRAME_MARK_RE = new RegExp(`(${[...OFFSCREEN_STATE_MARKERS_CN, '画面之外', '画外'].join('|')})`)
 
-// 台词说话人校验（2026-10-11）：
+// 局部入画（partial）的 parts 中，能看到嘴/下半张脸的部位词（如 face/mouth/lip/cheek/side_profile）。
+// offscreen=true 的真实语义是「这句发声时嘴不在画面里、不对口型」，不是「这个人不能出现在画面里」
+// （契约见 shotSemantics.js characterPresenceOutputRule；出片 compileShot 按 presence 决定可见性、
+// 按 offscreen 决定是否加 off-screen 与闭嘴保护，两者本就支持「手部特写 + 画外说话」共存）。
+const MOUTH_VISIBLE_PART_RE = /(face|mouth|lip|chin|jaw|cheek|profile|muzzle|visage)/i
+
+// 台词说话人校验（2026-10-11；2026-12-28 按 presence 契约收口 offscreen 判据）：
 // ① 说话人缺失 → 出片只能落开放指代 the character，模型自由指派一个角色来念（比丢音色更糟）；
-// ② offscreen=true 却与 world_state 的画面主体登记冲突 → 标错比不标更坏：
-//    出片同时收到「走画外音句式」与「把它画进画面」两条互斥指令。
-// ★ 这里只用 world_state 做【矛盾检测】，绝不反向推断 offscreen——world_state 记的是
-//   0.00s 与末帧两个时刻、不是整镜，且「依附于」不等于不在画面（骑在熊背上时整个入画）。
+// ② offscreen=true 只在「说话人的嘴/面部被声明在画面内」时才冲突：
+//    · presence.mode === 'offscreen'：整镜无可见片段，画外发声正确，world_state 里残留的站位条目不算冲突；
+//    · presence.mode === 'partial' 且 parts 不含嘴/面部：只露手/肩/袖口/后脑勺等，嘴在画外，不冲突；
+//    · presence.mode === 'partial' 且 parts 含嘴/面部：结构化已声明面部入画却标画外发声，报冲突；
+//    · 其余（mode='full' 或未显式登记 presence 的存量镜）：回退原 world_state 主体条目判据。
+// ★ world_state 记的是场面接力状态（completeCarriedState 会补调度卡站位），不等同镜头拍到谁，
+//   因此有明确非面部 partial / offscreen 结构化声明时不再拿 world_state 条目反推画面主体。
 function validateDialogueSpeakers(shot, dialogue, label, errors, warnings) {
   if (!Array.isArray(dialogue) || !dialogue.length) return
   const declared = new Set(nameArray(valueOf(shot, 'characters')))
-  const entries = worldStateEntries(
-    textOf(shot, 'worldStateIn', 'world_state_in'),
-    textOf(shot, 'worldStateOut', 'world_state_out'),
-  )
+  const presenceRaw = valueOf(shot, 'characterPresence', 'character_presence_json')
+  const presenceList = parseSemanticArray(presenceRaw).entries
+  const presenceByName = new Map()
+  for (const item of presenceList) {
+    const name = String(item?.name || '').trim()
+    if (name && !presenceByName.has(name)) presenceByName.set(name, item)
+  }
+  const inText = textOf(shot, 'worldStateIn', 'world_state_in')
+  const outText = textOf(shot, 'worldStateOut', 'world_state_out')
+  const inEntries = worldStateEntries(inText).map((e) => ({ ...e, field: 'worldStateIn' }))
+  const outEntries = worldStateEntries(outText).map((e) => ({ ...e, field: 'worldStateOut' }))
   for (const line of dialogue) {
     const who = String(valueOf(line, 'character') ?? '').trim()
+    const lineText = String(valueOf(line, 'text', 'line', 'content') ?? '').trim()
     if (!who) {
       pushIssue(warnings, 'DIALOGUE_SPEAKER_MISSING',
         `镜 ${label} 有台词未写说话人：出片只能落开放指代（the character），模型会自己指派一个角色来念`, shot)
@@ -729,12 +748,38 @@ function validateDialogueSpeakers(shot, dialogue, label, errors, warnings) {
     }
     const offscreen = line?.offscreen === true || line?.offScreen === true || line?.offscreen === 1
     if (!offscreen) continue
-    const visible = entries.filter((e) => e.name === who && !OFF_FRAME_MARK_RE.test(e.state))
+    const pres = presenceByName.get(who)
+    if (pres?.mode === 'offscreen') continue
+    if (pres?.mode === 'partial') {
+      const parts = (Array.isArray(pres.parts) ? pres.parts : []).map((p) => String(p || '').trim()).filter(Boolean)
+      // parts 非空才按局部部位判；parts 为空属非法 partial（另有 CHARACTER_PRESENCE_INVALID 报错），不豁免，继续走下方 world_state 兜底
+      if (parts.length) {
+        if (!parts.some((p) => MOUTH_VISIBLE_PART_RE.test(p))) continue
+        pushIssue(errors, 'DIALOGUE_OFFSCREEN_CONFLICT',
+          `镜 ${label} 的说话人「${who}」台词标了画外发声（offscreen=true，嘴不在画面里），但在场形态登记了面部/侧脸部位入画（${parts.join('、')}）——`
+          + `若说话部位在画面里可见，画外标记会让模型按画外音处理并压住嘴部动作，请确认这句到底算不算画外`,
+          shot, { assetName: who, lineText, conflictKind: 'partial_face', conflictParts: parts })
+        continue
+      }
+    }
+    const conflictIn = inEntries.filter((e) => e.name === who && !OFF_FRAME_MARK_RE.test(e.state))
+    const conflictOut = outEntries.filter((e) => e.name === who && !OFF_FRAME_MARK_RE.test(e.state))
+    const visible = [...conflictIn, ...conflictOut]
     if (visible.length) {
+      // message 不内嵌状态原文、避开「站位/朝向/位置/开场状态」等词：前端 isPositionIssueItem 按 message 归类，
+      // 命中会把本问题的红点拐进「位置检查」弹窗（原文由 conflictSources 带给 guide 展示）。
       pushIssue(errors, 'DIALOGUE_OFFSCREEN_CONFLICT',
-        `镜 ${label} 的说话人「${who}」标记 offscreen=true，但 worldStateIn/Out 把它记成了画面主体（${visible.map((e) => e.state).join('；')}）——`
-        + `两者互斥，出片会同时收到「走画外音句式」与「把它画进画面」两条指令。请确认该说话人本镜到底在不在画面内`,
-        shot, { assetName: who })
+        `镜 ${label} 的说话人「${who}」台词标了画外发声（offscreen=true，嘴不在画面里），但${conflictIn.length ? '开头状态' : ''}${conflictIn.length && conflictOut.length ? '和' : ''}${conflictOut.length ? '结尾状态' : ''}`
+        + `条目没注明在画面外，两处对不上，请确认这句到底是画内说还是画外说`,
+        shot, {
+          assetName: who,
+          lineText,
+          conflictKind: 'world_state',
+          conflictSources: [
+            ...(conflictIn.length ? [{ field: 'worldStateIn', entries: conflictIn.map((e) => e.state) }] : []),
+            ...(conflictOut.length ? [{ field: 'worldStateOut', entries: conflictOut.map((e) => e.state) }] : []),
+          ],
+        })
     }
   }
 }
@@ -951,8 +996,9 @@ const timingShotKey = (shot) => shot.id != null ? `i${shot.id}` : `n${shot.scene
 //  读的是镜级英文列，随英文列体系一并删除——出片英文在编译期现场翻译并过同款守恒检查，
 //  保真问题改由翻译链路出口闸承担。）
 
-function validateActionTiming(shot, errors) {
+function validateActionTiming(shot, errors, warnings) {
   try { applyShotTimingPlan(shot) } catch (e) { pushIssue(errors, e.code || 'TIMING_PLAN_INVALID', e.message, shot) }
+  for (const issue of reactionPacingIssues(shot)) pushIssue(warnings, issue.code, issue.message, shot)
   const label = shot.shotNumber || shot.shot_number || shot.id || ''
   const duration = numberOf(valueOf(shot, 'duration'))
   // ── R9 拍点时刻越界（2026-10-12，集29 第3场实证）──────────────────────
@@ -985,14 +1031,22 @@ function validatePresenceAndState(shot, knownCharacters, errors, warnings) {
   const registered = new Set(presence.entries.map((entry) => entry?.name))
   // CHARACTER_PRESENCE_MISSING（逐角色「未登记在场形态」warn）已于 2026-11-22 随在场形态退役删除：
   // 创作层不再产出 characterPresence，该告警在新契约下每镜必报且永远无法满足。
-  for (const [camel, snake] of [['worldStateIn', 'world_state_in'], ['worldStateOut', 'world_state_out']]) {
-    const text = textOf(shot, camel, snake)
-    // 只查「@角色：状态」的主体；朝向、接触对象中的 @引用不证明对方入画。
-    const visible = stateSubjects(filterOffscreenStateEntries(text)).filter((name) => !knownCharacters?.size || knownCharacters.has(name))
-    const unmounted = [...new Set(visible.filter((name) => !declared.has(name)))]
-    if (unmounted.length) pushIssue(errors, 'CONTINUITY_CHARACTER_DROPPED', `${camel} 明确可见的角色 ${unmounted.join('、')} 未挂载到本镜 characters；如当前不入画，请在对应状态条目标明画面外`, shot)
-    const conflict = visible.filter((name) => visibility.offscreenNames.includes(name) && registered.has(name))
-    if (conflict.length) pushIssue(errors, 'CHARACTER_PRESENCE_STATE_CONFLICT', `${camel} 的可见状态与角色 ${[...new Set(conflict)].join('、')} 整镜画外声明冲突`, shot)
+  // 按 AGENTS「存量结构镜」口径收口：CONTINUITY_CHARACTER_DROPPED / CHARACTER_PRESENCE_STATE_CONFLICT
+  // 只对带合法 final 状态结构的存量镜生效（finalState / finalStateJson / final_state_json 三别名同源，
+  // 与本文件其它存量判据统一走 stateValue）。新契约文本镜既可能带 characterPresence 局部选择器
+  // （如只露 hand），worldStateIn 又是 completeCarriedState 继承的场面状态（含未入画角色），拿它硬卡
+  // characters 会把正常特写/局部镜误判为角色丢失并拦 422（2026-12-27 真实生成实证）。
+  const legacyFinal = parseStateArray(stateValue(shot, 'final'))
+  if (legacyFinal.status === 'valid' && legacyFinal.entries.length) {
+    for (const [camel, snake] of [['worldStateIn', 'world_state_in'], ['worldStateOut', 'world_state_out']]) {
+      const text = textOf(shot, camel, snake)
+      // 只查「@角色：状态」的主体；朝向、接触对象中的 @引用不证明对方入画。
+      const visible = stateSubjects(filterOffscreenStateEntries(text)).filter((name) => !knownCharacters?.size || knownCharacters.has(name))
+      const unmounted = [...new Set(visible.filter((name) => !declared.has(name)))]
+      if (unmounted.length) pushIssue(errors, 'CONTINUITY_CHARACTER_DROPPED', `${camel} 明确可见的角色 ${unmounted.join('、')} 未挂载到本镜 characters；如当前不入画，请在对应状态条目标明画面外`, shot)
+      const conflict = visible.filter((name) => visibility.offscreenNames.includes(name) && registered.has(name))
+      if (conflict.length) pushIssue(errors, 'CHARACTER_PRESENCE_STATE_CONFLICT', `${camel} 的可见状态与角色 ${[...new Set(conflict)].join('、')} 整镜画外声明冲突`, shot)
+    }
   }
 }
 
@@ -1040,7 +1094,9 @@ function validateShot(shot, index, previousEnd, names, errors, warnings, context
     pushIssue(errors, 'TIMELINE_INVALID', `镜 ${label} 的 startTime/endTime 必须与 duration 一致`, shot)
   }
   if (index === 0 && start !== 0) pushIssue(errors, 'TIMELINE_NOT_ZERO', '首镜 startTime 必须为 0', shot)
-  if (index > 0 && Number.isFinite(start) && Number.isFinite(previousEnd) && start !== previousEnd) {
+  // 毫秒容差与上一行 TIMELINE_INVALID（0.001s）对齐：库内时间精度为毫秒，小数秒累加/顺延
+  // 会产生 1e-14 级浮点表示尾差，不能当断档报给用户；≥1ms 的真实断档/重叠仍照常报错。
+  if (index > 0 && Number.isFinite(start) && Number.isFinite(previousEnd) && Math.abs(start - previousEnd) > 0.001) {
     pushIssue(errors, 'TIMELINE_GAP_OR_OVERLAP', `镜 ${label} 未与上一镜连续衔接（应从 ${previousEnd}s 开始）`, shot)
   }
 
@@ -1081,7 +1137,7 @@ function validateShot(shot, index, previousEnd, names, errors, warnings, context
     }
   }
   if (textOf(shot, 'nonDiegeticMusic', 'non_diegetic_music')) pushIssue(errors, 'NON_DIEGETIC_MUSIC_FORBIDDEN', 'nonDiegeticMusic 必须为空字符串', shot)
-  validateSpace(shot, errors)
+  validateSpace(shot, errors, warnings)
   validateAssets(shot, names, errors, warnings, context)
   validateCharacterCoverage(shot, errors, context)
   validateCharacterFieldConsistency(shot, warnings, context)
@@ -1219,7 +1275,7 @@ function validateShot(shot, index, previousEnd, names, errors, warnings, context
   // 浮点容差：start/end 是毫秒取整后的绝对时间，end-start 常比 duration 大 1e-15（如 23.85-22.65=1.2000000000000028），
   // 不加容差会把「时间轴正好等于 duration」的镜误报成 DURATION_MISMATCH（ep55 实测 32/69 镜全是这种假阳性）。
   if (duration && Number.isFinite(start) && Number.isFinite(end) && end - start > duration + 0.001) pushIssue(warnings, 'DURATION_MISMATCH', '时间轴长度大于 duration', shot)
-  validateActionTiming(shot, errors)
+  validateActionTiming(shot, errors, warnings)
 }
 function appendDurationBudgetIssues(document, context, errors, warnings) {
   if (context.normalizationScope === 'shot' || context.singleShot) return
@@ -1289,12 +1345,18 @@ export function validateStoryboardDocument(document = {}, context = {}) {
   const segLastShotKeys = new Set()
   for (const [sceneIndex, scene] of (document?.scenes || []).entries()) {
     if (!scene || !Array.isArray(scene.shots)) continue
+    const segmentList = Array.isArray(scene.segments) ? scene.segments : []
     const segmentOf = new Map()
-    for (const [segmentIndex, segment] of (scene.segments || []).entries()) for (const s of segment.shots || []) {
+    for (const [segmentIndex, segment] of segmentList.entries()) for (const s of segment.shots || []) {
       segmentOf.set(s.id != null ? `i${s.id}` : `n${s.shotNumber || s.shot_number}`, segmentIndex)
+    }
+    const segmentNumberById = new Map()
+    for (const [segmentIndex, segment] of segmentList.entries()) {
+      if (segment?.id != null) segmentNumberById.set(String(segment.id), segment.segmentNumber ?? segment.segment_number ?? segmentIndex + 1)
     }
     for (const [shotIndex, raw] of scene.shots.entries()) {
       const shot = raw && { ...raw, sceneNumber: scene.sceneNumber ?? scene.scene_number ?? sceneIndex + 1,
+        segmentNumber: raw.segmentNumber ?? raw.segment_number ?? null,
         shotNumber: raw.shotNumber ?? raw.shot_number ?? `${sceneIndex + 1}-${shotIndex + 1}` }
       if (!shot || typeof shot !== 'object' || Array.isArray(shot)) continue
       const segId = shot.segmentId ?? shot.segment_id ?? null
@@ -1302,7 +1364,13 @@ export function validateStoryboardDocument(document = {}, context = {}) {
       const segmentIndex = segmentOf.get(shot.id != null ? `i${shot.id}` : `n${shot.shotNumber}`)
       const key = segId != null ? `g${segId}` : segmentIndex != null ? `s${sceneIndex}g${segmentIndex}` : shotKey
       let g = segGroups.get(key)
-      if (!g) { g = { cuts: 0, sum: 0, shotNumbers: [], firstShot: shot, lastId: null, lastKey: null, lastStart: -Infinity, shots: [] }; segGroups.set(key, g) }
+      if (!g) {
+        const segMeta = segmentIndex != null ? segmentList[segmentIndex] : null
+        const segmentNumber = (segId != null ? segmentNumberById.get(String(segId)) : null)
+          ?? segMeta?.segmentNumber ?? segMeta?.segment_number ?? shot.segmentNumber ?? (segmentIndex != null ? segmentIndex + 1 : null)
+        g = { cuts: 0, sum: 0, shotNumbers: [], firstShot: shot, sceneNumber: shot.sceneNumber, segmentNumber, lastId: null, lastKey: null, lastStart: -Infinity, shots: [] }
+        segGroups.set(key, g)
+      }
       g.shots.push(shot)
       const st = numberOf(valueOf(shot, 'startTime', 'start_time'))
       if (Number.isFinite(st) && st >= g.lastStart) { g.lastStart = st; g.lastId = shot.id; g.lastKey = shotKey }
@@ -1325,8 +1393,9 @@ export function validateStoryboardDocument(document = {}, context = {}) {
   // 单切段的同一数字已在镜级报 DURATION_INVALID，此处只查多切段避免双重报。
   for (const g of segGroups.values()) {
     if (context.normalizationScope !== 'shot' && g.cuts > 1 && (g.sum < H3_MIN_DURATION - 0.001 || g.sum > H3_MAX_DURATION + 0.001)) {
+      const label = g.segmentNumber != null ? `分镜 ${g.sceneNumber}-${g.segmentNumber}` : `分镜（镜头 ${g.shotNumbers.join('、')}）`
       pushIssue(errors, 'SEGMENT_DURATION_INVALID',
-        `段（${g.shotNumbers.join('、')}）总时长 ${Math.round(g.sum * 1000) / 1000}s 超出段边界 ${H3_MIN_DURATION}-${H3_MAX_DURATION}s（段=一次 H3 生成，${g.cuts} 个切点的总长必须落在边界内）`,
+        `${label} 总时长 ${Math.round(g.sum * 1000) / 1000}s 超出单次生成时长范围 ${H3_MIN_DURATION}-${H3_MAX_DURATION}s（一个分镜一次生成，含镜头 ${g.shotNumbers.join('、')}，总长必须在范围内）`,
         g.firstShot)
     }
   }
@@ -1350,23 +1419,25 @@ export function validateStoryboardDocument(document = {}, context = {}) {
 // 段时长口径与 config.storyboard.durationMin/Max 同源（段语义，不再是镜语义）。
 function validateSegments(scene, sceneIndex, errors) {
   if (!Array.isArray(scene?.segments) || !scene.segments.length) return
+  const sceneNo = scene.sceneNumber ?? scene.scene_number ?? sceneIndex + 1
   for (const [segIndex, seg] of scene.segments.entries()) {
     if (!seg || typeof seg !== 'object' || Array.isArray(seg)) {
-      errors.push({ code: 'SEGMENT_INVALID', message: `第 ${sceneIndex + 1} 场第 ${segIndex + 1} 段不是对象` })
+      errors.push({ code: 'SEGMENT_INVALID', message: `分镜 ${sceneNo}-${segIndex + 1} 的数据格式错误（不是对象）` })
       continue
     }
-    const label = `第 ${sceneIndex + 1} 场第 ${segIndex + 1} 段`
+    const segNo = seg.segmentNumber ?? seg.segment_number ?? segIndex + 1
+    const label = `分镜 ${sceneNo}-${segNo}`
     const shots = Array.isArray(seg.shots) ? seg.shots : []
     if (!shots.length) {
-      errors.push({ code: 'SEGMENT_EMPTY', message: `${label}没有镜头——空段无法出片，请删除或补镜` })
+      errors.push({ code: 'SEGMENT_EMPTY', message: `${label} 没有镜头，无法出片，请补镜或删除该分镜` })
     }
     const declared = numberOf(valueOf(seg, 'duration'))
     if (Number.isFinite(declared) && (declared < H3_MIN_DURATION - 0.001 || declared > H3_MAX_DURATION + 0.001)) {
-      errors.push({ code: 'SEGMENT_DURATION_INVALID', message: `${label}时长 ${declared}s 超出段边界 ${H3_MIN_DURATION}-${H3_MAX_DURATION}s（段=一次 H3 生成）` })
+      errors.push({ code: 'SEGMENT_DURATION_INVALID', message: `${label} 时长 ${declared}s 超出单次生成时长范围 ${H3_MIN_DURATION}-${H3_MAX_DURATION}s（一个分镜一次生成）` })
     }
     const sum = shots.reduce((acc, s) => acc + (numberOf(valueOf(s, 'duration')) || 0), 0)
     if (Number.isFinite(declared) && shots.length && Math.abs(declared - sum) > 0.001) {
-      errors.push({ code: 'SEGMENT_DURATION_MISMATCH', message: `${label}声明时长 ${declared}s ≠ 段内镜时长之和 ${sum}s` })
+      errors.push({ code: 'SEGMENT_DURATION_MISMATCH', message: `${label} 声明时长 ${declared}s ≠ 分镜内镜头时长之和 ${sum}s` })
     }
   }
 }
@@ -1433,7 +1504,7 @@ export function validateStoryboardImport(document = {}, context = {}) {
       if (dialogueResult.error) {
         pushIssue(errors, 'DIALOGUE_JSON_INVALID', `第 ${sceneIndex + 1} 场第 ${shotIndex + 1} 镜台词无法解析（${dialogueResult.error}），出片会静默丢失，请在分镜编辑器里重存该镜台词`, shot)
       }
-      validateActionTiming(shot, errors)
+      validateActionTiming(shot, errors, warnings)
       const segmentKey = shot.segmentId ?? shot.segment_id ?? segmentIndexByShot.get(timingShotKey(shot)) ?? `shot-${shotIndex}`
       const tailHold = lastShotBySegment.get(segmentKey) === shot ? dialogueTailHoldSeconds(shot) : 0
       for (const issue of dialogueTimingIssues(shot, { tailHold })) {
@@ -1783,6 +1854,11 @@ export function validateStoryboardPerformance(document = {}, context = {}) {
       const wso = perfField(s, 'worldStateOut', 'world_state_out')
       const action = perfField(s, 'actionNote', 'action_note')
       const duration = Number(perfField(s, 'duration')) || 0
+      // 单镜重生成/计划纠偏只跑 Performance（不跑 Document），这里补反应预算提示，避免单镜路径漏报；
+      // 全集扫描会由 Document 路径统一上报，Performance 只在 singleShot 兜底，避免重复两条。
+      if (context?.singleShot) {
+        for (const issue of reactionPacingIssues(s)) pushIssue(warnings, issue.code, issue.message, s)
+      }
       const cameraAngle = perfField(s, 'cameraAngle', 'camera_angle')
       const shotType = perfField(s, 'shotType', 'shot_type')
       // 进镜态提前取出：入场矛盾判据要用（原在 STATUS_LINE_FROZEN 段内声明）。
@@ -1890,8 +1966,10 @@ export function validateStoryboardPerformance(document = {}, context = {}) {
           } else if (!actionSubjectHit(action, receiver)
             && !/(两人|俩人|二人|两兽|他们|她们|它们|全员)/.test(action)) {
             // 群体动作可能已覆盖接收者，但无法机械确认，交给既有 R3 群指提示，不报硬错。
-            pushIssue(errors, 'GOAL_REACTION_NOT_ACTED',
-              `表演行反应段要求「${reactionSeg}」，但 actionNote 没有以「${receiver}」为主语的动作拍点——goal 只是表演设计，没落成时间轴的动作不会被演出来。请补一拍该角色的可见反应；即使设计为“没有反应”，也要写保持不动/停顿/继续注视等可执行状态`, s)
+            // 主语分句前缀匹配对自然中文状语（如「蹲在前景的X」「与此同时…」）有误报（2026-12-27 ep55 4/4 误报）：
+            // 降为 warn 只提示不拦出片、不触发重抽重试；计划层 reactionReceiverOf 结构化 subjects 约束不受影响。
+            pushIssue(warnings, 'GOAL_REACTION_NOT_ACTED',
+              `表演行反应段要求「${reactionSeg}」，但机检未在 actionNote 子句开头匹配到以「${receiver}」为主语的动作拍点（若已带位置/时间状语写出反应可忽略）。请核对是否已补该角色的可见反应；即使设计为“没有反应”，也要写保持不动/停顿/继续注视等可执行状态`, s)
           }
         }
       } else if (chars.length === 1 && !goalZh) {

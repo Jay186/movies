@@ -3,6 +3,8 @@ const BASE = '/api'
 const DEFAULT_TIMEOUT_MS = 60000
 const LLM_TIMEOUT_MS = 480000
 const LLM_LONG_TIMEOUT_MS = 1500000
+// 整集分镜串行逐镜生成实测 4 场可达 29.4 分钟，25 分钟会让前端先超时放弃、后端结果无人接收。
+const STORYBOARD_TIMEOUT_MS = 3000000
 const POLL_TIMEOUT_MS = 5000
 const QUERY_TIMEOUT_MS = 120000
 const MEDIA_TIMEOUT_MS = 600000
@@ -160,13 +162,22 @@ export const api = {
   // 分镜工作台生成历史列表（全量稳定倒序 + 服务端失败分类，零 LLM）
   getStoryboardVideoJobs: (episodeId) =>
     request(`/episodes/${encodeURIComponent(episodeId)}/storyboard-video-jobs`, { timeout: QUERY_TIMEOUT_MS }),
+  // 单次出片任务的当次英文稿/中文简报归档（纯 DB 只读，零 LLM）
+  getVideoJobPrompt: (episodeId, jobId) =>
+    request(`/episodes/${encodeURIComponent(episodeId)}/video-jobs/${encodeURIComponent(jobId)}/prompt`, { timeout: QUERY_TIMEOUT_MS }),
+  // 删除一条出片历史版本（只删这一版，当前采用版不可删）
+  deleteVideoJobVersion: (episodeId, jobId) =>
+    request(`/episodes/${encodeURIComponent(episodeId)}/video-jobs/${encodeURIComponent(jobId)}`, { method: 'DELETE' }),
+  // 指定分镜（段）当前库内稿子的中文简报（纯 CPU buildIrBrief，零 LLM）
+  getSegmentPromptBrief: (episodeId, segmentId, engine = '') =>
+    request(`/episodes/${encodeURIComponent(episodeId)}/segments/${encodeURIComponent(segmentId)}/prompt-brief${engine ? `?engine=${encodeURIComponent(engine)}` : ''}`, { timeout: QUERY_TIMEOUT_MS }),
 
   generateScript: (data) => request('/generate/script', { method: 'POST', body: data, timeout: LLM_TIMEOUT_MS }),
   ipRoute: (data) => request('/generate/ip-route', { method: 'POST', body: data, timeout: LLM_TIMEOUT_MS }),
   rewriteScript: (data) => request('/generate/script-rewrite', { method: 'POST', body: data, timeout: LLM_TIMEOUT_MS }),
   generateAssets: (data) => request('/generate/assets', { method: 'POST', body: data, timeout: LLM_LONG_TIMEOUT_MS }),
   generateStoryboard: (data, options = {}) => request('/generate/storyboard', {
-    method: 'POST', body: data, timeout: LLM_LONG_TIMEOUT_MS, signal: options.signal,
+    method: 'POST', body: data, timeout: STORYBOARD_TIMEOUT_MS, signal: options.signal,
   }),
   getStoryboardProgress: (episodeId) =>
     request(`/generate/storyboard-progress?episodeId=${encodeURIComponent(episodeId)}`, { timeout: POLL_TIMEOUT_MS }),
@@ -192,8 +203,13 @@ export const api = {
   // U3：取消在途出片任务（queued 直接作废；running 标记取消，回写守卫会拦住已取消任务的成片落库）
   cancelVideoJob: (jobId) =>
     request(`/generate/video-jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST', body: {} }),
+  // 批量取消本集出片任务（includeRunning=false 只取消排队中；true 连执行中一起取消）
+  cancelVideoJobsBatch: (episodeId, includeRunning = false) =>
+    request('/generate/video-jobs/cancel-batch', { method: 'POST', body: { episodeId, includeRunning } }),
   getCompositions: (episodeId) =>
     request(`/generate/video/compositions?episodeId=${encodeURIComponent(episodeId)}`, { timeout: QUERY_TIMEOUT_MS }),
+  deleteComposition: (id) =>
+    request(`/generate/video/compositions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   composeVideo: (data) => request('/generate/video/compose', { method: 'POST', body: data, timeout: MEDIA_TIMEOUT_MS }),
   getBgmList: () => request('/generate/bgm-list'),
   // BGM Cue Sheet（按段落铺音乐）：全量覆盖写
@@ -211,7 +227,6 @@ export const api = {
   deleteShotsVideo: (episodeId, shotIds) =>
     request(`/episodes/${episodeId}/shots/video-delete`, { method: 'POST', body: { shotIds } }),
   generateAssetImage: (data, options = {}) => request('/generate/asset-image', { method: 'POST', body: data, timeout: MEDIA_TIMEOUT_MS, signal: options.signal }),
-  generateSceneNinegrid: (data) => request('/generate/scene-ninegrid', { method: 'POST', body: data, timeout: MEDIA_TIMEOUT_MS }),
   getAssetLedger: (episodeId) => request(`/episodes/${episodeId}/asset-ledger`, { timeout: QUERY_TIMEOUT_MS }),
   assetHistory: (type, id) => request(`/generate/asset-history?type=${encodeURIComponent(type)}&id=${encodeURIComponent(id)}`, { timeout: QUERY_TIMEOUT_MS }),
   getSceneSpatialGroups: (episodeId) =>
@@ -344,4 +359,11 @@ export const api = {
   // 一键修复：时间轴重排 + 接力刷新，返回已修复清单与需人工处理项（人话提示）
   autoFixStoryboard: (episodeId) =>
     request(`/episodes/${episodeId}/storyboard/auto-fix`, { method: 'POST' }),
+  // 开拍前小助手：批次快照（改前存底，连带被顺延镜头一起存）+ 白名单自动修 + 按行精确撤回
+  createAssistSnapshot: (episodeId) =>
+    request(`/episodes/${episodeId}/storyboard/assist-snapshot`, { method: 'POST' }),
+  runAssistAutoFix: (episodeId, autoKey) =>
+    request(`/episodes/${episodeId}/storyboard/assist-auto-fix`, { method: 'POST', body: { autoKey } }),
+  undoAssistSnapshot: (episodeId, token) =>
+    request(`/episodes/${episodeId}/storyboard/assist-undo`, { method: 'POST', body: { token } }),
 }

@@ -129,11 +129,7 @@ function referenceSection({ refs, audioRefs, ctx }) {
       lines.push(`参考图${n}是角色「${cleanText(r.label)}」${desc ? `（${desc}）` : ''}`)
     } else if (r.kind === 'scene') {
       const desc = refDescZh(r, ctx)
-      if (r.slotRole === 'scene-grid') {
-        lines.push(`参考图${n}是场景「${cleanText(r.label)}」的多机位九宫格（只借空间、陈设与色调，不照搬构图）`)
-      } else {
-        lines.push(`参考图${n}是场景「${cleanText(r.label)}」${desc ? `（${desc}）` : ''}`)
-      }
+      lines.push(`参考图${n}是场景「${cleanText(r.label)}」${desc ? `（${desc}）` : ''}`)
     } else if (r.kind === 'prop') {
       const desc = refDescZh(r, ctx)
       lines.push(`参考图${n}是道具「${cleanText(r.label)}」${desc ? `（${desc}）` : ''}`)
@@ -157,13 +153,24 @@ function referenceSection({ refs, audioRefs, ctx }) {
 //   禁额外人声 ← dialogue 行数（结构化数据，非文本反推）
 //   无文字水印 ← 平台不变式（config.video.h3GlobalNegative 开关控制，与 builtin 全局负面块同源）
 //   画风禁项 ← ctx.styleBansFilmLook（画风预设结构化禁项判定）
-function constraintSection({ shots, ctx, hasDialogue }) {
+function constraintSection({ shots, ctx, hasDialogue, segment = null }) {
   const lines = []
   // 状态锁：开场状态（段首镜/首镜 world_state_in）+ 每镜末帧（final_frame 中文一句话：
   // 位置+姿态+朝向+持物+光位——覆盖物/姿态约束随末帧文本自然进入，不另行发明）
   const first = shots[0]
-  const openState = cleanText(first?.world_state_in ?? first?.worldStateIn)
-  if (openState) lines.push(`本段开场画面状态：${openState}（开场即该状态，不做额外交代）`)
+  const isSubRun = segment?.clipIsSubRun === true
+  // 实拍子串开场态优先取首镜 description（创作契约保证是「本镜第一帧正在进行的画面」）：
+  // world_state_in 按契约由「上一镜末帧 + 本镜起始态」拼成，混有本地字卡/静帧片段的人物与道具，
+  // 子串模型拿到会照着画（段 591 珠帘混进特写）。非子串路径逐字保持原口径。
+  const openState = isSubRun
+    ? (cleanText(first?.description) || cleanText(first?.world_state_in ?? first?.worldStateIn))
+    : cleanText(first?.world_state_in ?? first?.worldStateIn)
+  if (openState) {
+    const subRunNote = isSubRun
+      ? '本片段紧接平台本地合成的字卡/静帧之后独立起镜，开场即上述本片段首镜自身画面，不要复现本地片段或上一镜的构图与主体，空间坐标系与绝对方位仍服从【导演调度卡】'
+      : ''
+    lines.push(`本段开场画面状态：${openState}（开场即该状态，不做额外交代${subRunNote ? `；${subRunNote}` : ''}）`)
+  }
   for (let i = 0; i < shots.length; i++) {
     const s = shots[i]
     const ff = cleanText(s.final_frame)
@@ -182,10 +189,15 @@ function constraintSection({ shots, ctx, hasDialogue }) {
   } else {
     lines.push('本段没有台词：不得出现任何角色人声与画外音。')
   }
-  // 平台不变式：无文字水印（与 builtin 全局负面块同源的确定性条款）
+  // 平台不变式：无文字水印（为实物表面画内文字保留官方 §4.5 例外；纯黑底字卡已由本地渲染接管不进简报）
   if (config.video?.h3GlobalNegative !== false) {
-    lines.push('画面中不得出现任何文字、字幕、水印或标识。')
+    lines.push('画面中不得出现字幕、水印或标识；除逐镜描述明确写出的实物表面画内文字外，不得出现其他文字。')
   }
+  lines.push('实物表面画内文字：简报明确写出的匾额、招牌、旗幡、碑刻、文书手令等实物表面上的可见文字（非整屏纯黑底转场字卡），必须保留原文字与标点、用英文半角双引号 "原文" 包住（如 a sign reading "原文"），绝不翻译成英文释义、绝不写进 <d> 台词标签；此为上方无文字条款的唯一例外。')
+  lines.push('人物与局部归属：袍摆、衣角、袖口、手、背影、人影等局部出现时，必须先写人（人物或身份称谓）当主语、写清坐姿或站姿与位置，再写「他的/她的 + 部位或衣物」（例如「珠帘后龙椅上端坐着穿明黄龙袍的皇帝，他的袍摆垂在膝前」），禁止把衣物下摆或袖口单独写成挂在椅旁或墙边的主语。')
+  lines.push('未露脸或未建卡人物：身份明确的写身份称谓（如「端坐的皇帝 / 珠帘后的掌权者」），龙套写泛称；只用于文字描述，不编姓名、不加 @、不绑参考图或角色标签图槽；简报中未绑参考图的人物可用身份称谓直接描写，不受「只能点角色资产名」的限制。')
+  lines.push('文学微动作具象化：遇到「轻轻一动 / 微微一颤」类微动作，展开为小幅可见的身体带动（如身体微微前倾、扶在扶手上的手指轻扣，带动袍摆晃开一下又垂落），保持姿态与遮挡关系，不夸大动作力度。')
+  lines.push('未具名群演群体：未进角色资产名单的群体（如宫人、差役、百官、围观人群）按「群体身份 + 空间位置 + 群体动作 + 浅景深/背景面孔柔化」写（如「殿门两侧垂手而立的侍卫群齐齐后退半步」），不给个体特写、不占角色参考图槽、不编专名；单段 15 秒内单独细描人物控制在 3 人以内（不与简报主演冲突）。')
   // 画风禁项：画风预设结构化判定（禁胶片质感时同步丢弃胶片三层，与 builtin 装配器同口径）
   if (ctx.styleBansFilmLook === true) {
     lines.push('不得呈现胶片颗粒、胶片质感与漏光光晕效果。')
@@ -200,12 +212,23 @@ const RATIO_ORIENTATION = {
   '1:1': '方形',
 }
 
-function specSection({ shots, duration, ratio }) {
+function specSection({ shots, duration, ratio, segment = null }) {
   const angles = [...new Set(shots.map((s) => cleanText(s.camera_angle)).filter(Boolean))]
   const orientation = RATIO_ORIENTATION[ratio] || ''
   const parts = [`一段 ${fmtSec(duration)} 秒`, orientation ? `${orientation} ${ratio}` : `画幅 ${ratio}`, `${shots.length} 个镜头`]
   if (angles.length === 1) parts.push(`机位统一为「${angles[0]}」`)
-  return `【段落规格】\n${parts.join('、')}的连续片段：`
+  // 混合段实拍子串：执行器已把子串时长整数秒对齐（计划时长 = 云端提交时长），拼接完整保留云端片段不再裁尾。
+  // 仅在未来显式标记 clipWillBeTrimmed=true 且确实存在 cloud > planned 差额时提示裁剪点（现行执行器不触发）。
+  let tail = ''
+  if (segment?.clipWillBeTrimmed === true) {
+    const planned = Math.round(shots.reduce((a, s) => a + (Number(s.duration) || 0), 0) * 1000) / 1000
+    const cloud = Number(duration) || 0
+    if (planned > 0 && cloud - planned > 1e-6) {
+      const cut = Math.round((cloud - planned) * 1000) / 1000
+      tail = `\n本片段计划时长 ${fmtSec(planned)} 秒：云端按 ${fmtSec(cloud)} 秒生成，尾部 ${fmtSec(cut)} 秒会被平台裁掉（画面与声音一起裁）。所有动作与台词必须在 ${fmtSec(planned)} 秒内演完，台词收尾后留出静默，不要把内容排到裁剪点之后。`
+    }
+  }
+  return `【段落规格】\n${parts.join('、')}的连续片段：${tail}`
 }
 
 // 第五节：逐镜描述。[镜头N｜秒区间｜景别·角度·运镜] + 中文画面/动作 + 台词与台词时刻 + 时间计划。
@@ -258,8 +281,21 @@ function shotsSection({ shots, unitAbsStart = null }) {
     if (composition) bodyParts.push(`构图优先：${composition}`)
     const desc = cleanText(s.description)
     if (desc) bodyParts.push(desc)
+    const scriptSpan = cleanText(s.script_span ?? s.scriptSpan)
+    if (scriptSpan) bodyParts.push(`剧本原文：${scriptSpan}`)
+    const charNames = (() => {
+      if (Array.isArray(s.characters)) return s.characters.map(String).filter(Boolean)
+      try { const v = JSON.parse(String(s.characters || '[]')); return Array.isArray(v) ? v.map(String).filter(Boolean) : [] } catch { return [] }
+    })()
+    if (charNames.length) bodyParts.push(`角色资产：${charNames.join('、')}`)
     const action = cleanText(s.action_note)
     if (action && action !== desc) bodyParts.push(`动作：${action}`)
+    // 本镜任务与镜头角色：写稿模型据此理解「为什么拍这一镜、它在段里承担什么」。
+    // 空值静默（旧数据零噪声），shot_role 按原值透传、不归一成枚举。
+    const purpose = cleanText(s.purpose)
+    if (purpose) bodyParts.push(`叙事目的：${purpose}`)
+    const shotRole = cleanText(s.shot_role ?? s.shotRole)
+    if (shotRole) bodyParts.push(`镜头角色：${shotRole}`)
     // 表演层（2026-11-24 补）：goal 四段表演行（acting-rules §五）+ emotion_tone 情绪基调
     // + color_lighting 光色。builtin 管线经 goal_en 进投喂（compileShot.js「goal_en 是表演层
     // 进投喂的唯一通道」），ctxir 此前漏抄致表演层断链（ep48 实测成片表演退化为摆拍）。
@@ -332,6 +368,12 @@ function styleSection({ ctx }) {
   return style ? `【风格】\n${style}` : ''
 }
 
+// 段级看片驳回意见：用户上一轮成片被打回时写下的修复要求，放在简报末尾供写稿模型逐条修正。
+function repairSection({ repairFeedback = '' } = {}) {
+  const feedback = cleanText(repairFeedback)
+  return feedback ? `【修复要求】\n${feedback}` : ''
+}
+
 /**
  * 构建 Context-IR 中文简报（§4.2）。
  *
@@ -344,9 +386,10 @@ function styleSection({ ctx }) {
  * @param {object} input.ctx             loadStyleAndAssetRows 产物（画风 + 资产行）
  * @param {number} input.duration        归一化时长（整数秒）
  * @param {string} input.ratio           平台画幅串或 IR ratio（内部统一归一为 '16:9' 形态）
+ * @param {string} [input.repairFeedback] 段级看片驳回意见（可选；非空时以【修复要求】节进简报）
  * @returns {{ brief: string, imageUrls: string[], audioUrls: string[], duration: number, ratio: string }}
  */
-export function buildIrBrief({ segment = null, shot = null, shots = [], refs = [], audioRefs = [], ctx = {}, duration = 0, ratio = '' } = {}) {
+export function buildIrBrief({ segment = null, shot = null, shots = [], refs = [], audioRefs = [], ctx = {}, duration = 0, ratio = '', repairFeedback = '' } = {}) {
   const unitShots = Array.isArray(shots) && shots.length ? shots : (shot ? [shot] : [])
   if (!unitShots.length) {
     throw new Error('构建中文简报失败：编译单元没有任何镜头')
@@ -366,11 +409,12 @@ export function buildIrBrief({ segment = null, shot = null, shots = [], refs = [
     sceneAndLightSection({ refs, ctx }),
     referenceSection({ refs, audioRefs, ctx }),
     blockingSection({ segment }),
-    constraintSection({ shots: unitShots, ctx, hasDialogue }),
-    specSection({ shots: unitShots, duration: dur, ratio: irRatio }),
+    constraintSection({ shots: unitShots, ctx, hasDialogue, segment }),
+    specSection({ shots: unitShots, duration: dur, ratio: irRatio, segment }),
     shotsSection({ shots: unitShots, unitAbsStart: unitShots[0]?.start_time ?? null }),
     soundSection({ segment, shots: unitShots }),
     styleSection({ ctx }),
+    repairSection({ repairFeedback }),
   ].filter(Boolean)
 
   const brief = sections.join('\n\n')
@@ -411,6 +455,20 @@ export function directorBriefIssues(brief, { segment = null, shots = [] } = {}) 
       issues.push({
         code: 'DIRECTOR_BRIEF_CONTEXT_MISSING', ruleId: ruleIdForCode('DIRECTOR_BRIEF_CONTEXT_MISSING'),
         level: 'error', message: `Context-IR 简报第 ${index + 1} 镜缺少构图优先项`, shot: index + 1,
+      })
+    }
+    const purpose = cleanText(shot?.purpose)
+    if (purpose && !text.includes(`叙事目的：${purpose}`)) {
+      issues.push({
+        code: 'DIRECTOR_BRIEF_CONTEXT_MISSING', ruleId: ruleIdForCode('DIRECTOR_BRIEF_CONTEXT_MISSING'),
+        level: 'error', message: `Context-IR 简报第 ${index + 1} 镜缺少叙事目的（purpose）`, shot: index + 1,
+      })
+    }
+    const shotRole = cleanText(shot?.shot_role ?? shot?.shotRole)
+    if (shotRole && !text.includes(`镜头角色：${shotRole}`)) {
+      issues.push({
+        code: 'DIRECTOR_BRIEF_CONTEXT_MISSING', ruleId: ruleIdForCode('DIRECTOR_BRIEF_CONTEXT_MISSING'),
+        level: 'error', message: `Context-IR 简报第 ${index + 1} 镜缺少镜头角色（shot_role）`, shot: index + 1,
       })
     }
     const humanVoice = cleanText(shot?.human_voice ?? shot?.humanVoice)
